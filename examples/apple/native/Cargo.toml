@@ -1,0 +1,13 @@
+[package]
+name = "jade-markdown-apple"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+jade-markdown = { path = "../../..", default-features = false, features = ["syntax"] }
+
+[workspace]
