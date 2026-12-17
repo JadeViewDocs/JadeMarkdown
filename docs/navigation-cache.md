@@ -60,6 +60,18 @@ Very large target ranges fall back to the normal pass. Documents with
 externally resolved image blocks are conservatively excluded, even if the
 image is missing today.
 
+### Linux X11 example
+
+~~~sh
+cargo run --release --locked --example reader -- --navigation-cache /absolute/path/to/jade-nav --navigation-font-key my-stable-font-environment-v1 --at-y 125000 large.md
+~~~
+
+The Linux reader accepts the same path, font key, read-only and positioned
+open flags. It keys Linux entries separately and keeps source bytes only
+until the background hash is known. The visible range is measured before
+accepting a hit and the full index still grows in the background. Other
+requirements and cache limits are the same.
+
 ### Retention and failure behavior
 
 - Limits default to 32 MiB, 64 entries, 1 MiB per file, 14 days, and the two

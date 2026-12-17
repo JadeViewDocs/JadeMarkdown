@@ -3,7 +3,10 @@ use super::table::{self, CellSources, Table};
 use crate::core::{ImageSpec, ParseOptions, SharedBlock};
 use crate::Document;
 use pulldown_cmark::{Alignment, Event, Options, Parser, Tag, TagEnd};
-use std::path::{Path, PathBuf};
+use std::{
+    borrow::Cow,
+    path::{Path, PathBuf},
+};
 
 /// Rich document wrapper covering tables, images and basic Markdown blocks.
 pub struct ReaderDocument {
@@ -12,6 +15,27 @@ pub struct ReaderDocument {
 }
 
 impl ReaderDocument {
+    /// Return the parsed source body of a code block at a document block index.
+    /// Fences and language markers are omitted; indentation and final newlines
+    /// in the code body are retained, even when the final newline isn't painted.
+    pub fn code_source(&self, index: usize) -> Option<Cow<'_, str>> {
+        let ReaderBlock::Basic(block) = self.nodes.get(index)? else {
+            return None;
+        };
+        if !matches!(block.kind, crate::core::Kind::Code) {
+            return None;
+        }
+        let text = block.display_text().as_ref();
+        if block.code_final_lf {
+            let mut source = String::with_capacity(text.len() + 1);
+            source.push_str(text);
+            source.push('\n');
+            Some(Cow::Owned(source))
+        } else {
+            Some(Cow::Borrowed(text))
+        }
+    }
+
     /// Number of blocks if the document is small enough for a navigation index
     /// and has no externally resolved image geometry.
     pub fn navigation_block_count(&self) -> Option<usize> {
@@ -22,14 +46,16 @@ impl ReaderDocument {
                 ReaderBlock::Image(_) => true,
                 ReaderBlock::Table(_) => false,
             }))
-            .then_some(self.nodes.len())
+        .then_some(self.nodes.len())
     }
 
     /// Bound the CPU cost of an optional precise navigation preview. The full
     /// resumable layout remains responsible for larger or more complex targets.
     #[doc(hidden)]
     pub fn navigation_window_is_small(&self, range: std::ops::Range<usize>) -> bool {
-        let Some(nodes) = self.nodes.get(range) else { return false };
+        let Some(nodes) = self.nodes.get(range) else {
+            return false;
+        };
         if nodes.is_empty() || nodes.len() > 64 {
             return false;
         }
@@ -50,7 +76,9 @@ impl ReaderDocument {
                         if cells > 192 {
                             return false;
                         }
-                        bytes = row.iter().fold(bytes, |total, cell| total.saturating_add(cell.source_len()));
+                        bytes = row
+                            .iter()
+                            .fold(bytes, |total, cell| total.saturating_add(cell.source_len()));
                     }
                 }
             }
@@ -162,6 +190,22 @@ pub(crate) fn local_image(root: &Path, dest: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_source_keeps_body_bytes_not_fences() {
+        let doc = ReaderDocument::parse(concat!(
+            "before\n\n",
+            "```rust\nlet x = 1;\n    println!(\"中\");\n\n```\n\n",
+            "```\nsecond block\n```\n",
+        ));
+        assert_eq!(doc.code_source(0), None);
+        assert_eq!(
+            doc.code_source(1).as_deref(),
+            Some("let x = 1;\n    println!(\"中\");\n\n")
+        );
+        assert_eq!(doc.code_source(2).as_deref(), Some("second block\n"));
+        assert_eq!(doc.code_source(3), None);
+    }
 
     #[test]
     fn rich_blocks_do_not_discard_adjacent_text() {

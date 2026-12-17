@@ -4,7 +4,11 @@
 #[path = "app/mod.rs"]
 mod reader;
 
-#[cfg(target_os = "windows")]
+#[cfg(target_os = "linux")]
+#[path = "linux/mod.rs"]
+mod reader;
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 fn main() {
     if let Err(err) = reader::run() {
         eprintln!("{err}");
@@ -12,7 +16,7 @@ fn main() {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 fn main() {
-    eprintln!("The reference reader window is currently Windows-only.");
+    eprintln!("The reference reader window is available on Windows and Linux.");
 }

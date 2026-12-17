@@ -29,7 +29,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(reference::write(&markdown, width, output)?);
     }
     let doc = ReaderDocument::parse(&markdown);
-    let theme = Theme::dark();
+    let mut theme = Theme::dark();
+    theme.code_title.enabled |= cfg!(target_os = "linux");
     let engine = Renderer::default();
     let layout = engine.layout_reader(&doc, input.parent(), width, &theme);
     #[cfg(feature = "svg-export")]

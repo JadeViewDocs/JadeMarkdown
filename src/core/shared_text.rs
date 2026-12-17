@@ -14,6 +14,7 @@ pub(crate) struct BlockSource {
     pub marker: Option<Marker>,
     pub align: Alignment,
     text: Arc<str>,
+    pub(crate) code_final_lf: bool,
     styles: Box<[StyleRun]>,
 }
 
@@ -35,12 +36,12 @@ impl From<Block> for SharedBlock {
             marker,
             align,
         } = block;
-        if matches!(kind, Kind::Code) {
-            if let Some(run) = runs.last_mut() {
-                if run.text.ends_with('\n') {
-                    run.text.pop();
-                }
-            }
+        // The structural final newline does not create an extra painted line, but
+        // must still be present when a host copies the input code.
+        let code_final_lf =
+            matches!(kind, Kind::Code) && runs.last().is_some_and(|run| run.text.ends_with('\n'));
+        if code_final_lf {
+            runs.last_mut().unwrap().text.pop();
         }
         let mut styles = Vec::with_capacity(runs.len());
         let mut freeze_style = |run: super::Run, end| {
@@ -72,6 +73,7 @@ impl From<Block> for SharedBlock {
             marker,
             align,
             text,
+            code_final_lf,
             styles: styles.into_boxed_slice(),
         }))
     }

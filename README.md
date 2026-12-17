@@ -31,6 +31,36 @@ cargo run --release --features reader-d3d12 --example reader -- --backend=d3d12 
 - `Ctrl++` / `Ctrl+-` 缩放，`Ctrl+0` 恢复，`Alt+Z` 切换自动换行，`Alt+H` 切换 HTML 渲染。关掉换行后用 `Shift+滚轮` 横向滚动。
 - 支持标题、列表、引用、只读任务标记、代码块、表格、分割线、同目录图片和系统字体的彩色 emoji。默认不加载远程图片。
 
+## 示例阅读器（Linux x86_64 / X11）
+
+Linux 示例沿用同一个 Skia 渲染器，以 CPU 绘制，用 winit 和 softbuffer 显示，
+不需要 WebView 或显卡。支持 X11 会话（Wayland 桌面需有 XWayland），不包含原生 Wayland 或 D3D12。
+
+准备 Rust（版本见 Cargo.toml）、C/C++ 工具链、FreeType 与 fontconfig 的开发包，
+以及 X11、XCB 和 xkbcommon 的运行库。建议安装 Noto CJK 与 Noto Color Emoji 字体。
+使用发行版的软件包即可，不需要为示例单独编译 GPU 驱动。
+
+```bash
+cargo run --locked --release --example reader -- examples/markdown-preview.md
+cargo run --locked --release --bin jade-render -- examples/markdown-preview.md 880 preview.png
+```
+
+命令行指定 Markdown 文件，或把文件拖入窗口。可用鼠标滚轮、方向键、Page Up / Page Down
+滚动，拖动选择文字，Ctrl++ / Ctrl+- 缩放，Ctrl+0 恢复。窗口改宽按当前阅读位置重排，
+可显示本地图片、表格、代码与文档链接；点击 HTTP(S) 链接时由 `xdg-open` 打开。
+代码块默认显示语言，未标语言的显示「纯文本」。有可用的 X11 剪贴板时，点 Copy 可复制当前代码块正文，
+不含 Markdown 围栏。导出的 PNG 不包含交互按钮。Linux 示例暂不提供 Windows 的工具面板、原生打开对话框或搜索。
+
+默认在后台线程渲染，首屏只排版当前视区，正文出现后可以操作，其余文档分片继续排版。
+改变窗口宽度时立即重排当前视区，阅读位置不变；窗口稳定后再补足离屏坐标。
+使用 `--no-render-thread` 可以切换到同步模式。
+
+坐标热缓存默认关闭。需要加快大文档在指定位置重新打开时，可传
+`--navigation-cache <绝对目录> --navigation-font-key <字体版本> --at-y <文档坐标>`；
+用 `--navigation-cache-read-only` 只读。只保存坐标，而且在后台读写，不会缓存文本或图片；
+图片文档不参与。字体或回退配置变化时请更新字体版本。`--at-y` 是排版坐标，不是行号，
+并且不会自动保存阅读位置。详见 [坐标缓存](docs/navigation-cache.md)。
+
 ## 嵌入 Rust 宿主
 
 ```rust
@@ -84,7 +114,7 @@ layout.notify(NoticeStatus::Success, "Copied text");
 - [开发与验收](tests/README.md)
 - [Rust crate 发行](docs/publishing.md)
 
-目前只验证了 Windows x64，尚未发布到 crates.io。
+尚未发布到 crates.io。
 
 ## Optional syntax highlighting
 
