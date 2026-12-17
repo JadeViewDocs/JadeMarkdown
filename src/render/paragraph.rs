@@ -1,0 +1,596 @@
+//! Shaping, positioning, painting and hit-testing share one Skia paragraph per text region.
+use super::compact::{Cold, ParagraphPool, Pool, Source};
+use super::layout::TextGeometry;
+#[cfg(feature = "syntax")]
+use super::syntax;
+use crate::core::{Face, Kind, Script, SharedBlock};
+use crate::{Theme, Type};
+use pulldown_cmark::Alignment;
+use skia_safe::{
+    textlayout::{
+        FontCollection, Paragraph, ParagraphBuilder, ParagraphStyle, RectHeightStyle,
+        RectWidthStyle, TextAlign, TextDecoration, TextStyle,
+    },
+    Canvas, Color, Color4f, FontStyle, Paint, Rect,
+};
+use std::ops::Range;
+use std::{rc::Rc, sync::Arc};
+
+enum Backing {
+    Native(Paragraph),
+    Geometry(Box<Cold>),
+}
+
+pub struct Content {
+    backing: Backing,
+    width: f32,
+    height: f32,
+    intrinsic_width: f32,
+    single_line: bool,
+    pub plain: Arc<str>,
+    pub links: Vec<(Range<usize>, String)>,
+    underlines: Vec<(Rect, Color)>,
+    backgrounds: Vec<(Rect, Color, f32)>,
+}
+
+impl Content {
+    fn new(
+        text: Paragraph,
+        plain: Arc<str>,
+        links: Vec<(Range<usize>, String)>,
+        underlines: Vec<(Rect, Color)>,
+        backgrounds: Vec<(Rect, Color, f32)>,
+    ) -> Self {
+        Self {
+            width: text.max_width(),
+            height: text.height(),
+            intrinsic_width: text.max_intrinsic_width(),
+            single_line: text.line_number() == 1,
+            backing: Backing::Native(text),
+            plain,
+            links,
+            underlines,
+            backgrounds,
+        }
+    }
+
+    pub(super) fn reusable_geometry(&self, width: f32, hard_lines: bool) -> Option<TextGeometry> {
+        let intrinsic_width = self.intrinsic_width;
+        // Code can have multiple hard lines; if the widest fits, none rewrap.
+        ((self.single_line || hard_lines)
+            && intrinsic_width.is_finite()
+            && intrinsic_width.ceil() + 1.0 <= self.width.min(width.floor())
+            && self.links.is_empty()
+            && self.underlines.is_empty()
+            && self.backgrounds.is_empty())
+        .then_some(TextGeometry {
+            height: self.height,
+            intrinsic_width,
+            single_line: self.single_line,
+        })
+    }
+
+    pub(super) fn from_text_geometry(
+        geometry: TextGeometry,
+        block: &SharedBlock,
+        pool: &Rc<ParagraphPool>,
+        width: f32,
+        source: Source,
+    ) -> Self {
+        let plain = Arc::clone(block.display_text());
+        Self {
+            backing: Backing::Geometry(Box::new(Cold::new(
+                Rc::clone(pool),
+                source,
+                width,
+                plain.len(),
+            ))),
+            // The paragraph builder uses Skia's default width rounding.
+            width: width.floor(),
+            height: geometry.height,
+            intrinsic_width: geometry.intrinsic_width,
+            single_line: geometry.single_line,
+            plain,
+            links: Vec::new(),
+            underlines: Vec::new(),
+            backgrounds: Vec::new(),
+        }
+    }
+
+    pub(super) fn park(&mut self, pool: &Pool, width: f32, source: impl FnOnce() -> Source) {
+        if let Some(pool) = pool {
+            let cold = Box::new(Cold::new(Rc::clone(pool), source(), width, self.plain.len()));
+            let former = std::mem::replace(&mut self.backing, Backing::Geometry(cold));
+            if pool.keep_measured.get() {
+                if let (Backing::Native(text), Backing::Geometry(cold)) = (former, &self.backing) {
+                    cold.seed(text);
+                }
+            }
+        }
+    }
+
+    pub(super) fn into_text(self) -> Paragraph {
+        let Backing::Native(text) = self.backing else {
+            unreachable!("a freshly shaped paragraph")
+        };
+        text
+    }
+
+    pub(super) fn with_text<T>(&self, f: impl FnOnce(&Paragraph) -> T) -> T {
+        match &self.backing {
+            Backing::Native(text) => f(text),
+            Backing::Geometry(cold) => f(&cold.paragraph(&self.plain)),
+        }
+    }
+
+    pub(super) fn width(&self) -> f32 {
+        self.width
+    }
+    pub(super) fn height(&self) -> f32 {
+        self.height
+    }
+    pub(super) fn intrinsic_width(&self) -> f32 {
+        self.intrinsic_width
+    }
+
+    pub fn rects(&self, range: Range<usize>) -> impl Iterator<Item = Rect> {
+        self.with_text(|text| {
+            text.get_rects_for_range(range, RectHeightStyle::Tight, RectWidthStyle::Tight)
+        })
+        .into_iter()
+        .map(|b| b.rect)
+    }
+}
+
+pub(super) fn marker_style(theme: &Theme) -> TextStyle {
+    let mut style = text_style(theme, theme.body, Face::default());
+    style.set_color(theme.muted);
+    style
+}
+
+pub(super) fn code_title_style(theme: &Theme) -> TextStyle {
+    let title = &theme.code_title;
+    let size = title.font_size.max(1.0);
+    let mut style = text_style(
+        theme,
+        Type {
+            size,
+            line: title.height.max(size),
+        },
+        Face {
+            code: true,
+            ..Face::default()
+        },
+    );
+    style.set_color(title.color);
+    style
+}
+
+pub fn plain(fonts: &FontCollection, text: &str, style: &TextStyle, width: f32) -> Paragraph {
+    let mut builder = builder(fonts, style, Alignment::None);
+    builder.add_text(text);
+    let mut paragraph = builder.build();
+    paragraph.layout(width);
+    paragraph
+}
+
+pub(crate) fn plain_content(
+    fonts: &FontCollection,
+    text: &str,
+    style: &TextStyle,
+    width: f32,
+) -> Content {
+    Content::new(
+        plain(fonts, text, style, width),
+        text.into(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    )
+}
+
+pub fn shape_aligned(
+    fonts: &FontCollection,
+    block: &SharedBlock,
+    theme: &Theme,
+    width: f32,
+    align: Alignment,
+) -> Content {
+    shape_with(fonts, block, theme, width, align, Highlight::Inline)
+}
+
+/// 初始布局先按纯色排版，等可视区高亮完成后再用 [`shape_highlighted`] 替换。
+pub(crate) fn shape_plain(
+    fonts: &FontCollection,
+    block: &SharedBlock,
+    theme: &Theme,
+    width: f32,
+) -> Content {
+    shape_with(
+        fonts,
+        block,
+        theme,
+        width,
+        block.align,
+        Highlight::None(std::marker::PhantomData),
+    )
+}
+
+#[cfg(feature = "syntax")]
+pub(crate) fn shape_highlighted(
+    fonts: &FontCollection,
+    block: &SharedBlock,
+    theme: &Theme,
+    width: f32,
+    spans: &[(Range<usize>, Color)],
+) -> Content {
+    shape_with(
+        fonts,
+        block,
+        theme,
+        width,
+        block.align,
+        Highlight::Spans(spans),
+    )
+}
+
+enum Highlight<'a> {
+    None(std::marker::PhantomData<&'a ()>),
+    Inline,
+    #[cfg(feature = "syntax")]
+    Spans(&'a [(Range<usize>, Color)]),
+}
+
+fn shape_with(
+    fonts: &FontCollection,
+    block: &SharedBlock,
+    theme: &Theme,
+    width: f32,
+    align: Alignment,
+    highlight: Highlight<'_>,
+) -> Content {
+    let fenced = matches!(block.kind, Kind::Code);
+    let heading = if let Kind::Heading(level) = block.kind {
+        Some(level)
+    } else {
+        None
+    };
+    let size = match heading {
+        Some(n) => theme.heading[usize::from(n.saturating_sub(1)).min(5)],
+        None if fenced => theme.code,
+        _ => theme.body,
+    };
+    let base = text_style(
+        theme,
+        size,
+        Face {
+            bold: heading.is_some(),
+            code: fenced,
+            ..Face::default()
+        },
+    );
+    let mut builder = builder(fonts, &base, align);
+    let mut links = Vec::new();
+    let mut underlines = Vec::new();
+    let mut backgrounds = Vec::new();
+    let mut offset = 0;
+    #[cfg(feature = "syntax")]
+    let mut code_cursor = 0usize;
+    for (s, run) in block.styled_text() {
+        let face = Face {
+            bold: heading.is_some() || run.face.bold,
+            code: fenced || run.face.code,
+            ..run.face
+        };
+        let base_size = if face.code { theme.code } else { size };
+        let run_size = match face.script {
+            Script::Normal => base_size,
+            Script::Sub | Script::Sup => Type {
+                size: (base_size.size * 0.75).max(1.0),
+                line: base_size.line,
+            },
+        };
+        let mut style = text_style(theme, run_size, face);
+        if run.link.is_none() && (block.quotes > 0 || heading == Some(6)) {
+            style.set_color(theme.muted);
+        }
+        match face.script {
+            Script::Normal => {}
+            Script::Sub => {
+                style.set_baseline_shift(-base_size.size * 0.18);
+            }
+            Script::Sup => {
+                style.set_baseline_shift(base_size.size * 0.34);
+            }
+        }
+        let mut decoration = TextDecoration::NO_DECORATION;
+        if run.strike {
+            decoration |= TextDecoration::LINE_THROUGH;
+        }
+        let end = offset + s.encode_utf16().count();
+        if face.highlight {
+            backgrounds.push((offset..end, theme.mark_background, 2.0, 2.0, 3.0));
+        } else if face.code && !fenced {
+            backgrounds.push((offset..end, theme.code_inline_background, 3.0, 2.0, 4.0));
+        }
+        let mut underline = None;
+        if let Some(url) = &run.link {
+            if theme.link.underline {
+                underline = Some(theme.link.color);
+            }
+            style.set_color(theme.link.color);
+            if theme.link.enabled {
+                links.push((offset..end, url.clone()));
+            }
+        }
+        if face.underline {
+            underline = Some(if run.link.is_some() {
+                theme.link.color
+            } else {
+                theme.ink
+            });
+        }
+        if let Some(color) = underline {
+            underlines.push((offset..end, color, run_size.size));
+        }
+        style.set_decoration_type(decoration);
+        if fenced {
+            #[cfg(feature = "syntax")]
+            let run_start = {
+                let start = code_cursor;
+                code_cursor += s.len();
+                start
+            };
+            match highlight {
+                Highlight::None(_) => {
+                    builder.push_style(&style).add_text(s).pop();
+                }
+                #[cfg(feature = "syntax")]
+                Highlight::Spans(spans) => {
+                    push_span_styles(&mut builder, &style, s, run_start, spans);
+                }
+                Highlight::Inline => {
+                    #[cfg(feature = "syntax")]
+                    if !s.is_empty() {
+                        for segment in syntax::highlight(s, block.language.as_deref(), theme) {
+                            style.set_color(segment.color);
+                            builder.push_style(&style).add_text(segment.text).pop();
+                        }
+                    } else {
+                        builder.push_style(&style).add_text(s).pop();
+                    }
+                    #[cfg(not(feature = "syntax"))]
+                    builder.push_style(&style).add_text(s).pop();
+                }
+            }
+            offset = end;
+            continue;
+        }
+        builder.push_style(&style).add_text(s).pop();
+        offset = end;
+    }
+    let mut text = builder.build();
+    text.layout(width);
+    if !theme.wrap {
+        let wide = text.max_intrinsic_width().ceil() + 1.0;
+        if wide > width {
+            text.layout(wide);
+        }
+    }
+    let underlines = underline_rects(&text, underlines);
+    let backgrounds = shape_backgrounds(&text, backgrounds);
+    Content::new(
+        text,
+        Arc::clone(block.display_text()),
+        links,
+        underlines,
+        backgrounds,
+    )
+}
+
+#[cfg(feature = "syntax")]
+fn push_span_styles(
+    builder: &mut ParagraphBuilder,
+    base: &TextStyle,
+    text: &str,
+    run_start: usize,
+    spans: &[(Range<usize>, Color)],
+) {
+    if text.is_empty() {
+        return;
+    }
+    let run_end = run_start + text.len();
+    let mut cursor = 0usize;
+    for (range, color) in spans {
+        let start = range.start.max(run_start);
+        let end = range.end.min(run_end);
+        if end <= start {
+            continue;
+        }
+        let local_start = start - run_start;
+        let local_end = end - run_start;
+        if local_end <= cursor {
+            continue;
+        }
+        if local_start > cursor {
+            builder
+                .push_style(base)
+                .add_text(&text[cursor..local_start])
+                .pop();
+        }
+        let overlap_start = local_start.max(cursor);
+        let mut colored = base.clone();
+        colored.set_color(*color);
+        builder
+            .push_style(&colored)
+            .add_text(&text[overlap_start..local_end])
+            .pop();
+        cursor = local_end;
+    }
+    if cursor < text.len() {
+        builder.push_style(base).add_text(&text[cursor..]).pop();
+    }
+}
+
+fn shape_backgrounds(
+    text: &Paragraph,
+    pending: Vec<(Range<usize>, Color, f32, f32, f32)>,
+) -> Vec<(Rect, Color, f32)> {
+    let mut result = Vec::new();
+    for (range, color, pad_x, inset_y, radius) in pending {
+        let mut rects: Vec<Rect> = text
+            .get_rects_for_range(range, RectHeightStyle::Max, RectWidthStyle::Tight)
+            .into_iter()
+            .map(|b| b.rect)
+            .filter(|r| r.width() > 0.0)
+            .collect();
+        rects.sort_by(|a, b| a.top.total_cmp(&b.top).then(a.left.total_cmp(&b.left)));
+        let mut current: Option<Rect> = None;
+        for rect in rects {
+            let touches = current.is_some_and(|c| {
+                rect.top < c.bottom && rect.bottom > c.top && rect.left <= c.right + 2.0
+            });
+            if touches {
+                if let Some(c) = current {
+                    current = Some(Rect::from_ltrb(
+                        c.left.min(rect.left),
+                        c.top.min(rect.top),
+                        c.right.max(rect.right),
+                        c.bottom.max(rect.bottom),
+                    ));
+                }
+            } else {
+                if let Some(c) = current.take() {
+                    result.push(expand_background(c, color, pad_x, inset_y, radius));
+                }
+                current = Some(rect);
+            }
+        }
+        if let Some(c) = current {
+            result.push(expand_background(c, color, pad_x, inset_y, radius));
+        }
+    }
+    result
+}
+
+fn expand_background(
+    rect: Rect,
+    color: Color,
+    pad_x: f32,
+    inset_y: f32,
+    radius: f32,
+) -> (Rect, Color, f32) {
+    let top = rect.top + inset_y;
+    let bottom = (rect.bottom - inset_y).max(top + 1.0);
+    (
+        Rect::from_ltrb(rect.left - pad_x, top, rect.right + pad_x, bottom),
+        color,
+        radius,
+    )
+}
+
+fn underline_rects(
+    text: &Paragraph,
+    pending: Vec<(Range<usize>, Color, f32)>,
+) -> Vec<(Rect, Color)> {
+    if pending.is_empty() {
+        return Vec::new();
+    }
+    let metrics = text.get_line_metrics();
+    let mut result = Vec::new();
+    for (range, color, font_size) in pending {
+        // 与基线保持明显间距，避免下划线与文字或下降部贴在一起。
+        let gap = (font_size * 0.18).max(2.0);
+        let thickness = (font_size * 0.07).clamp(1.0, 2.0);
+        for b in text.get_rects_for_range(range, RectHeightStyle::Max, RectWidthStyle::Tight) {
+            if b.rect.width() <= 0.0 {
+                continue;
+            }
+            let center = b.rect.center_y() as f64;
+            let baseline = metrics
+                .iter()
+                .find(|m| center >= m.baseline - m.ascent && center <= m.baseline + m.descent)
+                .or_else(|| {
+                    metrics.iter().min_by(|a, c| {
+                        (a.baseline - center)
+                            .abs()
+                            .total_cmp(&(c.baseline - center).abs())
+                    })
+                })
+                .map_or(b.rect.bottom, |m| m.baseline as f32);
+            let y = baseline + gap;
+            result.push((
+                Rect::from_ltrb(b.rect.left, y, b.rect.right, y + thickness),
+                color,
+            ));
+        }
+    }
+    result
+}
+
+pub fn paint(content: &Content, canvas: &Canvas, x: f32, y: f32) {
+    paint_backgrounds(content, canvas, x, y);
+    content.with_text(|text| text.paint(canvas, (x, y)));
+    paint_underlines(content, canvas, x, y);
+}
+
+fn paint_backgrounds(content: &Content, canvas: &Canvas, x: f32, y: f32) {
+    for &(rect, color, radius) in &content.backgrounds {
+        canvas.draw_round_rect(
+            rect.with_offset((x, y)),
+            radius,
+            radius,
+            &Paint::new(Color4f::from(color), None),
+        );
+    }
+}
+
+pub(crate) fn paint_underlines(content: &Content, canvas: &Canvas, x: f32, y: f32) {
+    for &(rect, color) in &content.underlines {
+        canvas.draw_rect(
+            rect.with_offset((x, y)),
+            &Paint::new(Color4f::from(color), None),
+        );
+    }
+}
+
+pub fn text_style(theme: &Theme, size: Type, face: Face) -> TextStyle {
+    let mut style = TextStyle::new();
+    let families = if face.code {
+        &theme.fonts.code
+    } else {
+        &theme.fonts.body
+    };
+    let weight = if face.bold {
+        skia_safe::font_style::Weight::BOLD
+    } else {
+        skia_safe::font_style::Weight::NORMAL
+    };
+    let slant = if face.italic {
+        skia_safe::font_style::Slant::Italic
+    } else {
+        skia_safe::font_style::Slant::Upright
+    };
+    style
+        .set_color(theme.ink)
+        .set_font_families(families)
+        .set_font_style(FontStyle::new(
+            weight,
+            skia_safe::font_style::Width::NORMAL,
+            slant,
+        ))
+        .set_font_size(size.size)
+        .set_height(size.line / size.size)
+        .set_height_override(true);
+    style
+}
+
+fn builder(fonts: &FontCollection, text: &TextStyle, align: Alignment) -> ParagraphBuilder {
+    let mut settings = ParagraphStyle::new();
+    settings.set_text_style(text).set_text_align(match align {
+        Alignment::Left | Alignment::None => TextAlign::Left,
+        Alignment::Center => TextAlign::Center,
+        Alignment::Right => TextAlign::Right,
+    });
+    ParagraphBuilder::new(&settings, fonts.clone())
+}

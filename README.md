@@ -1,13 +1,149 @@
 # JadeMarkdown
 
-JadeMarkdown 是一个独立的 Markdown 渲染库：把 UTF-8 Markdown 排版并绘制到调用方已有的 Dear ImGui 区域，不依赖 JadeView。
+JadeMarkdown 是一个通过 Rust API 使用的原生 Markdown 渲染器。它用 Skia 排版和绘制，专注小字号和中英混排的清晰度，不依赖浏览器、WebView 或 ImGui。
 
-首版面向文档正文：段落、标题、粗体与斜体、列表、行内代码和只读任务标记。不管理窗口、弹窗、焦点或表单，不修改 Markdown 源文档。
+## 示例阅读器（Windows）
 
-当前只有目录和设计文档，尚无源码、构建目标或可运行示例。
+`examples/reader` 是渲染器的 Windows 示例宿主，不是完整阅读器。
 
-- [架构与依赖边界](docs/architecture.md)
-- [首版语法范围](docs/markdown-profile.md)
-- [开发顺序与验收](docs/roadmap.md)
-- [开源准备清单](docs/open-source.md)
-- [Markdown 渲染样例](examples/markdown-preview.md)
+Windows x64 精简发布默认使用 [Skia 精简构建](docs/skia-build.md)：先准备一次缓存，
+再执行 `./tools/build-windows-reader.ps1 -SkiaSource $skia`。
+普通 Cargo 开发版仍可直接运行：
+
+```powershell
+cargo run --release --example reader -- README.md
+```
+
+阅读器默认使用 CPU。Windows x64 如需用硬件显卡绘制，可另行构建并明确开启：
+
+```powershell
+cargo run --release --features reader-d3d12 --example reader -- --backend=d3d12 README.md
+```
+
+同一构建不加参数或指定 `--backend=cpu` 仍使用 CPU。选用 D3D12 时先显示可操作的 CPU 首屏，显卡准备好后再切换。显卡不可用时保留或回到 CPU，并提示原因。
+这个开关只改变绘制和显示，Markdown 解析、排版、搜索和命中规则不变。
+
+右侧 **Debug tools** 默认显示，可用 `F12` 隐藏。支持输入缩放百分比、切换主题、自动换行、文字选择、代码工具栏、HTML 渲染和链接下划线，并可调整正文字号或恢复默认。窄窗口优先保留文档空间。
+
+
+- `Ctrl+O` 打开 Markdown，也支持拖入文件；`Ctrl+F` 搜索，`Enter` / `F3` 跳到下一项。
+- 鼠标拖选或双击选词，双击后在同一个词上快速单击选中整段（代码块只选源代码行；右上角 Copy 复制整块），`Ctrl+C` 复制。点击 HTTP(S) 链接时，才交给系统浏览器打开。
+- `Ctrl++` / `Ctrl+-` 缩放，`Ctrl+0` 恢复，`Alt+Z` 切换自动换行，`Alt+H` 切换 HTML 渲染。关掉换行后用 `Shift+滚轮` 横向滚动。
+- 支持标题、列表、引用、只读任务标记、代码块、表格、分割线、同目录图片和系统字体的彩色 emoji。默认不加载远程图片。
+
+## 嵌入 Rust 宿主
+
+```rust
+use jade_markdown::{ReaderDocument, Renderer, Theme};
+
+let document = ReaderDocument::parse("# Title\n\nNative **Markdown**");
+let renderer = Renderer::default();
+let mut theme = Theme::dark();
+theme.wrap = true;
+theme.selection.enabled = false;
+
+let layout = renderer.layout_reader(&document, None, 605.0, &theme);
+// layout.paint(canvas, scroll_y..scroll_y + viewport_height, &theme);
+let scroll_width = layout.content_width();
+```
+
+模块负责排版、测量、绘制、选区和链接命中。宿主决定窗口、滚动条、DPI 和怎么处理链接。宽度或布局配置改变时重新排版；滚动时复用布局。
+
+## 事件与通知
+
+用 `Renderer::with_event_handler` 注册回调后，`Layout` 的点击命中、布局通知和宿主主动通知都会走同一个回调：
+
+```rust
+use jade_markdown::{Event, NoticeStatus, ReaderDocument, Renderer, Theme};
+
+let renderer = Renderer::default().with_event_handler(|event| match event {
+    Event::LinkClick { url, .. } => { /* 打开链接 */ }
+    Event::ImageClick { index, .. } => { /* 选中或复制图片 */ }
+    Event::CodeCopy { text, .. } => { /* 写剪贴板 */ }
+    Event::TaskClick { checked, .. } => { /* 处理任务项 */ }
+    Event::Notice { status, message } => { /* 显示成功、失败或错误信息 */ }
+});
+let layout = renderer.layout_reader(&ReaderDocument::parse("# Hi"), None, 605.0, &Theme::dark());
+if let Some(event) = layout.click([40.0, 40.0]) {
+    // 事件已同时派发给回调；这里也可直接处理返回值。
+}
+layout.notify(NoticeStatus::Success, "Copied text");
+```
+
+- 操作事件：`LinkClick`（Markdown 与 HTML 超链接）、`ImageClick`、`CodeCopy`、`TaskClick`。
+- 渲染通知：`RenderStarted`、`Rendered`、`RenderFailed`、`RenderError`、`ImageLoaded`、`ImageLoadFailed`、`HighlightUpdated`（可视区代码块后台高亮完成，可重绘），以及宿主主动发送的 `Notice`。
+- 可视区渐进渲染：`layout_reader` 先按纯色完成排版；`Layout::paint_overlays` 只同步绘制可视区，并把可见代码块的语法高亮交给后台线程，完成后通过 `HighlightUpdated` 通知宿主重绘。滑出可视区的高亮结果留在有界缓存（最近 48 块）中不参与绘制；高亮片段全局缓存最多 128 项，原文和颜色区间共用 2 MiB 预算，改宽后仍可复用。后台排队和待接收的结果也分别限额，旧布局释放时取消其请求；`Layout::paint` 仍保证同步完整着色。
+- 点击命中按图片、链接、任务标记的顺序判断；`Layout::click` 返回事件并回调一次。
+- 宿主点击代码块复制按钮时，用 `CodeBlock::copy_event()` 构造 `CodeCopy` 并通过 `layout.emit(...)` 派发。
+- 示例阅读器完全通过事件处理链接点击、图片选择、代码复制和状态栏通知。
+
+- [架构与依赖](docs/architecture.md)
+- [Windows 精简版 Skia 构建](docs/skia-build.md)
+- [字体、选区、链接和表格配置](docs/style.md)
+- [语法范围](docs/markdown-profile.md)
+- [开发与验收](tests/README.md)
+- [Rust crate 发行](docs/publishing.md)
+
+目前只验证了 Windows x64，尚未发布到 crates.io。
+
+## Optional syntax highlighting
+
+Code block syntax highlighting is enabled by default through the `syntax`
+Cargo feature, so `cargo run --example reader -- README.md` highlights fenced
+code. Developers who do not need it can disable the feature with
+`cargo build --no-default-features --features upstream-cache` (or
+`--no-default-features` when using a custom Skia cache). In that build syntect
+is not compiled and adds no dependency or artifact size. To enable it again in
+a build that starts from `--no-default-features`, add `--features syntax`.
+
+Highlighting uses syntect with grammars and optional themes from Two Face. By
+default code tokens use a built-in semantic palette modeled on desktop IDEs
+(keywords violet, variables warm gold, types cyan, functions orange, strings
+green; a separate palette is used on light backgrounds). The fence language
+(`rust`, `ts`, `python`, `bash`, `json`, `html`, `toml`, etc.) selects the
+grammar; unknown languages stay in the normal code color. `Theme::syntax_theme`
+can also set a Two Face theme name (for example `Monokai Extended`).
+
+## Optional SVG export
+
+SVG export is off by default. Developers can enable it with
+cargo build --features svg-export, then use the CLI:
+cargo run --features svg-export --bin jade-render -- input.md 720 output.svg.
+
+Rust callers use Layout::export_svg(&theme, SvgExportOptions::default()),
+which returns skia_safe::Data; use as_bytes() to save or send it. The
+default turns text into vector outlines. Set text_as_paths to false to
+request SVG text elements instead. Local images are embedded, and host
+toolbars, selection paint, and input are not exported. This uses Skia's
+SVG writer, not the separate SVG image/DOM decoder.
+
+Use the stock cache or the Windows cache that still has the SVG writer
+when svg-export is enabled. The reader-only archive produced by
+tools/trim-svg-export.ps1 deliberately omits that native code and is
+only for builds without svg-export.
+
+In SVG export, a paragraph or table cell that uses color emoji is embedded
+as a transparent raster tile so its colors survive in SVG readers.
+Ordinary text stays vector (or editable text when text_as_paths is false).
+
+### 渲染线程
+
+需要保持界面响应时，用 `RenderExecutor` 提交布局和绘制任务。
+`RenderMode::default()` 使用后台线程；用 `RenderExecutor::with_mode(RenderMode::Inline)` 可切回同步模式。
+现有 `Renderer::layout_reader` 保持同步，适合原来的调用方式。
+Skia 布局留在创建它的线程；宿主可以接收尺寸、像素或其他可跨线程传递的结果。
+
+```rust
+use jade_markdown::{ReaderDocument, RenderExecutor, Theme};
+
+let mut worker = RenderExecutor::new()?;
+let result = worker.request(|renderer, _| {
+    let document = ReaderDocument::parse("# Hello");
+    renderer.layout_reader(&document, None, 600.0, &Theme::dark()).size()
+})?;
+// GUI 在后续事件中用 result.try_recv()，不要在窗口线程调用 recv()。
+# Ok::<(), std::io::Error>(())
+```
+
+需要跨任务复用 `Layout` 时，用 `RenderExecutor::with_state` 在渲染线程上初始化并保留状态。
+Windows 示例默认启用后台线程；传 `--no-render-thread` 可对照同步模式。

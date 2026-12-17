@@ -7,3 +7,10 @@
 
 - [ ] 未完成，仅供显示
 - [x] 已完成，仅供显示
+
+```rust
+let mut renderer = Renderer::new(document);
+renderer.render(ui, &style);
+```
+
+Emoji: 🍎 😀 🚀 ✅ ❤️ 👩‍💻

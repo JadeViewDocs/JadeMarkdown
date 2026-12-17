@@ -1,0 +1,403 @@
+//! Translate pulldown-cmark events into owned nodes once per document.
+
+use super::{html, Block, Document, Face, ImageSpec, Kind, Marker, ParseOptions, Run, Script};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+
+struct Item {
+    marker: Option<Marker>,
+    depth: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HtmlEffect {
+    Bold,
+    Italic,
+    Underline,
+    Strike,
+    Code,
+    Highlight,
+    Sub,
+    Sup,
+    Link,
+    Drop,
+}
+
+struct HtmlFrame {
+    name: String,
+    effect: HtmlEffect,
+    href: Option<String>,
+}
+
+#[derive(Default)]
+struct Builder {
+    document: Document,
+    current: Option<Block>,
+    lists: Vec<Option<u64>>,
+    items: Vec<Item>,
+    quotes: usize,
+    bold: usize,
+    italic: usize,
+    strike: usize,
+    link: Option<String>,
+    code_block: bool,
+    html_block: Option<String>,
+    html: Vec<HtmlFrame>,
+    options: ParseOptions,
+}
+
+impl Document {
+    /// Parse Markdown with GFM task markers and whitelisted HTML enabled.
+    pub fn parse(markdown: &str) -> Self {
+        Self::parse_with_options(markdown, ParseOptions::default())
+    }
+
+    /// 按指定选项解析 Markdown；`options.html` 控制内嵌 HTML 转译开关。
+    pub fn parse_with_options(markdown: &str, options: ParseOptions) -> Self {
+        let mut builder = Builder {
+            options,
+            ..Builder::default()
+        };
+        for event in Parser::new_ext(
+            markdown,
+            Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_FOOTNOTES,
+        ) {
+            builder.event(event);
+        }
+        builder.flush();
+        builder.document
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+}
+
+impl Builder {
+    fn open(&mut self, kind: Kind) {
+        if self.current.is_none() {
+            let marker = self.items.last_mut().and_then(|item| item.marker.take());
+            let depth = self.items.last().map_or(0, |item| item.depth);
+            self.current = Some(Block {
+                kind,
+                depth,
+                marker,
+                quotes: self.quotes,
+                ..Block::default()
+            });
+        }
+    }
+
+    fn push(&mut self, text: &str, code: bool) {
+        if text.is_empty() || self.in_drop() {
+            return;
+        }
+        self.open(if self.code_block {
+            Kind::Code
+        } else {
+            Kind::Paragraph
+        });
+        let face = Face {
+            bold: self.bold > 0 || self.has_effect(HtmlEffect::Bold),
+            italic: self.italic > 0 || self.has_effect(HtmlEffect::Italic),
+            code: code || self.code_block || self.has_effect(HtmlEffect::Code),
+            underline: self.has_effect(HtmlEffect::Underline),
+            highlight: self.has_effect(HtmlEffect::Highlight),
+            script: self.script(),
+        };
+        let strike = self.strike > 0 || self.has_effect(HtmlEffect::Strike);
+        let link = self.link.clone().or_else(|| self.html_link());
+        let block = self.current.as_mut().expect("opened above");
+        if let Some(last) = block
+            .runs
+            .last_mut()
+            .filter(|r| r.face == face && r.link == link && r.strike == strike)
+        {
+            last.text.push_str(text);
+        } else {
+            block.runs.push(Run {
+                text: text.into(),
+                face,
+                link,
+                strike,
+            });
+        }
+    }
+
+    fn literal_html(&mut self, source: &str) {
+        let text = source.trim_end_matches(['\r', '\n']);
+        if text.trim().is_empty() {
+            return;
+        }
+        self.push(text, false);
+        self.flush();
+    }
+
+    fn flush(&mut self) {
+        if let Some(block) = self.current.take() {
+            if !block.runs.is_empty()
+                || block.marker.is_some()
+                || matches!(block.kind, Kind::Rule | Kind::Image(_))
+            {
+                self.document.blocks.push(block);
+            }
+        }
+    }
+
+    fn has_effect(&self, effect: HtmlEffect) -> bool {
+        self.html.iter().any(|frame| frame.effect == effect)
+    }
+
+    fn in_drop(&self) -> bool {
+        self.has_effect(HtmlEffect::Drop)
+    }
+
+    fn script(&self) -> Script {
+        let mut script = Script::Normal;
+        for frame in &self.html {
+            match frame.effect {
+                HtmlEffect::Sub => script = Script::Sub,
+                HtmlEffect::Sup => script = Script::Sup,
+                _ => {}
+            }
+        }
+        script
+    }
+
+    fn html_link(&self) -> Option<String> {
+        self.html.iter().rev().find_map(|frame| frame.href.clone())
+    }
+
+    fn inline_html(&mut self, raw: &str) {
+        let Some(action) = html::inline_action(raw) else {
+            return;
+        };
+        match action {
+            html::InlineAction::Start { name, attrs } => self.inline_start(&name, &attrs),
+            html::InlineAction::End { name } => {
+                if let Some(pos) = self.html.iter().rposition(|frame| frame.name == name) {
+                    self.html.truncate(pos);
+                }
+            }
+        }
+    }
+
+    fn inline_start(&mut self, name: &str, attrs: &[(String, String)]) {
+        if self.in_drop() {
+            if is_drop_element(name) {
+                self.html.push(HtmlFrame {
+                    name: name.to_owned(),
+                    effect: HtmlEffect::Drop,
+                    href: None,
+                });
+            }
+            return;
+        }
+        let effect = match name {
+            "b" | "strong" => Some(HtmlEffect::Bold),
+            "i" | "em" => Some(HtmlEffect::Italic),
+            "u" => Some(HtmlEffect::Underline),
+            "s" | "del" | "strike" => Some(HtmlEffect::Strike),
+            "code" | "kbd" | "samp" | "tt" => Some(HtmlEffect::Code),
+            "mark" => Some(HtmlEffect::Highlight),
+            "sub" => Some(HtmlEffect::Sub),
+            "sup" => Some(HtmlEffect::Sup),
+            _ if is_drop_element(name) => Some(HtmlEffect::Drop),
+            _ => None,
+        };
+        if let Some(effect) = effect {
+            self.html.push(HtmlFrame {
+                name: name.to_owned(),
+                effect,
+                href: None,
+            });
+            return;
+        }
+        match name {
+            "br" => self.push("\n", false),
+            "a" => {
+                if let Some(href) = html::attr(attrs, "href").and_then(html::safe_href) {
+                    self.html.push(HtmlFrame {
+                        name: name.to_owned(),
+                        effect: HtmlEffect::Link,
+                        href: Some(href),
+                    });
+                }
+            }
+            "img" => self.inline_image(attrs),
+            _ => {}
+        }
+    }
+
+    fn inline_image(&mut self, attrs: &[(String, String)]) {
+        let Some(src) = html::attr(attrs, "src")
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return;
+        };
+        self.flush();
+        let marker = self.items.last_mut().and_then(|item| item.marker.take());
+        let depth = self.items.last().map_or(0, |item| item.depth);
+        self.document.blocks.push(Block {
+            kind: Kind::Image(ImageSpec {
+                dest: src.to_owned(),
+                alt: html::attr(attrs, "alt").unwrap_or_default().to_owned(),
+                width: html::attr(attrs, "width").and_then(html::parse_length),
+                height: html::attr(attrs, "height").and_then(html::parse_length),
+            }),
+            align: html::attr(attrs, "align")
+                .and_then(html::parse_align)
+                .unwrap_or(Alignment::None),
+            quotes: self.quotes,
+            depth,
+            marker,
+            ..Block::default()
+        });
+    }
+
+    fn event(&mut self, event: Event<'_>) {
+        match event {
+            Event::Start(Tag::HtmlBlock) => {
+                self.flush();
+                self.html_block = Some(String::new());
+            }
+            Event::End(TagEnd::HtmlBlock) => {
+                if let Some(source) = self.html_block.take() {
+                    if self.options.html {
+                        self.document
+                            .blocks
+                            .extend(html::blocks(&source, self.quotes));
+                    } else {
+                        self.literal_html(&source);
+                    }
+                }
+                self.html.clear();
+            }
+            Event::Html(line) => {
+                if let Some(source) = self.html_block.as_mut() {
+                    source.push_str(&line);
+                } else if self.options.html {
+                    self.flush();
+                    self.document
+                        .blocks
+                        .extend(html::blocks(&line, self.quotes));
+                } else {
+                    self.literal_html(&line);
+                }
+            }
+            Event::Start(Tag::Paragraph) => self.open(Kind::Paragraph),
+            Event::Start(Tag::Heading { level, .. }) => {
+                self.flush();
+                self.open(Kind::Heading(match level {
+                    HeadingLevel::H1 => 1,
+                    HeadingLevel::H2 => 2,
+                    HeadingLevel::H3 => 3,
+                    HeadingLevel::H4 => 4,
+                    HeadingLevel::H5 => 5,
+                    HeadingLevel::H6 => 6,
+                }));
+            }
+            Event::Start(Tag::CodeBlock(kind)) => {
+                self.flush();
+                self.code_block = true;
+                self.open(Kind::Code);
+                if let (CodeBlockKind::Fenced(info), Some(block)) = (kind, self.current.as_mut()) {
+                    block.language = info.split_whitespace().next().map(str::to_owned);
+                }
+            }
+            Event::Start(Tag::BlockQuote(_)) => {
+                self.flush();
+                self.quotes += 1;
+            }
+            Event::End(TagEnd::BlockQuote(_)) => {
+                self.flush();
+                self.quotes = self.quotes.saturating_sub(1);
+            }
+            Event::End(TagEnd::Paragraph | TagEnd::Heading(_)) => {
+                self.flush();
+                self.html.clear();
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                self.flush();
+                self.code_block = false;
+            }
+            Event::Start(Tag::Strong) => self.bold += 1,
+            Event::End(TagEnd::Strong) => self.bold = self.bold.saturating_sub(1),
+            Event::Start(Tag::Emphasis) => self.italic += 1,
+            Event::End(TagEnd::Emphasis) => self.italic = self.italic.saturating_sub(1),
+            Event::Start(Tag::Strikethrough) => self.strike += 1,
+            Event::End(TagEnd::Strikethrough) => self.strike = self.strike.saturating_sub(1),
+            Event::Start(Tag::Link { dest_url, .. }) => self.link = Some(dest_url.into_string()),
+            Event::End(TagEnd::Link) => self.link = None,
+            Event::FootnoteReference(label) => self.push(&format!("[{label}]"), false),
+            Event::Start(Tag::FootnoteDefinition(label)) => {
+                self.flush();
+                self.open(Kind::Paragraph);
+                self.push(&format!("[{label}]: "), false);
+            }
+            Event::End(TagEnd::FootnoteDefinition) => self.flush(),
+            Event::Start(Tag::List(start)) => {
+                self.flush();
+                self.lists.push(start);
+            }
+            Event::End(TagEnd::List(_)) => {
+                self.flush();
+                self.lists.pop();
+            }
+            Event::Start(Tag::Item) => {
+                self.flush();
+                let marker = match self.lists.last_mut() {
+                    Some(Some(number)) => {
+                        let value = *number;
+                        *number = number.saturating_add(1);
+                        Marker::Ordered(value)
+                    }
+                    _ => Marker::Bullet,
+                };
+                self.items.push(Item {
+                    marker: Some(marker),
+                    depth: self.lists.len(),
+                });
+            }
+            Event::End(TagEnd::Item) => {
+                if self.items.last().is_some_and(|i| i.marker.is_some()) {
+                    self.open(Kind::Paragraph);
+                }
+                self.flush();
+                self.html.clear();
+                self.items.pop();
+            }
+            Event::TaskListMarker(checked) => {
+                if let Some(block) = self.current.as_mut() {
+                    block.marker = Some(Marker::Task(checked));
+                } else if let Some(item) = self.items.last_mut() {
+                    item.marker = Some(Marker::Task(checked));
+                }
+            }
+            Event::Text(text) => self.push(&text, false),
+            Event::Code(text) => self.push(&text, true),
+            Event::InlineHtml(raw) => {
+                if self.options.html {
+                    self.inline_html(&raw);
+                } else {
+                    self.push(&raw, false);
+                }
+            }
+            Event::SoftBreak => self.push(" ", false),
+            Event::HardBreak => self.push("\n", false),
+            Event::Rule => {
+                self.flush();
+                self.open(Kind::Rule);
+                self.flush();
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_drop_element(name: &str) -> bool {
+    matches!(
+        name,
+        "script" | "style" | "iframe" | "object" | "noscript" | "template" | "svg"
+    )
+}
