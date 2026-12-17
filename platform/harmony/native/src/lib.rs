@@ -78,6 +78,7 @@ mod bridge {
         document: u64,
         block: u64,
         part: u64,
+        fragment: u64,
         command: u8,
         subscription: u64,
         sequence: u64,
@@ -85,7 +86,9 @@ mod bridge {
         let Some(handle) = (unsafe { handle.as_ref() }) else {
             return false;
         };
-        let (Ok(block), Ok(part)) = (usize::try_from(block), usize::try_from(part)) else {
+        let (Ok(block), Ok(part), Ok(fragment)) =
+            (usize::try_from(block), usize::try_from(part), usize::try_from(fragment))
+        else {
             return false;
         };
         if command > PAGE_DOWN && command != CANCEL_REVEAL && command != STOP {
@@ -93,7 +96,9 @@ mod bridge {
         }
         handle.0.accessibility(Request {
             document,
-            key: jade_markdown::AccessibilityId { block, part },
+            key: jade_markdown::accessibility::AccessibilityReadingId {
+                owner: jade_markdown::AccessibilityId { block, part }, fragment,
+            },
             command,
             subscription,
             sequence,

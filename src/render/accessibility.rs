@@ -61,6 +61,68 @@ impl Layout {
         Some([rect.left, rect.top, rect.right, rect.bottom])
     }
 
+    /// Optional leaf projection for consumers that focus text and links as
+    /// siblings. The default semantic tree and text APIs are unchanged.
+    pub fn accessibility_reading_window<'a>(
+        &'a self,
+        document: &'a ReaderDocument,
+        first_block: usize,
+        visible: Range<f32>,
+        focus: Option<crate::accessibility::AccessibilityReadingId>,
+    ) -> Vec<crate::accessibility::AccessibilityReadingNode<'a>> {
+        use crate::accessibility::AccessibilityReadingNode as ReadingNode;
+        let semantic = self.accessibility_window_with_focus(
+            document, first_block, visible.clone(), focus.map(|id| id.owner),
+        );
+        let geometry = SemanticWindow {
+            layout: self, document, first_block,
+            nodes: Vec::new(), limit: ACCESSIBILITY_MAX_NODES, text: Cell::new(None),
+        };
+        let mut nodes = Vec::with_capacity(ACCESSIBILITY_MAX_NODES);
+        let mut requested = None;
+        for original in semantic {
+            let Some(pieces) = document.reading_pieces(original.id) else { continue };
+            for mut piece in pieces {
+                if piece.id.fragment == 0 && original.role != AccessibilityRole::Link {
+                    // Keep actual measured toolbar labels, collection geometry
+                    // and platform-independent legacy actions for uncut nodes.
+                    piece.source.node = original;
+                } else {
+                    let Some(local) = original.id.block.checked_sub(first_block) else { continue };
+                    let Some(paint) = self.blocks.get(local) else { continue };
+                    // ArkUI can focus one rectangle. Use a real visible line
+                    // fragment, not the union across other text on wrapped or
+                    // bidirectional lines. A link remains one spoken stop.
+                    piece.source.node.bounds = geometry.text_focus_bounds(
+                        &piece.source, paint, local, &visible, true,
+                    ).map(|rect| [rect.left, rect.top, rect.right, rect.bottom]);
+                    if piece.source.node.bounds.is_none() { continue; }
+                }
+                let node = ReadingNode { id: piece.id, node: piece.source.node };
+                if Some(node.id) == focus {
+                    requested = Some(node);
+                } else if nodes.len() < ACCESSIBILITY_MAX_NODES {
+                    nodes.push(node);
+                } else if node.node.action.is_some() {
+                    // Fragment expansion must not crowd a visible real
+                    // link or Copy action out of the original budget.
+                    if let Some(passive) = nodes.iter().rposition(|n| n.node.action.is_none()) {
+                        nodes[passive] = node;
+                    }
+                }
+            }
+        }
+        if let Some(node) = requested {
+            if nodes.len() == ACCESSIBILITY_MAX_NODES {
+                let free = nodes.iter().rposition(|n| n.node.action.is_none()).unwrap_or(nodes.len() - 1);
+                nodes.remove(free);
+            }
+            nodes.push(node);
+        }
+        nodes.sort_by_cached_key(|node| document.reading_order(node.id));
+        nodes
+    }
+
     /// Source semantics in the measured visible vertical range and a small
     /// nearby margin. Use the same document and source block base used to build
     /// this layout. This does not parse/measure off-screen blocks or emit events.
@@ -344,6 +406,17 @@ impl<'doc> SemanticWindow<'doc> {
         local: usize,
         band: &Range<f32>,
     ) -> Option<Rect> {
+        self.text_focus_bounds(source, paint, local, band, false)
+    }
+
+    fn text_focus_bounds(
+        &self,
+        source: &SourceNode<'_>,
+        paint: &BlockPaint,
+        local: usize,
+        band: &Range<f32>,
+        single_text_rect: bool,
+    ) -> Option<Rect> {
         let clip = |r: Rect| {
             let top = r.top.max(band.start);
             let bottom = r.bottom.min(band.end);
@@ -447,11 +520,16 @@ impl<'doc> SemanticWindow<'doc> {
                     start,
                     end,
                 };
-                self.layout
-                    .document_match_rects(hit, self.first_block)?
-                    .into_iter()
-                    .filter_map(clip)
-                    .reduce(union)
+                let rects = self.layout.document_match_rects(hit, self.first_block)?
+                    .into_iter().filter_map(clip);
+                if single_text_rect {
+                    rects.max_by(|a, b| {
+                        (a.width() * a.height()).total_cmp(&(b.width() * b.height()))
+                            .then_with(|| b.top.total_cmp(&a.top))
+                    })
+                } else {
+                    rects.reduce(union)
+                }
             }
         }
     }

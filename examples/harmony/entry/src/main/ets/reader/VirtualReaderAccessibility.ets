@@ -20,6 +20,7 @@ enum VirtualRole {
 interface SourceEntry {
   block: string;
   part: string;
+  fragment: string;
   role: number;
   heading: number;
   action: number;
@@ -47,11 +48,14 @@ interface WireFrame {
   rects: number[][];
   beforeBlock?: string;
   beforePart?: string;
+  beforeFragment?: string;
   afterBlock?: string;
   afterPart?: string;
+  afterFragment?: string;
   focusSequence?: string;
   focusBlock?: string;
   focusPart?: string;
+  focusFragment?: string;
 }
 
 interface Continuation {
@@ -67,6 +71,7 @@ export class VirtualReaderNode {
   document: string;
   block: string;
   part: string;
+  fragment: string;
   role: number = 0;
   heading: number = 0;
   action: number = 0;
@@ -94,7 +99,8 @@ export class VirtualReaderNode {
     this.document = document;
     this.block = item.block;
     this.part = item.part;
-    this.key = document + ':' + item.block + ':' + item.part;
+    this.fragment = item.fragment;
+    this.key = document + ':' + item.block + ':' + item.part + ':' + item.fragment;
     this.updateSemantics(item);
   }
 
@@ -105,7 +111,7 @@ export class VirtualReaderNode {
     this.checked = item.checked;
     this.label = item.label;
     this.parentKey = item.parentBlock !== undefined && item.parentPart !== undefined ?
-      this.document + ':' + item.parentBlock + ':' + item.parentPart : '';
+      this.document + ':' + item.parentBlock + ':' + item.parentPart + ':0' : '';
     this.listDepth = item.listDepth ?? 0;
     this.listOrdinal = item.listOrdinal ?? '';
     this.quoteDepth = item.quoteDepth ?? 0;
@@ -214,9 +220,9 @@ export class VirtualReaderAccessibility {
     }
   }
 
-  private findNode(block?: string, part?: string): VirtualReaderNode | undefined {
-    if (block === undefined || part === undefined) { return undefined; }
-    const key: string = this.document + ':' + block + ':' + part;
+  private findNode(block?: string, part?: string, fragment?: string): VirtualReaderNode | undefined {
+    if (block === undefined || part === undefined || fragment === undefined) { return undefined; }
+    const key: string = this.document + ':' + block + ':' + part + ':' + fragment;
     return this.nodes.find((node: VirtualReaderNode): boolean => node.key === key);
   }
 
@@ -244,7 +250,7 @@ export class VirtualReaderAccessibility {
       document: this.document, lease: this.lease, sequence: this.sequence.toString(), scheduled: false
     };
     if (!bridge.virtualAccessibilityReveal(session, pending.document,
-      pending.lease, node.block, node.part, forward, pending.sequence)) { return; }
+      pending.lease, node.block, node.part, node.fragment, forward, pending.sequence)) { return; }
     this.pending = pending;
     // Bound the lifetime of a request if the surface disappears before its acknowledgement.
     this.deadline = setTimeout((): void => { this.cancelContinuation(); }, 2000);
@@ -254,7 +260,7 @@ export class VirtualReaderAccessibility {
     const pending = this.pending;
     if (!pending || pending.scheduled || pending.document !== wire.document ||
         pending.lease !== wire.lease || pending.sequence !== wire.focusSequence) { return; }
-    const target = this.findNode(wire.focusBlock, wire.focusPart);
+    const target = this.findNode(wire.focusBlock, wire.focusPart, wire.focusFragment);
     const context = this.context;
     if (!context || !target) { this.releaseContinuation(); return; }
     pending.scheduled = true;
@@ -262,7 +268,7 @@ export class VirtualReaderAccessibility {
       if (this.pending !== pending) { return false; }
       this.releaseContinuation();
       return this.enabled && this.visible && this.document === pending.document && this.lease === pending.lease &&
-        this.findNode(target.block, target.part) === target && target.width > 0 && target.height > 0;
+        this.findNode(target.block, target.part, target.fragment) === target && target.width > 0 && target.height > 0;
     });
   }
 
@@ -280,7 +286,7 @@ export class VirtualReaderAccessibility {
       const byKey: Map<string, VirtualReaderNode> = new Map();
       this.nodes.forEach((node: VirtualReaderNode) => { byKey.set(node.key, node); });
       this.nodes = wire.items.map((item: SourceEntry): VirtualReaderNode => {
-        const key = wire.document + ':' + item.block + ':' + item.part;
+        const key = wire.document + ':' + item.block + ':' + item.part + ':' + item.fragment;
         const kept = byKey.get(key);
         if (!kept) { return new VirtualReaderNode(wire.document, item); }
         kept.updateSemantics(item);
@@ -289,7 +295,8 @@ export class VirtualReaderAccessibility {
     }
     if (wire.rects.length !== this.nodes.length) { return; }
     this.nodes.forEach((node: VirtualReaderNode, i: number) => { node.bounds(wire.rects[i], density); });
-    this.setEdges(this.findNode(wire.beforeBlock, wire.beforePart), this.findNode(wire.afterBlock, wire.afterPart));
+    this.setEdges(this.findNode(wire.beforeBlock, wire.beforePart, wire.beforeFragment),
+      this.findNode(wire.afterBlock, wire.afterPart, wire.afterFragment));
     if (wire.replace) { this.update?.(this.nodes); }
     this.receiveFocus(wire);
   }
@@ -297,7 +304,8 @@ export class VirtualReaderAccessibility {
   activate(node: VirtualReaderNode): void {
     const session = this.session;
     if (session && this.enabled && node.action > 0) {
-      bridge.virtualAccessibilityAction(session, node.document, this.lease, node.block, node.part, node.action);
+      bridge.virtualAccessibilityAction(session, node.document, this.lease,
+        node.block, node.part, node.fragment, node.action);
     }
   }
 }

@@ -746,7 +746,7 @@ impl Reader {
             accessibility::ACTIVATE | accessibility::COPY => {
                 let event = accessibility::action_event(
                     page.document(),
-                    request.key,
+                    request.key.owner,
                     request.command == accessibility::COPY,
                     &self.theme,
                 );
@@ -770,7 +770,7 @@ impl Reader {
                 if let Some((key, anchor)) = accessibility::neighbor(
                     document, request.key, ahead, &self.theme, self.toolbar.is_some(),
                 )
-                .and_then(|key| Some((key, document.accessibility_anchor(key)?)))
+                .and_then(|key| Some((key, document.accessibility_reading_anchor(key)?)))
                 {
                     if page.reveal_accessibility(&self.renderer, &self.theme, anchor) {
                         reply.target = Some(key);

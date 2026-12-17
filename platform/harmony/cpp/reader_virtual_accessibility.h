@@ -132,7 +132,8 @@ public:
                 if (i) { out += ','; }
                 const auto& row = current_[i];
                 out += "{\"block\":\"" + std::to_string(row.key.block) + "\",\"part\":\"" +
-                    std::to_string(row.key.part) + "\",\"role\":" + std::to_string(row.role) +
+                    std::to_string(row.key.part) + "\",\"fragment\":\"" + std::to_string(row.key.fragment) +
+                    "\",\"role\":" + std::to_string(row.role) +
                     ",\"heading\":" + std::to_string(row.heading) +
                     ",\"action\":" + std::to_string(row.action) +
                     ",\"checked\":" + std::to_string(row.checked) + ",\"label\":";
@@ -179,8 +180,15 @@ private:
         int8_t checked;
         std::shared_ptr<const std::string> name;
     };
-    static bool Less(JmA11yKey a, JmA11yKey b) { return a.block != b.block ? a.block < b.block : a.part < b.part; }
-    static bool Same(JmA11yKey a, JmA11yKey b) { return a.block == b.block && a.part == b.part; }
+    static bool Less(JmA11yKey a, JmA11yKey b)
+    {
+        if (a.block != b.block) { return a.block < b.block; }
+        return a.part != b.part ? a.part < b.part : a.fragment < b.fragment;
+    }
+    static bool Same(JmA11yKey a, JmA11yKey b)
+    {
+        return a.block == b.block && a.part == b.part && a.fragment == b.fragment;
+    }
     static bool Focusable(const Row& row)
     {
         return row.role != kTable && (row.role == kTask || row.role == kTableCell ||
@@ -197,7 +205,9 @@ private:
         out += name;
         out += "Block\":\"" + std::to_string(key->block) + "\",\"";
         out += name;
-        out += "Part\":\"" + std::to_string(key->part) + '"';
+        out += "Part\":\"" + std::to_string(key->part) + "\",\"";
+        out += name;
+        out += "Fragment\":\"" + std::to_string(key->fragment) + '"';
     }
     static bool SameSemantics(const Row& a, const Row& b)
     {

@@ -1,7 +1,8 @@
 //! Harmony projection of the reusable renderer's accessibility window.
 //! This only projects already measured rectangles; it owns no accessibility policy or layout.
 use jade_markdown::{
-    skia::Font, AccessibilityAction, AccessibilityId, AccessibilityRole, Event, ReaderDocument, Theme,
+    accessibility::AccessibilityReadingId, skia::Font, AccessibilityAction, AccessibilityId,
+    AccessibilityRole, Event, ReaderDocument, Theme,
 };
 
 use crate::page::View;
@@ -12,6 +13,7 @@ use std::ffi::c_void;
 pub(super) struct RawKey {
     block: u64,
     part: u64,
+    fragment: u64,
 }
 
 impl From<AccessibilityId> for RawKey {
@@ -19,7 +21,16 @@ impl From<AccessibilityId> for RawKey {
         Self {
             block: value.block as u64,
             part: value.part as u64,
+            fragment: 0,
         }
+    }
+}
+
+impl From<AccessibilityReadingId> for RawKey {
+    fn from(value: AccessibilityReadingId) -> Self {
+        let mut key = Self::from(value.owner);
+        key.fragment = value.fragment as u64;
+        key
     }
 }
 
@@ -72,16 +83,16 @@ pub(super) struct RawWindow {
 
 // Keep the layout checked against reader_accessibility_wire.h on both supported ABIs.
 #[cfg(target_pointer_width = "64")]
-const _: [(); 72] = [(); std::mem::size_of::<RawWindow>()];
+const _: [(); 80] = [(); std::mem::size_of::<RawWindow>()];
 #[cfg(target_pointer_width = "64")]
-const _: [(); 112] = [(); std::mem::size_of::<RawNode>()];
+const _: [(); 128] = [(); std::mem::size_of::<RawNode>()];
 
 pub(super) type Emit = unsafe extern "C" fn(*mut c_void, *const RawWindow) -> bool;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Request {
     pub document: u64,
-    pub key: AccessibilityId,
+    pub key: AccessibilityReadingId,
     pub command: u8,
     pub subscription: u64,
     pub sequence: u64,
@@ -99,7 +110,7 @@ pub(super) const STOP: u8 = 9;
 #[derive(Clone, Copy)]
 pub(super) struct FocusReceipt {
     pub sequence: u64,
-    pub target: Option<AccessibilityId>,
+    pub target: Option<AccessibilityReadingId>,
 }
 
 pub(super) struct Projection {
@@ -155,14 +166,14 @@ fn spoken(role: AccessibilityRole, label: &str) -> bool {
 /// This asks the source only; it does not traverse or measure an offscreen tree.
 pub(super) fn neighbor(
     document: &ReaderDocument,
-    mut from: AccessibilityId,
+    mut from: AccessibilityReadingId,
     forward: bool,
     theme: &Theme,
     copy_visible: bool,
-) -> Option<AccessibilityId> {
+) -> Option<AccessibilityReadingId> {
     for _ in 0..128 {
-        let next = document.accessibility_neighbor_with_theme(from, forward, theme)?;
-        let node = document.accessibility_read(next)?;
+        let next = document.accessibility_reading_neighbor(from, forward, theme)?;
+        let node = document.accessibility_read(next.owner)?;
         if spoken(node.role, node.label) && (node.role != AccessibilityRole::CodeCopy || copy_visible) {
             return Some(next);
         }
@@ -189,7 +200,7 @@ pub(super) fn publish(
     }
     let requested_focus = focus.and_then(|reply| reply.target);
     let visible = view.scroll..view.scroll + geometry.height as f32 / geometry.zoom;
-    let nodes = view.layout.accessibility_window_with_focus(
+    let nodes = view.layout.accessibility_reading_window(
         document,
         view.first,
         visible.clone(),
@@ -198,7 +209,8 @@ pub(super) fn publish(
     let mut wire = Vec::with_capacity(nodes.len().min(128));
     let mut begin = None;
     let mut end = None;
-    for node in nodes.iter().take(128) {
+    for reading in nodes.iter().take(128) {
+        let node = &reading.node;
         let mut label = node.label;
         let bounds = if node.role == AccessibilityRole::CodeCopy {
             let Some(button) = toolbar_font.and_then(|font| view.layout
@@ -218,8 +230,8 @@ pub(super) fn publish(
         }
         let rect = bounds.and_then(|r| geometry.rect(r));
         if rect.is_some() && spoken(node.role, label) {
-            begin.get_or_insert(node.id);
-            end = Some(node.id);
+            begin.get_or_insert(reading.id);
+            end = Some(reading.id);
         }
         let mut flags = 0;
         if node.parent.is_some() {
@@ -273,7 +285,7 @@ pub(super) fn publish(
             None => 0,
         };
         wire.push(RawNode {
-            key: node.id.into(),
+            key: reading.id.into(),
             parent: node.parent.map(Into::into).unwrap_or_default(),
             label: label.as_ptr(),
             label_length: label.len(),

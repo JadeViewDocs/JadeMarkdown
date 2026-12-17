@@ -20,7 +20,7 @@ using SemanticUpdate = bool (*)(void*, const JmA11yWindow*);
 Handle* jm_oh_reader_new(void*, Notify, Release, SemanticUpdate);
 void jm_oh_reader_close(Handle*);
 bool jm_oh_reader_document(const Handle*, const uint8_t*, size_t, bool, uint64_t);
-bool jm_oh_reader_accessibility(const Handle*, uint64_t, uint64_t, uint64_t, uint8_t, uint64_t, uint64_t);
+bool jm_oh_reader_accessibility(const Handle*, uint64_t, uint64_t, uint64_t, uint64_t, uint8_t, uint64_t, uint64_t);
 void jm_oh_reader_surface(const Handle*, uint64_t);
 void jm_oh_reader_size(const Handle*, uint32_t, uint32_t, float, float);
 void jm_oh_reader_visible(const Handle*, bool);
@@ -253,7 +253,7 @@ napi_value VirtualAccessibility(napi_env env, napi_callback_info info)
     }
     if (changed) {
         // Commands 0/9 are subscribe/unsubscribe, separate from renderer actions.
-        jm_oh_reader_accessibility(session->reader, session->document, 0, 0, enabled ? 0 : 9, lease, 0);
+        jm_oh_reader_accessibility(session->reader, session->document, 0, 0, 0, enabled ? 0 : 9, lease, 0);
     }
     char text[24];
     const auto end = std::to_chars(text, text + sizeof(text), lease);
@@ -275,43 +275,44 @@ bool Decimal(napi_env env, napi_value value, uint64_t& out)
 
 napi_value VirtualAccessibilityAction(napi_env env, napi_callback_info info)
 {
-    napi_value a[6]{};
+    napi_value a[7]{};
     Session* session;
     uint64_t document = 0, lease = 0;
     JmA11yKey key{};
     uint32_t action = 0;
-    if (!Args(env, info, 6, a) || !(session = Get(env, a[0])) || !session->reader ||
+    if (!Args(env, info, 7, a) || !(session = Get(env, a[0])) || !session->reader ||
         !Decimal(env, a[1], document) || !Decimal(env, a[2], lease) ||
         !Decimal(env, a[3], key.block) || !Decimal(env, a[4], key.part) ||
-        !UInt(env, a[5], 2, action) || !action) { return Empty(env); }
+        !Decimal(env, a[5], key.fragment) || !UInt(env, a[6], 2, action) || !action) { return Empty(env); }
     {
         std::lock_guard lock(session->port->frames);
         if (!session->port->tree.Allows(document, lease, key, static_cast<uint8_t>(action))) { return Empty(env); }
     }
-    jm_oh_reader_accessibility(session->reader, document, key.block, key.part,
+    jm_oh_reader_accessibility(session->reader, document, key.block, key.part, key.fragment,
         static_cast<uint8_t>(action), lease, 0);
     return Empty(env);
 }
 
 napi_value VirtualAccessibilityReveal(napi_env env, napi_callback_info info)
 {
-    napi_value a[7]{};
+    napi_value a[8]{};
     Session* session;
     uint64_t document = 0, lease = 0, sequence = 0;
     JmA11yKey key{};
     bool forward = false;
     bool won = false;
-    if (Args(env, info, 7, a) && (session = Get(env, a[0])) && session->reader &&
+    if (Args(env, info, 8, a) && (session = Get(env, a[0])) && session->reader &&
         Decimal(env, a[1], document) && Decimal(env, a[2], lease) &&
         Decimal(env, a[3], key.block) && Decimal(env, a[4], key.part) &&
-        napi_get_value_bool(env, a[5], &forward) == napi_ok && Decimal(env, a[6], sequence)) {
+        Decimal(env, a[5], key.fragment) && napi_get_value_bool(env, a[6], &forward) == napi_ok &&
+        Decimal(env, a[7], sequence)) {
         {
             std::lock_guard lock(session->port->frames);
             won = session->port->tree.BeginReveal(document, lease, key, forward, sequence);
         }
         if (won) {
             // Queue after releasing the snapshot lock; the worker owns layout.
-            won = jm_oh_reader_accessibility(session->reader, document, key.block, key.part,
+            won = jm_oh_reader_accessibility(session->reader, document, key.block, key.part, key.fragment,
                 forward ? 4 : 3, lease, sequence);
             if (!won) {
                 std::lock_guard lock(session->port->frames);
@@ -336,7 +337,7 @@ napi_value VirtualAccessibilityCancel(napi_env env, napi_callback_info info)
         std::lock_guard lock(session->port->frames);
         session->port->tree.CancelReveal(document, lease, sequence);
     }
-    jm_oh_reader_accessibility(session->reader, document, 0, 0, 7, lease, sequence);
+    jm_oh_reader_accessibility(session->reader, document, 0, 0, 0, 7, lease, sequence);
     return Empty(env);
 }
 

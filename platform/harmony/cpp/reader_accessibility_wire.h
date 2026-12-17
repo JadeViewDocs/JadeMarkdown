@@ -10,6 +10,7 @@ extern "C" {
 struct JmA11yKey {
     uint64_t block;
     uint64_t part;
+    uint64_t fragment;
 };
 enum JmA11yFlags : uint32_t {
     JmA11yHasParent = 1U << 0,
@@ -58,9 +59,9 @@ struct JmA11yWindow {
     uint32_t flags; // JmA11yWindowFlags
 };
 }
-static_assert(sizeof(JmA11yKey) == 16);
+static_assert(sizeof(JmA11yKey) == 24);
 static_assert(sizeof(JmA11yContext) == 40);
-static_assert(sizeof(JmA11yNode) == 112);
-static_assert(sizeof(JmA11yWindow) == 72);
+static_assert(sizeof(JmA11yNode) == 128);
+static_assert(sizeof(JmA11yWindow) == 80);
 
 #endif

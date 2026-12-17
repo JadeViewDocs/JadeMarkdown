@@ -1,5 +1,6 @@
 //! Bounded, source-addressed reader semantics. System accessibility adapters
 //! own focus, document generations, screen transforms, and platform actions.
+pub(crate) mod linear;
 pub(crate) mod source;
 
 #[cfg(target_os = "windows")]
@@ -110,6 +111,29 @@ pub struct AccessibilityNode<'a> {
     pub action: Option<AccessibilityAction>,
 }
 
+
+/// Identity for the optional source-ordered reading projection. The original
+/// semantic owner still owns activation and document membership. A nonzero
+/// fragment identifies a disjoint source slice, independent of width.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct AccessibilityReadingId {
+    pub owner: AccessibilityId,
+    pub fragment: usize,
+}
+
+impl From<AccessibilityId> for AccessibilityReadingId {
+    fn from(owner: AccessibilityId) -> Self {
+        Self { owner, fragment: 0 }
+    }
+}
+
+/// One spoken stop in the flat reader window. An actionable link has its
+/// original semantic owner and is never repeated in plain-text labels.
+#[derive(Clone, Copy, Debug)]
+pub struct AccessibilityReadingNode<'a> {
+    pub id: AccessibilityReadingId,
+    pub node: AccessibilityNode<'a>,
+}
 
 /// A measured cluster of display text. Position and advance are logical
 /// pixels measured in the run's writing direction, from its leading edge.
