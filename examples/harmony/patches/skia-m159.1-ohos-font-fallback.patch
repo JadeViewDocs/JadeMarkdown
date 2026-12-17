@@ -1,0 +1,99 @@
+diff --git a/src/ports/SkFontMgr_custom.cpp b/src/ports/SkFontMgr_custom.cpp
+index c57977e..aec0a7f 100644
+--- a/src/ports/SkFontMgr_custom.cpp
++++ b/src/ports/SkFontMgr_custom.cpp
+@@ -20,6 +20,7 @@
+ #include "src/ports/SkFontMgr_custom.h"
+ 
+ #include <array>
++#include <cstring>
+ #include <limits>
+ #include <memory>
+ 
+@@ -189,10 +190,84 @@ sk_sp<SkTypeface> SkFontMgr_Custom::onMatchFamilyStyle(const char familyName[],
+ }
+ 
+ sk_sp<SkTypeface> SkFontMgr_Custom::onMatchFamilyStyleCharacter(
+-    const char familyName[], const SkFontStyle&,
++    const char familyName[], const SkFontStyle& style,
+     const char* bcp47[], int bcp47Count,
+-    SkUnichar) const
++    SkUnichar character) const
+ {
++#if defined(__OHOS__)
++    // Skia's generic directory manager loads installed fonts but does not
++    // implement character fallback. Keep both layout and paint in Skia.
++    auto covers = [character](sk_sp<SkTypeface> face) -> sk_sp<SkTypeface> {
++        return face && face->unicharToGlyph(character) ? std::move(face) : nullptr;
++    };
++    auto family = [this, &covers, &style](const char* name) {
++        return covers(this->matchFamilyStyle(name, style));
++    };
++    auto locale = [bcp47, bcp47Count](const char* name, size_t length) {
++        for (int i = 0; i < bcp47Count; ++i) {
++            if (bcp47[i] && std::strncmp(bcp47[i], name, length) == 0) {
++                return true;
++            }
++        }
++        return false;
++    };
++
++    // Resolve system color emoji and flags before generic symbols. This is
++    // lazy: ordinary pages do not open the emoji font to draw Latin or Han.
++    const bool flag = character >= 0x1F1E6 && character <= 0x1F1FF;
++    if (flag || locale("und-Zsye", 8) || (character >= 0x1F300 && character <= 0x1FAFF)) {
++        if (flag) {
++            static const auto flags = this->makeFromFile("/system/fonts/HMOSColorEmojiFlags.ttf");
++            if (auto face = covers(flags)) {
++                return face;
++            }
++        }
++        static const auto emoji = this->makeFromFile("/system/fonts/HMOSColorEmojiCompat.ttf");
++        if (auto face = covers(emoji)) {
++            return face;
++        }
++    }
++    if (familyName) {
++        if (auto face = family(familyName)) {
++            return face;
++        }
++    }
++    if ((character >= 0x2E80 && character <= 0x9FFF) ||
++        (character >= 0xF900 && character <= 0xFAFF) ||
++        (character >= 0x20000 && character <= 0x323AF)) {
++        const bool traditional = locale("zh-Hant", 7) || locale("zh-TW", 5) || locale("zh-HK", 5);
++        const char* preferred = locale("ja", 2) ? "Noto Sans CJK JP"
++                              : locale("ko", 2) ? "Noto Sans CJK KR"
++                              : traditional ? "Noto Sans CJK TC"
++                              : "HarmonyOS Sans SC";
++        if (auto face = family(preferred)) {
++            return face;
++        }
++        if (auto face = family("Noto Sans CJK SC")) {
++            return face;
++        }
++    }
++    if ((character >= 0x0600 && character <= 0x08FF) ||
++        (character >= 0xFB50 && character <= 0xFDFF) ||
++        (character >= 0xFE70 && character <= 0xFEFF)) {
++        if (auto face = family("HarmonyOS Sans Naskh Arabic")) {
++            return face;
++        }
++        if (auto face = family("Noto Naskh Arabic UI")) {
++            return face;
++        }
++    }
++    // Only for unresolved glyphs. SkParagraph caches both hits and misses.
++    for (const auto& set : fFamilies) {
++        const SkString name = set->getFamilyName();
++        if (name.contains("Notdef") || name.contains("NOTDEF") || name.contains("notdef")) {
++            continue;
++        }
++        if (auto face = covers(set->matchStyle(style))) {
++            return face;
++        }
++    }
++#endif
+     return nullptr;
+ }
+ 

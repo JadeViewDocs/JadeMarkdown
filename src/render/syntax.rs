@@ -839,7 +839,8 @@ fn find_syntax<'a>(set: &'a SyntaxSet, language: &str) -> Option<&'a SyntaxRefer
     let lower = token.to_ascii_lowercase();
     let alias = match lower.as_str() {
         "c++" | "cc" | "cxx" => "cpp",
-        "c#" | "cs" => "csharp",
+        // Two Face exposes C# under its file extension, not the fenced csharp token.
+        "c#" | "cs" | "csharp" => "cs",
         "shell" => "bash",
         "yml" => "yaml",
         "md" => "markdown",
@@ -949,5 +950,26 @@ mod tests {
             .map(|segment| (segment.color.r(), segment.color.g(), segment.color.b()))
             .collect();
         assert_ne!(colors, default_colors);
+    }
+}
+
+#[cfg(test)]
+mod csharp_fence_regression {
+    use super::*;
+
+    #[test]
+    fn repository_csharp_fence_has_colored_tokens_and_aliases() {
+        let example = include_str!("../../examples/code-samples.md");
+        let body = example.split_once("```csharp\n").unwrap().1.split_once("\n```").unwrap().0;
+        let syntax = &assets().syntaxes;
+        for name in ["csharp", "cs", "C#", "CSharp", "C# linenos"] {
+            assert_eq!(find_syntax(syntax, name).map(|grammar| grammar.name.as_str()), Some("C#"));
+            assert!(can_highlight(Some(name)), "{name}");
+            let theme = Theme::dark();
+            let segments = highlight(body, Some(name), &theme);
+            assert_eq!(segments.iter().map(|seg|seg.text).collect::<String>(), body);
+            assert!(segments.iter().any(|seg| seg.color != theme.ink && seg.text.contains("public")),
+                "C# keyword needs a real semantic color: {name}");
+        }
     }
 }

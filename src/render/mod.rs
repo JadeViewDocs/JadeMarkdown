@@ -1,6 +1,8 @@
 //! Skia text shaping, layout, painting and hit testing.
 
+mod accessibility;
 mod compact;
+mod document_search;
 mod event;
 mod executor;
 mod layout;
@@ -18,7 +20,7 @@ pub use executor::{RenderExecutor, RenderMode};
 #[cfg(feature = "syntax")]
 pub use layout::HighlightPrefetch;
 pub use layout::{CodeBlock, Layout, LayoutJob, Picture, Renderer, ViewportAnchor, WindowLayout};
-pub use selection::{LinkTip, Match, TextPosition};
+pub use selection::{LinkTip, Match};
 #[cfg(feature = "svg-export")]
 pub use svg_export::{SvgExportError, SvgExportOptions};
 

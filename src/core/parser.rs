@@ -1,6 +1,6 @@
 //! Translate pulldown-cmark events into owned nodes once per document.
 
-use super::{html, Block, Document, Face, ImageSpec, Kind, Marker, ParseOptions, Run, Script};
+use super::{html, model::ListState, Block, Document, Face, ImageSpec, Kind, Marker, ParseOptions, Run, Script};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 struct Item {
@@ -32,13 +32,14 @@ struct HtmlFrame {
 struct Builder {
     document: Document,
     current: Option<Block>,
-    lists: Vec<Option<u64>>,
+    lists: Vec<ListState>,
     items: Vec<Item>,
     quotes: usize,
     bold: usize,
     italic: usize,
     strike: usize,
     link: Option<String>,
+    next_link_start: bool,
     code_block: bool,
     html_block: Option<String>,
     html: Vec<HtmlFrame>,
@@ -106,11 +107,12 @@ impl Builder {
         };
         let strike = self.strike > 0 || self.has_effect(HtmlEffect::Strike);
         let link = self.link.clone().or_else(|| self.html_link());
+        let link_start = std::mem::take(&mut self.next_link_start) && link.is_some();
         let block = self.current.as_mut().expect("opened above");
         if let Some(last) = block
             .runs
             .last_mut()
-            .filter(|r| r.face == face && r.link == link && r.strike == strike)
+            .filter(|r| !link_start && r.face == face && r.link == link && r.strike == strike)
         {
             last.text.push_str(text);
         } else {
@@ -118,6 +120,7 @@ impl Builder {
                 text: text.into(),
                 face,
                 link,
+                link_start,
                 strike,
             });
         }
@@ -175,7 +178,11 @@ impl Builder {
             html::InlineAction::Start { name, attrs } => self.inline_start(&name, &attrs),
             html::InlineAction::End { name } => {
                 if let Some(pos) = self.html.iter().rposition(|frame| frame.name == name) {
+                    let closing_link = self.html[pos].effect == HtmlEffect::Link;
                     self.html.truncate(pos);
+                    if closing_link {
+                        self.next_link_start = self.html_link().is_some();
+                    }
                 }
             }
         }
@@ -221,6 +228,7 @@ impl Builder {
                         effect: HtmlEffect::Link,
                         href: Some(href),
                     });
+                    self.next_link_start = true;
                 }
             }
             "img" => self.inline_image(attrs),
@@ -327,8 +335,14 @@ impl Builder {
             Event::End(TagEnd::Emphasis) => self.italic = self.italic.saturating_sub(1),
             Event::Start(Tag::Strikethrough) => self.strike += 1,
             Event::End(TagEnd::Strikethrough) => self.strike = self.strike.saturating_sub(1),
-            Event::Start(Tag::Link { dest_url, .. }) => self.link = Some(dest_url.into_string()),
-            Event::End(TagEnd::Link) => self.link = None,
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                self.link = Some(dest_url.into_string());
+                self.next_link_start = true;
+            }
+            Event::End(TagEnd::Link) => {
+                self.link = None;
+                self.next_link_start = self.html_link().is_some();
+            }
             Event::FootnoteReference(label) => self.push(&format!("[{label}]"), false),
             Event::Start(Tag::FootnoteDefinition(label)) => {
                 self.flush();
@@ -338,7 +352,7 @@ impl Builder {
             Event::End(TagEnd::FootnoteDefinition) => self.flush(),
             Event::Start(Tag::List(start)) => {
                 self.flush();
-                self.lists.push(start);
+                self.lists.push(ListState::new(start));
             }
             Event::End(TagEnd::List(_)) => {
                 self.flush();
@@ -346,14 +360,10 @@ impl Builder {
             }
             Event::Start(Tag::Item) => {
                 self.flush();
-                let marker = match self.lists.last_mut() {
-                    Some(Some(number)) => {
-                        let value = *number;
-                        *number = number.saturating_add(1);
-                        Marker::Ordered(value)
-                    }
-                    _ => Marker::Bullet,
-                };
+                let marker = self.lists.last_mut().map_or_else(
+                    || ListState::default().item(),
+                    ListState::item,
+                );
                 self.items.push(Item {
                     marker: Some(marker),
                     depth: self.lists.len(),
@@ -369,9 +379,9 @@ impl Builder {
             }
             Event::TaskListMarker(checked) => {
                 if let Some(block) = self.current.as_mut() {
-                    block.marker = Some(Marker::Task(checked));
+                    Marker::set_task(&mut block.marker, checked);
                 } else if let Some(item) = self.items.last_mut() {
-                    item.marker = Some(Marker::Task(checked));
+                    Marker::set_task(&mut item.marker, checked);
                 }
             }
             Event::Text(text) => self.push(&text, false),

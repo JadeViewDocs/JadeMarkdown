@@ -1,4 +1,5 @@
 //! Paint a visible slice of the cached display list.
+use super::document_search::SearchInk;
 use super::layout::Layout;
 use super::paragraph;
 use crate::core::Face;
@@ -47,6 +48,18 @@ impl Layout {
         highlights: &[(Rect, Color)],
         paint_text: &mut impl FnMut(&paragraph::Content, &Canvas, f32, f32),
     ) {
+        self.paint_with_search(canvas, visible, theme, highlights, &[], paint_text);
+    }
+
+    pub(super) fn paint_with_search(
+        &self,
+        canvas: &Canvas,
+        visible: Range<f32>,
+        theme: &Theme,
+        highlights: &[(Rect, Color)],
+        mut search: &[SearchInk],
+        paint_text: &mut impl FnMut(&paragraph::Content, &Canvas, f32, f32),
+    ) {
         if let Some(pool) = &self.paragraph_pool {
             pool.begin_frame();
         }
@@ -59,6 +72,8 @@ impl Layout {
                 break;
             }
             let index = start + offset;
+            let (marks, remaining) = search.split_at(search.partition_point(|ink| ink.block <= index));
+            search = remaining;
             let [x, y] = block.origin;
             if let Some(rect) = block.panel {
                 let radius = theme.code_corner.max(0.0);
@@ -92,7 +107,7 @@ impl Layout {
                 canvas.draw_rect(rect, &Paint::new(Color4f::from(color), None));
             }
             if let Some(extra) = &block.extra {
-                extra.paint(canvas, x, y, theme, &visible, paint_text);
+                extra.paint(canvas, [x, y], theme, &visible, marks, paint_text);
             }
             if let Some((p, pos)) = block.marker.as_deref() {
                 paragraph::paint(p, canvas, pos[0], pos[1]);
@@ -104,7 +119,13 @@ impl Layout {
                 paint_text(title, canvas, pos[0], pos[1]);
             }
             if let Some(content) = cache.cache.get(&index).or(block.content.as_ref()) {
-                paint_text(content, canvas, x, y);
+                if marks.is_empty() {
+                    paint_text(content, canvas, x, y);
+                } else {
+                    paragraph::paint_backgrounds(content, canvas, x, y);
+                    SearchInk::paint_all(marks, canvas);
+                    paragraph::paint_foreground(content, canvas, x, y);
+                }
             }
         }
         if let Some(pool) = &self.paragraph_pool {

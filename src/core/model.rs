@@ -1,5 +1,6 @@
 //! Renderer-independent Markdown document model.
 use pulldown_cmark::Alignment;
+use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
 
 /// Owned Markdown document. Parse again only when the source changes.
 #[derive(Clone, Debug, Default)]
@@ -43,6 +44,7 @@ pub(crate) struct Run {
     pub text: String,
     pub face: Face,
     pub link: Option<String>,
+    pub link_start: bool,
     pub strike: bool,
 }
 
@@ -89,9 +91,46 @@ impl Default for Block {
     }
 }
 
+/// Parsed list facts, independent of wrapping and the visible window.
 #[derive(Clone, Debug)]
-pub(crate) enum Marker {
-    Bullet,
-    Ordered(u64),
-    Task(bool),
+pub(crate) struct Marker {
+    pub ordinal: Option<u64>,
+    pub checked: Option<bool>,
+    pub position: usize,
+    count: Arc<AtomicUsize>,
+}
+
+#[derive(Default)]
+pub(crate) struct ListState {
+    pub next: Option<u64>,
+    count: Arc<AtomicUsize>,
+}
+
+impl ListState {
+    pub fn new(next: Option<u64>) -> Self {
+        Self { next, ..Self::default() }
+    }
+
+    pub fn item(&mut self) -> Marker {
+        let ordinal = self.next;
+        self.next = ordinal.map(|value| value.saturating_add(1));
+        Marker {
+            ordinal,
+            checked: None,
+            position: self.count.fetch_add(1, Ordering::Relaxed) + 1,
+            count: Arc::clone(&self.count),
+        }
+    }
+}
+
+impl Marker {
+    pub fn size(&self) -> usize {
+        // Source lists finish parsing before the document can be published.
+        self.count.load(Ordering::Relaxed)
+    }
+
+    pub fn set_task(previous: &mut Option<Self>, checked: bool) {
+        let marker = previous.get_or_insert_with(|| ListState::default().item());
+        marker.checked = Some(checked);
+    }
 }

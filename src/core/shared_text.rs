@@ -22,6 +22,7 @@ pub(crate) struct StyleRun {
     end: usize,
     pub face: Face,
     pub link: Option<String>,
+    pub link_start: bool,
     pub strike: bool,
 }
 
@@ -49,6 +50,7 @@ impl From<Block> for SharedBlock {
                 end,
                 face: run.face,
                 link: run.link,
+                link_start: run.link_start,
                 strike: run.strike,
             });
         };
@@ -98,6 +100,16 @@ impl SharedBlock {
             let text = &self.text[start..style.end];
             start = style.end;
             (text, style)
+        })
+    }
+
+    pub(crate) fn styled_spans(&self, offset: usize) -> impl Iterator<Item = (std::ops::Range<usize>, &StyleRun)> {
+        let first = self.styles.partition_point(|style| style.end <= offset);
+        let mut start = if first == 0 { 0 } else { self.styles[first - 1].end };
+        self.styles[first..].iter().map(move |style| {
+            let span = start..style.end;
+            start = style.end;
+            (span, style)
         })
     }
 }

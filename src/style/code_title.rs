@@ -1,6 +1,8 @@
 //! Configurable language heading for a code block. Hosts may provide their own heading instead.
 use skia_safe::{Canvas, Color, Color4f, Font, Paint, Rect};
 
+const DEFAULT_FALLBACK: &str = "纯文本";
+
 #[derive(Clone, Debug)]
 pub struct CodeTitleStyle {
     pub enabled: bool,
@@ -17,7 +19,7 @@ impl Default for CodeTitleStyle {
     fn default() -> Self {
         Self {
             enabled: false,
-            fallback: "纯文本".into(),
+            fallback: DEFAULT_FALLBACK.into(),
             aliases: Vec::new(),
             color: Color::from_rgb(154, 164, 178),
             height: 25.0,
@@ -47,6 +49,15 @@ impl CodeTitleStyle {
         {
             return label;
         }
+        Self::standard_label(Some(language), &self.fallback)
+    }
+
+    pub(crate) fn default_label(language: Option<&str>) -> &str {
+        Self::standard_label(language, DEFAULT_FALLBACK)
+    }
+
+    fn standard_label<'a>(language: Option<&'a str>, fallback: &'a str) -> &'a str {
+        let Some(language) = language else { return fallback };
         match language {
             "rust" | "rs" => "Rust",
             "python" | "py" => "Python",
@@ -61,7 +72,7 @@ impl CodeTitleStyle {
             "xml" => "XML",
             "bash" | "sh" => "Shell",
             "powershell" | "pwsh" | "ps1" => "PowerShell",
-            "text" | "plain" | "plaintext" | "txt" => &self.fallback,
+            "text" | "plain" | "plaintext" | "txt" => fallback,
             other => other,
         }
     }

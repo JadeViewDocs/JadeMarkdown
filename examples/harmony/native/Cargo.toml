@@ -1,0 +1,19 @@
+[package]
+name = "jade-markdown-harmony"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+# Do not enable the Desktop prebuilt-only/PDF combination. Keep the existing
+# JadeMarkdown renderer (including Skia Paragraph and syntax), not a second renderer.
+jade-markdown = { path = "../../..", default-features = false, features = ["syntax"] }
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 1

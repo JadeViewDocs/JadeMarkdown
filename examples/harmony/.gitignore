@@ -1,0 +1,10 @@
+/.hvigor
+/.idea
+/.sign
+/oh_modules
+/local.properties
+/build
+/entry/.cxx
+/entry/build
+/entry/oh_modules
+/native/target

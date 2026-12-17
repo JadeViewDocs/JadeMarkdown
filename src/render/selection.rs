@@ -2,31 +2,9 @@
 use super::layout::{BlockPaint, Layout};
 use super::paragraph::Content;
 use super::supplement::Extra;
+use crate::{core::CODE_BODY_CELL, TextPosition};
 use skia_safe::{Contains, Rect};
 use std::ops::Range;
-
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct TextPosition {
-    block: usize,
-    cell: usize,
-    offset: usize,
-}
-
-impl TextPosition {
-    pub fn block(self) -> usize {
-        self.block
-    }
-
-    /// Translate a position in a local viewport to document block numbering.
-    pub fn with_block_base(self, first: usize) -> Option<Self> {
-        Some(Self { block: self.block.checked_add(first)?, ..self })
-    }
-
-    /// Translate a document position into the block numbering of a local viewport.
-    pub fn relative_to_block(self, first: usize) -> Option<Self> {
-        Some(Self { block: self.block.checked_sub(first)?, ..self })
-    }
-}
 
 #[derive(Clone, Debug)]
 pub struct Match {
@@ -55,7 +33,7 @@ impl Region<'_> {
         TextPosition {
             block,
             cell: self.cell,
-            offset: (offset.max(0) as usize).min(self.len()),
+            offset: self.content.source_offset(offset.max(0) as usize).min(self.len()),
         }
     }
     fn len(&self) -> usize {
@@ -72,7 +50,7 @@ impl BlockPaint {
             content: title,
         });
         let body = self.content.as_ref().map(|c| Region {
-            cell: usize::from(title.is_some()),
+            cell: if self.is_code { CODE_BODY_CELL } else { 0 },
             rect: Rect::from_xywh(x, y, c.width(), c.height()),
             content: c,
         });
@@ -257,16 +235,20 @@ impl Layout {
                 continue;
             }
             let text = &r.content.plain;
+            let source = r.content.source_bytes(info.text_range);
+            if source.is_empty() {
+                continue;
+            }
             let (Some(before), Some(cluster)) =
-                (text.get(..info.text_range.start), text.get(info.text_range))
+                (text.get(..source.start), text.get(source))
             else {
                 continue;
             };
             let start = before.encode_utf16().count();
             let glyph = start..start + cluster.encode_utf16().count();
-            let word = r
-                .content
-                .with_text(|text| text.get_word_boundary(glyph.start as u32));
+            let layout_offset = r.content.layout_offset(glyph.start, true);
+            let word = r.content.with_text(|text| text.get_word_boundary(layout_offset as u32));
+            let word = r.content.source_offset(word.start)..r.content.source_offset(word.end);
             // Preserve the full grapheme even if the break iterator supplies no word.
             let span = if word.start <= glyph.start && glyph.end <= word.end {
                 word
@@ -371,6 +353,66 @@ impl Layout {
             text.push(String::from_utf16_lossy(&utf16));
         });
         text.join("\n")
+    }
+
+    /// Physical-layout coordinates for one logical selection endpoint. The leading
+    /// and trailing positions use the selected grapheme's direction, not the
+    /// direction of the entire paragraph.
+    #[doc(hidden)]
+    pub fn selection_caret(&self, at: TextPosition, end: bool) -> Option<[f32; 2]> {
+        if !self.selectable {
+            return None;
+        }
+        if let Some(picture) = self.picture(at.block) {
+            let rect = picture.bounds;
+            return Some([
+                if at.offset == 0 {
+                    rect.left
+                } else {
+                    rect.right
+                },
+                rect.bottom,
+            ]);
+        }
+        let region = self
+            .blocks
+            .get(at.block)?
+            .regions()
+            .find(|r| r.cell == at.cell)?;
+        region.content.with_text(|text| {
+            // SkParagraph only returns rects for complete graphemes. Look just
+            // around the endpoint, independent of the selected range's size.
+            let nearest = |trailing: bool| {
+                for length in 1..=32 {
+                    let range = if trailing {
+                        at.offset.saturating_sub(length)..at.offset
+                    } else {
+                        at.offset..at.offset.saturating_add(length)
+                    };
+                    let start = region.content.layout_offset(range.start, true);
+                    let end = region.content.layout_offset(range.end, false).max(start);
+                    let boxes = text.get_rects_for_range(
+                        start..end,
+                        skia_safe::textlayout::RectHeightStyle::Tight,
+                        skia_safe::textlayout::RectWidthStyle::Tight,
+                    );
+                    let glyph = if trailing {
+                        boxes.into_iter().rev().find(|b| b.rect.width() > 0.0)
+                    } else {
+                        boxes.into_iter().find(|b| b.rect.width() > 0.0)
+                    };
+                    if let Some(glyph) = glyph {
+                        return Some((glyph, trailing));
+                    }
+                }
+                None
+            };
+            let (box_, trailing) = nearest(end).or_else(|| nearest(!end))?;
+            let r = box_.rect;
+            let rtl = box_.direct == skia_safe::textlayout::TextDirection::RTL;
+            let x = if trailing != rtl { r.right } else { r.left };
+            Some([region.rect.left + x, region.rect.top + r.bottom])
+        })
     }
 
     pub fn selection_rects(&self, a: TextPosition, b: TextPosition) -> Vec<Rect> {

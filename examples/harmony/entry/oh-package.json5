@@ -1,0 +1,8 @@
+{
+  "name": "entry",
+  "version": "0.1.0",
+  "description": "Native reader example",
+  "dependencies": {
+    "libjademarkdown.so": "file:./src/main/cpp/types/libjademarkdown"
+  }
+}

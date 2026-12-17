@@ -32,22 +32,26 @@ impl TableCell {
     }
 
     pub(crate) fn block(&self, options: ParseOptions) -> &SharedBlock {
-        self.parsed.get_or_init(|| {
-            let mut block = Document::parse_with_options(&self.source, options)
-                .blocks
-                .into_iter()
-                .next()
-                .unwrap_or_default();
-            if self.header {
-                for run in &mut block.runs {
-                    run.face = Face {
-                        bold: true,
-                        ..run.face
-                    };
-                }
+        self.parsed.get_or_init(|| self.parse_block(options))
+    }
+
+    // A search must not populate the layout cache for every offscreen cell.
+    pub(crate) fn search_block(&self, options: ParseOptions) -> SharedBlock {
+        self.parsed.get().cloned().unwrap_or_else(|| self.parse_block(options))
+    }
+
+    fn parse_block(&self, options: ParseOptions) -> SharedBlock {
+        let mut block = Document::parse_with_options(&self.source, options)
+            .blocks
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        if self.header {
+            for run in &mut block.runs {
+                run.face = Face { bold: true, ..run.face };
             }
-            block.into()
-        })
+        }
+        block.into()
     }
 
     #[cfg(test)]

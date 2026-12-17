@@ -1,16 +1,19 @@
 //! Native Markdown layout, drawing and text geometry. Hosts own input and windows.
+pub mod accessibility;
 mod core;
 pub mod file_cache;
 pub mod navigation;
 mod render;
+pub mod search;
 mod style;
 
-pub use core::{Document, ParseOptions, ReaderDocument};
+pub use accessibility::{AccessibilityAction, AccessibilityContext, AccessibilityId, AccessibilityNode, AccessibilityRole, AccessibilityTextScript, AccessibilityTextStyle, ACCESSIBILITY_MAX_NODES};
+pub use core::{Document, ParseOptions, ReaderDocument, ReaderSelection, TextPosition, TextSelection};
 #[cfg(feature = "syntax")]
 pub use render::HighlightPrefetch;
 pub use render::{
     CodeBlock, Event, ImageLoader, Layout, LayoutJob, LinkTip, Match, NoticeStatus, Picture,
-    RenderExecutor, RenderMode, Renderer, TextPosition, ViewportAnchor, WindowLayout,
+    RenderExecutor, RenderMode, Renderer, ViewportAnchor, WindowLayout,
 };
 #[cfg(feature = "svg-export")]
 pub use render::{SvgExportError, SvgExportOptions};

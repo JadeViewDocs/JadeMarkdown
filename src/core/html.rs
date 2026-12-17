@@ -2,7 +2,7 @@
 //!
 //! 这里不执行脚本、不解析 CSS，也不构建完整 DOM：只把白名单标签转译成现有文档模型。
 
-use super::{Block, Face, ImageSpec, Kind, Marker, Run, Script};
+use super::{model::ListState, Block, Face, ImageSpec, Kind, Marker, Run, Script};
 use pulldown_cmark::Alignment;
 
 /// 丢弃标签及其内部内容的外部元素。
@@ -127,6 +127,7 @@ pub(crate) fn blocks(html: &str, quotes: usize) -> Vec<Block> {
         marker: None,
         lists: Vec::new(),
         pending_space: false,
+        next_link_start: false,
     };
     renderer.render(&nodes, &Style::default());
     renderer.flush();
@@ -637,11 +638,6 @@ struct Style {
     link: Option<String>,
 }
 
-struct ListState {
-    ordered: bool,
-    next: u64,
-}
-
 struct HtmlRenderer {
     out: Vec<Block>,
     current: Option<Block>,
@@ -651,6 +647,7 @@ struct HtmlRenderer {
     marker: Option<Marker>,
     lists: Vec<ListState>,
     pending_space: bool,
+    next_link_start: bool,
 }
 
 impl HtmlRenderer {
@@ -692,11 +689,15 @@ impl HtmlRenderer {
             "mark" => self.styled(children, style, |next| next.highlight = true),
             "sub" => self.styled(children, style, |next| next.script = Script::Sub),
             "sup" => self.styled(children, style, |next| next.script = Script::Sup),
-            "a" => self.styled(children, style, |next| {
+            "a" => {
                 if let Some(href) = attr(attrs, "href").and_then(safe_href) {
-                    next.link = Some(href);
+                    self.next_link_start = true;
+                    self.styled(children, style, |next| next.link = Some(href));
+                    self.next_link_start = style.link.is_some();
+                } else {
+                    self.render(children, style);
                 }
-            }),
+            }
             "br" => self.push_break(style),
             "img" => self.image(attrs),
             "p" | "div" | "center" => {
@@ -744,12 +745,10 @@ impl HtmlRenderer {
             "ul" | "ol" => {
                 self.flush();
                 self.depth += 1;
-                self.lists.push(ListState {
-                    ordered: name == "ol",
-                    next: attr(attrs, "start")
-                        .and_then(|value| value.trim().parse::<u64>().ok())
-                        .unwrap_or(1),
-                });
+                let start = (name == "ol").then(|| attr(attrs, "start")
+                    .and_then(|value| value.trim().parse::<u64>().ok())
+                    .unwrap_or(1));
+                self.lists.push(ListState::new(start));
                 self.render(children, style);
                 self.flush();
                 self.lists.pop();
@@ -777,6 +776,7 @@ impl HtmlRenderer {
                             ..Face::default()
                         },
                         link: None,
+                        link_start: false,
                         strike: false,
                     }],
                     align: self.align,
@@ -812,14 +812,10 @@ impl HtmlRenderer {
     }
 
     fn next_marker(&mut self) -> Marker {
-        match self.lists.last_mut() {
-            Some(list) if list.ordered => {
-                let value = list.next;
-                list.next = list.next.saturating_add(1);
-                Marker::Ordered(value)
-            }
-            _ => Marker::Bullet,
-        }
+        self.lists.last_mut().map_or_else(
+            || ListState::default().item(),
+            ListState::item,
+        )
     }
 
     fn ensure(&mut self) -> &mut Block {
@@ -889,11 +885,12 @@ impl HtmlRenderer {
             highlight: style.highlight,
             script: style.script,
         };
+        let link_start = std::mem::take(&mut self.next_link_start) && style.link.is_some();
         let block = self.ensure();
         if let Some(last) = block
             .runs
             .last_mut()
-            .filter(|run| run.face == face && run.link == style.link && run.strike == style.strike)
+            .filter(|run| !link_start && run.face == face && run.link == style.link && run.strike == style.strike)
         {
             last.text.push_str(text);
         } else {
@@ -901,6 +898,7 @@ impl HtmlRenderer {
                 text: text.to_owned(),
                 face,
                 link: style.link.clone(),
+                link_start,
                 strike: style.strike,
             });
         }
@@ -1073,10 +1071,10 @@ mod tests {
         assert_eq!(plain(&out[1]), "右");
         assert_eq!(out[2].quotes, 1);
         assert_eq!(plain(&out[2]), "引");
-        assert!(matches!(out[3].marker, Some(Marker::Bullet)));
+        assert_eq!(out[3].marker.as_ref().map(|marker| marker.ordinal), Some(None));
         assert_eq!(out[3].depth, 1);
         assert_eq!(plain(&out[4]), "二");
-        assert!(matches!(out[5].marker, Some(Marker::Ordered(3))));
+        assert_eq!(out[5].marker.as_ref().and_then(|marker| marker.ordinal), Some(3));
         assert!(matches!(out[6].kind, Kind::Code));
         assert_eq!(out[6].language.as_deref(), Some("rust"));
         assert_eq!(plain(&out[6]), "let x = 1 < 2;");

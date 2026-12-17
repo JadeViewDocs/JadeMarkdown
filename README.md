@@ -70,6 +70,10 @@ cargo run --locked --release --bin jade-render -- examples/markdown-preview.md 8
 在仓库根目录运行 `gradle -p android :library:assembleRelease :demo:assembleDebug`。
 准备工具链、安装 APK、宿主回调、当前边界及能耗测试见 [Android 接入与验证](docs/android.md)。
 
+## 鸿蒙原生示例（手机、平板和 PC）
+
+在 DevEco Studio 中打开 [examples/harmony](examples/harmony/README.md)。示例沿用仓库的 Rust/Skia 核心，系统接入使用 ArkUI，不包含 WebView。鸿蒙手机读屏、折叠和 PC 交互的验证范围见示例说明。
+
 ## 嵌入 Rust 宿主
 
 ```rust

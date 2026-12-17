@@ -1,6 +1,8 @@
 //! Paint-only toolbar button. Window input, focus and clipboard are the host's responsibility.
 use skia_safe::{Canvas, Color, Color4f, Font, Paint, Rect};
 
+pub(crate) const DEFAULT_COPY_LABEL: &str = "Copy";
+
 #[derive(Clone, Copy, Debug)]
 pub struct CopyButtonPalette {
     pub fill: Color,
@@ -37,7 +39,7 @@ impl Default for CodeCopyStyle {
     fn default() -> Self {
         Self {
             enabled: false,
-            label: "Copy".into(),
+            label: DEFAULT_COPY_LABEL.into(),
             show_icon: true,
             height: 25.0,
             inset: 6.0,
@@ -61,6 +63,13 @@ impl CodeCopyStyle {
         } else {
             0.0
         }
+    }
+
+    pub(crate) fn accessibility_label(&self) -> Option<&str> {
+        (self.header_height() > 0.0
+            && self.height > 0.0
+            && (!self.label.is_empty() || self.show_icon))
+            .then_some(if self.label.is_empty() { DEFAULT_COPY_LABEL } else { &self.label })
     }
 
     /// Uses the host's chosen typeface. The size comes from this style.

@@ -10,6 +10,20 @@ pub struct ViewportAnchor {
 }
 
 impl ViewportAnchor {
+    pub(crate) fn for_accessibility(
+        block: usize,
+        region: Option<crate::search::SearchRegion>,
+        offset: usize,
+    ) -> Self {
+        use crate::search::SearchRegion;
+        let line = match region {
+            Some(SearchRegion::Text) => Some(WithinBlock::Text { offset, inset: 0.0 }),
+            Some(SearchRegion::TableCell { row, .. }) => Some(WithinBlock::Table { row, inset: 0.0 }),
+            None => None,
+        };
+        Self { block, block_offset: 0.0, line }
+    }
+
     /// Global block number, or local to a sliced layout until rebased.
     pub fn block(self) -> usize {
         self.block
@@ -54,7 +68,7 @@ impl Layout {
                 let metrics = text.get_line_metrics_at(lo)?;
                 let top = (metrics.baseline - metrics.ascent) as f32;
                 Some(WithinBlock::Text {
-                    offset: metrics.start_index,
+                    offset: content.source_offset(metrics.start_index),
                     inset: local - top,
                 })
             })
@@ -105,7 +119,7 @@ impl Layout {
             Some(WithinBlock::Text { offset, inset }) => {
                 paint.content.as_ref().and_then(|content| {
                     content.with_text(|text| {
-                        let line = text.get_line_number_at_utf16_offset(offset)?;
+                        let line = text.get_line_number_at_utf16_offset(content.layout_offset(offset, true))?;
                         let metrics = text.get_line_metrics_at(line)?;
                         Some(paint.origin[1] + (metrics.baseline - metrics.ascent) as f32 + inset)
                     })

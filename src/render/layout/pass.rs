@@ -186,6 +186,27 @@ impl Renderer {
         offset.unwrap_or(0.0)
     }
 
+    /// Time-sliced extension of a local window, for document jumps whose
+    /// target line or table row has not been measured yet. True at the end.
+    #[doc(hidden)]
+    pub fn advance_window(
+        &self,
+        window: &mut WindowLayout,
+        budget: Duration,
+        enough: impl FnMut(&Layout) -> bool,
+    ) -> bool {
+        assert!(Arc::ptr_eq(&self.identity, &window.input.renderer));
+        self.scan_layout(
+            &window.input.document,
+            window.input.root.as_deref(),
+            &window.input.theme,
+            &mut window.pass,
+            Some(budget),
+            enough,
+        );
+        window.pass.next == window.pass.end
+    }
+
     /// Start an incremental full document layout with the same geometry as
     /// `layout_reader`. Use the same renderer when advancing the job.
     pub fn start_layout_job(
@@ -335,6 +356,11 @@ impl Renderer {
             blocks: Vec::new(),
             background: theme.background,
             selectable: theme.selection.enabled,
+            accessibility_code_copy: if theme.code_toolbar_enabled {
+                theme.code_copy.accessibility_label().map(Box::from)
+            } else {
+                None
+            },
             events: self.event_handler.clone(),
             fonts: self.fonts.clone(),
             paragraph_pool: pool,
@@ -403,6 +429,7 @@ impl Renderer {
                             ..Face::default()
                         },
                         link: None,
+                    link_start: false,
                         strike: false,
                     }],
                     ..Block::default()

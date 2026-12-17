@@ -18,7 +18,7 @@ use super::event::{Event, EventHandler, NoticeStatus};
 use super::paragraph::{self, Content};
 use super::supplement::{self, Extra};
 use crate::core::SharedBlock;
-use crate::core::{ImageSpec, Kind, Marker};
+use crate::core::{ImageSpec, Kind};
 use crate::Theme;
 use pulldown_cmark::Alignment;
 use skia_safe::{textlayout::FontCollection, Color, FontMgr, Rect};
@@ -45,6 +45,7 @@ pub struct Layout {
     pub(crate) blocks: Vec<BlockPaint>,
     background: Color,
     pub(crate) selectable: bool,
+    pub(super) accessibility_code_copy: Option<Box<str>>,
     events: Option<EventHandler>,
     pub(crate) fonts: FontCollection,
     pub(super) paragraph_pool: Pool,
@@ -268,18 +269,15 @@ impl Renderer {
             }
         }
         if let Some(marker) = &block.marker {
-            match marker {
-                Marker::Task(checked) => {
+            match marker.checked {
+                Some(checked) => {
                     let size = 15.0_f32.min((theme.body.size + 1.0).max(12.0));
                     let left = (x - step).max(margin);
                     let top = out.origin[1] + (theme.body.line - size).max(0.0) * 0.5;
-                    out.task = Some((Rect::from_xywh(left, top, size, size), *checked));
+                    out.task = Some((Rect::from_xywh(left, top, size, size), checked));
                 }
-                Marker::Bullet | Marker::Ordered(_) => {
-                    let label = match marker {
-                        Marker::Ordered(n) => format!("{n}."),
-                        _ => "•".into(),
-                    };
+                None => {
+                    let label = marker.ordinal.map_or_else(|| "•".into(), |n| format!("{n}."));
                     let style = paragraph::marker_style(theme);
                     let mut p = paragraph::plain_content(&self.fonts, &label, &style, width);
                     p.park(pool, width, || Source::Marker);

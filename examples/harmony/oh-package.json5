@@ -1,0 +1,8 @@
+{
+  "modelVersion": "26.0.1",
+  "name": "jade-markdown-harmony-demo",
+  "version": "0.1.0",
+  "description": "JadeMarkdown native HarmonyOS reader",
+  "dependencies": {},
+  "devDependencies": {}
+}

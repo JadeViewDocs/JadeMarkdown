@@ -1,5 +1,6 @@
 //! Paint table and image blocks with Skia's ordinary CPU drawing primitives.
 use super::compact::{Pool, Source};
+use super::document_search::SearchInk;
 use super::paragraph;
 use crate::core::{
     blocks,
@@ -84,13 +85,13 @@ impl Extra {
         }
     }
 
-    pub fn paint(
+    pub(super) fn paint(
         &self,
         canvas: &Canvas,
-        x: f32,
-        y: f32,
+        [x, y]: [f32; 2],
         theme: &Theme,
         visible: &std::ops::Range<f32>,
+        mut search: &[SearchInk],
         paint_text: &mut impl FnMut(&paragraph::Content, &Canvas, f32, f32),
     ) {
         match self {
@@ -116,6 +117,10 @@ impl Extra {
                     if row.rect.top + y >= visible.end {
                         break;
                     }
+                    let (marks, remaining) = search.split_at(
+                        search.partition_point(|ink| ink.row.is_some_and(|row| row <= i))
+                    );
+                    search = remaining;
                     if i == 0 {
                         canvas.draw_rect(row.rect.with_offset((x, y)), &panel);
                     }
@@ -130,7 +135,17 @@ impl Extra {
                             Rect::from_xywh(r.right - edge, r.top, edge, r.height()),
                             &line,
                         );
-                        paint_text(content, canvas, r.left + row.pad, r.top + row.pad);
+                        if marks.is_empty() {
+                            paint_text(content, canvas, r.left + row.pad, r.top + row.pad);
+                        } else {
+                            paragraph::paint_backgrounds(content, canvas, r.left + row.pad, r.top + row.pad);
+                        }
+                    }
+                    if !marks.is_empty() {
+                        SearchInk::paint_all(marks, canvas);
+                        for (rect, content) in &row.cells {
+                            paragraph::paint_foreground(content, canvas, x + rect.left + row.pad, y + rect.top + row.pad);
+                        }
                     }
                     let r = row.rect.with_offset((x, y));
                     canvas.draw_rect(

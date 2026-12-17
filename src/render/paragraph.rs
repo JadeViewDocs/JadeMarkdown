@@ -1,4 +1,7 @@
 //! Shaping, positioning, painting and hit-testing share one Skia paragraph per text region.
+mod inline_padding;
+
+use inline_padding::Offsets;
 use super::compact::{Cold, ParagraphPool, Pool, Source};
 use super::layout::TextGeometry;
 #[cfg(feature = "syntax")]
@@ -28,6 +31,7 @@ pub struct Content {
     intrinsic_width: f32,
     single_line: bool,
     pub plain: Arc<str>,
+    inline_padding: Option<Box<Offsets>>,
     pub links: Vec<(Range<usize>, String)>,
     underlines: Vec<(Rect, Color)>,
     backgrounds: Vec<(Rect, Color, f32)>,
@@ -38,6 +42,7 @@ impl Content {
         text: Paragraph,
         plain: Arc<str>,
         links: Vec<(Range<usize>, String)>,
+        inline_padding: Option<Box<Offsets>>,
         underlines: Vec<(Rect, Color)>,
         backgrounds: Vec<(Rect, Color, f32)>,
     ) -> Self {
@@ -48,6 +53,7 @@ impl Content {
             single_line: text.line_number() == 1,
             backing: Backing::Native(text),
             plain,
+            inline_padding,
             links,
             underlines,
             backgrounds,
@@ -91,6 +97,7 @@ impl Content {
             intrinsic_width: geometry.intrinsic_width,
             single_line: geometry.single_line,
             plain,
+            inline_padding: None,
             links: Vec::new(),
             underlines: Vec::new(),
             backgrounds: Vec::new(),
@@ -133,9 +140,26 @@ impl Content {
         self.intrinsic_width
     }
 
+    pub(super) fn layout_offset(&self, source: usize, after_edge: bool) -> usize {
+        self.inline_padding.as_ref().map_or(source, |map| map.to_shaped(source, after_edge))
+    }
+
+    pub(super) fn source_offset(&self, shaped: usize) -> usize {
+        self.inline_padding.as_ref().map_or(shaped, |map| map.to_source(shaped))
+    }
+
+    pub(super) fn source_bytes(&self, shaped: Range<usize>) -> Range<usize> {
+        match &self.inline_padding {
+            Some(map) => map.byte_range(shaped),
+            None => shaped,
+        }
+    }
+
     pub fn rects(&self, range: Range<usize>) -> impl Iterator<Item = Rect> {
+        let start = self.layout_offset(range.start, true);
+        let end = self.layout_offset(range.end, false);
         self.with_text(|text| {
-            text.get_rects_for_range(range, RectHeightStyle::Tight, RectWidthStyle::Tight)
+            text.get_rects_for_range(start..end.max(start), RectHeightStyle::Tight, RectWidthStyle::Tight)
         })
         .into_iter()
         .map(|b| b.rect)
@@ -184,6 +208,7 @@ pub(crate) fn plain_content(
         plain(fonts, text, style, width),
         text.into(),
         Vec::new(),
+        None,
         Vec::new(),
         Vec::new(),
     )
@@ -274,9 +299,13 @@ fn shape_with(
     let mut underlines = Vec::new();
     let mut backgrounds = Vec::new();
     let mut offset = 0;
+    let mut bytes = 0;
+    let mut padding = Offsets::default();
+    let mut inline_start = None;
     #[cfg(feature = "syntax")]
     let mut code_cursor = 0usize;
-    for (s, run) in block.styled_text() {
+    let mut runs = block.styled_text().peekable();
+    while let Some((s, run)) = runs.next() {
         let face = Face {
             bold: heading.is_some() || run.face.bold,
             code: fenced || run.face.code,
@@ -308,10 +337,15 @@ fn shape_with(
             decoration |= TextDecoration::LINE_THROUGH;
         }
         let end = offset + s.encode_utf16().count();
+        let inline_code = face.code && !fenced && !face.highlight;
+        if inline_code && inline_start.is_none() {
+            inline_start = Some(offset + padding.added_utf16());
+            padding.reserve(&mut builder, &style, (offset, bytes), true);
+        }
+        let shaped_start = offset + padding.added_utf16();
+        let shaped_end = end + padding.added_utf16();
         if face.highlight {
-            backgrounds.push((offset..end, theme.mark_background, 2.0, 2.0, 3.0));
-        } else if face.code && !fenced {
-            backgrounds.push((offset..end, theme.code_inline_background, 3.0, 2.0, 4.0));
+            backgrounds.push((shaped_start..shaped_end, theme.mark_background, 2.0, 2.0, 3.0));
         }
         let mut underline = None;
         if let Some(url) = &run.link {
@@ -331,7 +365,7 @@ fn shape_with(
             });
         }
         if let Some(color) = underline {
-            underlines.push((offset..end, color, run_size.size));
+            underlines.push((shaped_start..shaped_end, color, run_size.size));
         }
         style.set_decoration_type(decoration);
         if fenced {
@@ -368,6 +402,12 @@ fn shape_with(
         }
         builder.push_style(&style).add_text(s).pop();
         offset = end;
+        bytes += s.len();
+        if inline_code && !runs.peek().is_some_and(|(_, next)| next.face.code && !next.face.highlight) {
+            padding.reserve(&mut builder, &style, (offset, bytes), false);
+            let left = inline_start.take().expect("inline code opened");
+            backgrounds.push((left..offset + padding.added_utf16(), theme.code_inline_background, 0.0, 2.0, 4.0));
+        }
     }
     let mut text = builder.build();
     text.layout(width);
@@ -383,6 +423,7 @@ fn shape_with(
         text,
         Arc::clone(block.display_text()),
         links,
+        padding.into_map(),
         underlines,
         backgrounds,
     )
@@ -530,11 +571,15 @@ fn underline_rects(
 
 pub fn paint(content: &Content, canvas: &Canvas, x: f32, y: f32) {
     paint_backgrounds(content, canvas, x, y);
+    paint_foreground(content, canvas, x, y);
+}
+
+pub(super) fn paint_foreground(content: &Content, canvas: &Canvas, x: f32, y: f32) {
     content.with_text(|text| text.paint(canvas, (x, y)));
     paint_underlines(content, canvas, x, y);
 }
 
-fn paint_backgrounds(content: &Content, canvas: &Canvas, x: f32, y: f32) {
+pub(super) fn paint_backgrounds(content: &Content, canvas: &Canvas, x: f32, y: f32) {
     for &(rect, color, radius) in &content.backgrounds {
         canvas.draw_round_rect(
             rect.with_offset((x, y)),
@@ -593,4 +638,73 @@ fn builder(fonts: &FontCollection, text: &TextStyle, align: Alignment) -> Paragr
         Alignment::Right => TextAlign::Right,
     });
     ParagraphBuilder::new(&settings, fonts.clone())
+}
+
+#[cfg(test)]
+mod inline_padding_tests {
+    use crate::{ReaderDocument, Renderer, Theme};
+    use skia_safe::Rect;
+    use std::ops::Range;
+
+    fn offsets(text: &str, part: &str) -> Range<usize> {
+        let start = text[..text.find(part).unwrap()].encode_utf16().count();
+        start..start + part.encode_utf16().count()
+    }
+
+    #[test]
+    fn code_capsules_reserve_real_space_before_chinese_punctuation() {
+        let renderer = Renderer::default();
+        let document = ReaderDocument::parse("甲`a🙂`，`SELECT`。[`sdk`](https://example.invalid)！");
+        let layout = renderer.layout_reader(&document, None, 460.0, &Theme::dark());
+        let block = &layout.blocks[0];
+        let content = block.content.as_ref().unwrap();
+        assert_eq!(content.plain.as_ref(), "甲a🙂，SELECT。sdk！");
+        assert_eq!(content.backgrounds.len(), 3);
+        let union = |text| {
+            content.rects(offsets(&content.plain, text)).reduce(|a, b| {
+                Rect::from_ltrb(a.left.min(b.left), a.top.min(b.top), a.right.max(b.right), a.bottom.max(b.bottom))
+            }).unwrap()
+        };
+        let code = union("a🙂");
+        let left = union("甲");
+        let comma = union("，");
+        let first = content.backgrounds[0].0;
+        assert!(first.left <= code.left - 2.5, "{first:?} vs {code:?}");
+        assert!(first.right >= code.right + 2.5, "{first:?} vs {code:?}");
+        assert!(first.left >= left.right - 0.4, "{first:?} vs {left:?}");
+        assert!(first.right <= comma.left + 0.4, "{first:?} vs {comma:?}");
+
+        let [x, y] = block.origin;
+        let link = union("sdk");
+        assert_eq!(layout.link_at([x + link.center_x(), y + link.center_y()]), Some("https://example.invalid"));
+        let emoji = union("🙂");
+        let (from, to) = layout.word_at([x + emoji.center_x(), y + emoji.center_y()]).unwrap();
+        assert_eq!(layout.selected_text(from, to), "🙂");
+        let found = &layout.find("a🙂，SELECT")[0];
+        assert_eq!(layout.selected_text(found.from, found.to), "a🙂，SELECT");
+        assert!(!layout.match_rects(found).is_empty());
+    }
+
+    #[test]
+    fn long_inline_code_still_wraps_without_synthetic_copy_or_lines() {
+        let renderer = Renderer::default();
+        let body = "alpha beta gamma delta epsilon zeta";
+        let doc = ReaderDocument::parse(&format!("甲`{body}`。"));
+        let theme = Theme::dark();
+        for width in [112.0, 145.0, 200.0] {
+            let layout = renderer.layout_reader(&doc, None, width, &theme);
+            let content = layout.blocks[0].content.as_ref().unwrap();
+            assert!(content.backgrounds.len() > 1, "code did not wrap at width {width}");
+            content.with_text(|p| {
+                for line in p.get_line_metrics() {
+                    let start = content.source_offset(line.start_index);
+                    let end = content.source_offset(line.end_index);
+                    assert!(end > start, "padding was stranded on a line at width {width}");
+                }
+            });
+            let found = &layout.find(body)[0];
+            assert_eq!(layout.selected_text(found.from, found.to), body);
+            assert!(layout.match_rects(found).len() > 1);
+        }
+    }
 }
