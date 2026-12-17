@@ -92,9 +92,12 @@ final class RenderWorker {
             throw new IllegalArgumentException("Viewport exceeds 16 megapixels");
         }
         if (opened != r.source) {
+            // Drop the old native document before allocating a second input buffer.
+            if (opened != null) NativeBridge.close();
             opened = null;
             byte[] source = r.source.text.getBytes(StandardCharsets.UTF_8);
             byte[] root = r.source.root == null ? null : r.source.root.getBytes(StandardCharsets.UTF_8);
+            if (r.epoch != epoch) return -1;
             NativeBridge.open(source, root);
             opened = r.source;
         }
@@ -128,7 +131,7 @@ final class RenderWorker {
             String action = null, failure = null;
             try {
                 if (epoch == id) action = NativeBridge.hit(x, y, longPress);
-            } catch (RuntimeException | LinkageError ex) {
+            } catch (RuntimeException | LinkageError | OutOfMemoryError ex) {
                 failure = ex.toString();
             }
             final String result = action, error = failure;

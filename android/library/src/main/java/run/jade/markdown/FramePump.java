@@ -87,7 +87,11 @@ final class FramePump implements RenderWorker.Client, Choreographer.FrameCallbac
         value = Math.max(0.65f, Math.min(2.5f, value));
         if (zoom == value) return;
         zoom = value;
-        changed();
+        // Unlike a new document/Surface, a newer pinch sample does not make an
+        // already-running frame unsafe to present. Cancelling it every time can
+        // leave the display frozen for a whole gesture on low-power devices.
+        cancelFling();
+        request();
     }
 
     void changed() {
@@ -183,7 +187,7 @@ final class FramePump implements RenderWorker.Client, Choreographer.FrameCallbac
     @Override public void hitFinished(RenderWorker origin, long id, String action, String failure) {
         if (worker != origin) return;
         hitting = false;
-        if (!visible || id != epoch) return;
+        if (!visible || id != epoch || dirty || inFlight) return;
         if (failure != null) owner.failure(failure);
         else if (action != null) owner.dispatchAction(action);
     }

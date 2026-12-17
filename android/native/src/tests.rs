@@ -126,3 +126,46 @@ fn suspension_discards_view_but_preserves_the_source_anchor() {
     }
     assert_eq!(p.directions(), 1);
 }
+
+#[test]
+fn rebased_viewport_hits_only_displayed_absolute_blocks() {
+    let mut text = "Paragraph.\n\n".repeat(100);
+    text.push_str("[Docs](https://example.org/reader)\n\n- [x] Ready\n\n");
+    text.push_str("```rust\nlet example = 42;\n```\n");
+    let mut reader = Reader::new(&text, None).unwrap();
+    for _ in 0..40 {
+        reader.fit([720, 940], 2., style(), 570.).unwrap();
+    }
+    assert_eq!(reader.directions(), 1);
+    assert!(reader.position().0 > 0);
+    let (x, y) = reader.button().expect("final block is visible");
+    assert_eq!(
+        reader.hit(x, y, false),
+        Some(Action::Code("let example = 42;\n".into()))
+    );
+    let actions: Vec<_> = (0..940)
+        .step_by(3)
+        .filter_map(|y| reader.hit(36., y as f32, false))
+        .collect();
+    assert!(actions.contains(&Action::Task(101, true)));
+    assert!(actions.contains(&Action::Link("https://example.org/reader".into())));
+}
+
+#[test]
+fn image_access_requires_explicit_root() {
+    let doc = "![Sample](alpha.png)\n\n![Blocked](../media/alpha.png)";
+    for allow in [false, true] {
+        let root =
+            allow.then(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/media"));
+        let mut page = Reader::new(doc, root).unwrap();
+        page.fit([720, 1180], 2., style(), 0.).unwrap();
+        let images: Vec<_> = (0..1180)
+            .step_by(4)
+            .filter_map(|y| page.hit(50., y as f32, false))
+            .collect();
+        assert_eq!(!images.is_empty(), allow);
+        assert!(images
+            .iter()
+            .all(|hit| *hit == Action::Image("alpha.png".into())));
+    }
+}

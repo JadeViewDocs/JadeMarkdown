@@ -9,6 +9,7 @@ import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.os.Bundle;
 import android.os.SystemClock;
+import android.os.ParcelFileDescriptor;
 import android.util.Log;
 import android.view.InputDevice;
 import android.view.MotionEvent;
@@ -61,6 +62,7 @@ public final class Smoke extends Instrumentation {
             verifyPowerAndBurst();
             verifyInput();
             verifyResizeAndResume();
+            verifyBackground();
             check(error == null, error);
             result.putString("jade", "PASS");
             finish(Activity.RESULT_OK, result);
@@ -191,6 +193,33 @@ public final class Smoke extends Instrumentation {
         restored.recycle();
         quiet("resumed", 1000);
         Log.i(TAG, "PASS rotation, hidden buffer release and dark resume");
+    }
+
+    private void verifyBackground() throws Exception {
+        // Test a genuine window visibility change, not just View.INVISIBLE. All shell
+        // commands are in this separate instrumentation APK on a disposable emulator.
+        check(onUi(() -> activity.moveTaskToBack(true)), "Could not background example");
+        await("background release", () -> stats().idle && stats().bitmapBytes == 0
+                && !onUi(reader::hasWindowFocus));
+        runOnMainSync(() -> {
+            reader.setDarkTheme(false);
+            reader.setZoom(1.15f);
+        });
+        quiet("background", 1500);
+        long frames = stats().presented;
+        try (ParcelFileDescriptor.AutoCloseInputStream response =
+                     new ParcelFileDescriptor.AutoCloseInputStream(getUiAutomation().executeShellCommand(
+                             "am start -W -f 0x30000000 -n run.jade.markdown.demo/.ReaderActivity"))) {
+            byte[] data = new byte[1024];
+            while (response.read(data) > 0) { /* Wait for ActivityManager, not a wall-clock delay. */ }
+        }
+        settle(frames);
+        Bitmap foreground = screenshot("foreground");
+        check(Color.red(foreground.getPixel(dp(3), dp(4))) > 230,
+                "Background style change not reflected in resumed surface");
+        foreground.recycle();
+        quiet("foreground", 1000);
+        Log.i(TAG, "PASS actual Activity background, worker idle, fresh foreground surface");
     }
 
     private void quiet(String phase, int duration) {

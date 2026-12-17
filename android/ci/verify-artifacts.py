@@ -1,6 +1,7 @@
 """Verify native architecture, JNI exports and 16 KiB ELF segment alignment in both packages."""
 import hashlib
 import pathlib
+import re
 import struct
 import subprocess
 import tempfile
@@ -32,6 +33,11 @@ def check_library(blob, abi):
         symbols = subprocess.check_output(["readelf", "--dyn-syms", "-W", f.name], text=True)
         for method in exports:
             assert f"Java_run_jade_markdown_NativeBridge_{method}" in symbols
+        dynamic = subprocess.check_output(["readelf", "--dynamic", "-W", f.name], text=True)
+        needed = re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", dynamic)
+        assert "libjnigraphics.so" in needed, "missing Android bitmap bridge"
+        assert "libc++_shared.so" not in needed, "shared C++ runtime was not packaged"
+        print(abi, "NEEDED:", ", ".join(needed))
     print(f"{abi}: bytes={len(blob)} PT_LOAD={alignments} JNI={len(exports)} "
           f"sha256={hashlib.sha256(blob).hexdigest()}")
 

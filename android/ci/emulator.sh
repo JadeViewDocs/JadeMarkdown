@@ -7,6 +7,13 @@ mkdir -p "$out"
 export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
 image='system-images;android-35;google_apis;x86_64'
 test -e /dev/kvm
+export ANDROID_USER_HOME="$HOME/.android"
+export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME"
+export ANDROID_AVD_HOME
+ANDROID_AVD_HOME="$(mktemp -d "${RUNNER_TEMP:-/tmp}/jade-android.XXXXXXXX")"
+mkdir -p "$ANDROID_USER_HOME"
+avd="$ANDROID_AVD_HOME/jade_api35.avd"
+export ANDROID_SERIAL=emulator-5584
 if ! test -w /dev/kvm; then
   if ! command -v setfacl >/dev/null; then
     sudo apt-get update -qq
@@ -16,20 +23,36 @@ if ! test -w /dev/kvm; then
 fi
 sdkmanager --install 'emulator' "$image" >/dev/null
 emulator -accel-check
-echo no | avdmanager create avd -n jade_api35 -k "$image" --device pixel_6 --force
+echo no | avdmanager create avd -n jade_api35 -k "$image" --device pixel_6 --path "$avd" --force
+test -s "$avd/config.ini"
+# Some SDK command-line tools put the pointer under a different XDG home than
+# the emulator. Both tools must resolve this disposable AVD, not an existing one.
+printf 'avd.ini.encoding=UTF-8\npath=%s\ntarget=android-35\n' "$avd" > "$ANDROID_AVD_HOME/jade_api35.ini"
+emulator -list-avds | tee "$out/devices.txt"
+grep -Fxq jade_api35 "$out/devices.txt"
 adb start-server
-emulator -avd jade_api35 -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics \
+if adb devices | grep -q "^${ANDROID_SERIAL}[[:space:]]"; then
+  echo "Test device port is in use: $ANDROID_SERIAL" >&2
+  exit 1
+fi
+emulator -avd jade_api35 -port 5584 -no-window -no-audio -no-boot-anim -no-snapshot \
   -gpu swiftshader -accel on -memory 2048 -cores 2 -camera-front none -camera-back none \
   >"$out/emulator.log" 2>&1 &
 pid=$!
-trap 'kill "$pid" 2>/dev/null || true' EXIT
-timeout 210 adb wait-for-device
-for i in {1..120}; do
-  if [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" == 1 ]]; then break; fi
+stop_emulator() {
+  local result=$?
+  kill "$pid" 2>/dev/null || true
+  if (( result != 0 )); then tail -80 "$out/emulator.log"; fi
+}
+trap stop_emulator EXIT
+deadline=$((SECONDS + 300))
+while true; do
   kill -0 "$pid"
+  booted="$(timeout 8 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
+  if [[ "$booted" == 1 ]]; then break; fi
+  if (( SECONDS > deadline )); then echo 'Boot timed out' >&2; exit 1; fi
   sleep 2
 done
-test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1
 adb shell wm dismiss-keyguard
 adb shell wm size 1080x2160
 adb shell wm density 420
@@ -46,13 +69,16 @@ adb logcat -c
 status=0
 timeout 160 adb shell am instrument -w -r run.jade.markdown.demo.test/run.jade.markdown.demo.Smoke \
   | tee "$out/instrumentation.txt" || status=$?
+if ! grep -q 'INSTRUMENTATION_RESULT: jade=PASS' "$out/instrumentation.txt"; then
+  timeout 10 adb exec-out screencap -p > "$out/display.png" || true
+fi
 adb logcat -d -v threadtime JadeSmoke:I JadeMarkdown:I AndroidRuntime:E libc:F DEBUG:F '*:S' | tee "$out/logcat.txt"
-for name in preview zoom before-scroll scroll landscape restored failure; do
-  if adb shell run-as run.jade.markdown.demo test -f "files/$name.png"; then
+for name in preview zoom before-scroll scroll landscape restored foreground failure; do
+  if adb shell run-as run.jade.markdown.demo ls "files/$name.png" >/dev/null 2>&1; then
     adb exec-out run-as run.jade.markdown.demo cat "files/$name.png" > "$out/$name.png"
   fi
 done
 test "$status" = 0
 grep -q 'INSTRUMENTATION_RESULT: jade=PASS' "$out/instrumentation.txt"
 grep -q 'INSTRUMENTATION_CODE: -1' "$out/instrumentation.txt"
-for name in preview zoom scroll landscape restored; do test -s "$out/$name.png"; done
+for name in preview zoom scroll landscape restored foreground; do test -s "$out/$name.png"; done
