@@ -5,6 +5,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { KeyCode } from '@kit.InputKit';
 import bridge from 'libjademarkdown.so';
 import { ReaderSurface } from './ReaderSurface';
+import { HarmonyReaderInput } from './HarmonyReaderInput';
 import { VirtualReaderAccessibility, VirtualReaderElement, VirtualReaderNode } from './VirtualReaderAccessibility';
 import { ReaderFindBar } from './ReaderFindBar';
 import { COPY_HEIGHT, COPY_WIDTH, copyLeft, copyTop, SelectionFrame, SelectionGrip, SelectionRange } from './SelectionChrome';
@@ -105,28 +106,20 @@ export struct JadeMarkdownReader {
   private lastSelection: string = "";
 
   private readonly rendererSurface: ReaderSurface = new ReaderSurface();
+  private readonly readerInput: HarmonyReaderInput = new HarmonyReaderInput(this.rendererSurface);
   private readonly virtualAccessibility: VirtualReaderAccessibility = new VirtualReaderAccessibility();
   private readonly documentFocus: string = 'jade-document-' + String(nextFocusId++);
   private readonly findFocus: string = 'jade-find-query-' + this.documentFocus;
-  private mouseDown: boolean = false;
-  private mouseLeftSurface: boolean = false;
-  private mousePressX: number = 0;
-  private mousePressY: number = 0;
-  private mousePressTime: number = -1;
-  private mouseMoved: boolean = false;
-  private lastClickX: number = 0;
-  private lastClickY: number = 0;
-  private lastClickTime: number = -1;
+  private readonly focusDocumentFromPointer = (): void => { this.focus(this.documentFocus); };
   private session?: object;
   private areaW: number = 0;
   private areaH: number = 0;
-  private lastPanX: number = 0;
-  private lastPanY: number = 0;
 
   aboutToAppear(): void {
     const session: object = bridge.create((kind: number, text: string) => { this.readerEvent(kind, text); });
     this.session = session;
     this.rendererSurface.bind(session, this.getUIContext());
+    this.readerInput.bind(session);
     this.virtualAccessibility.bind(session, (nodes: VirtualReaderNode[]): void => { this.virtualNodes = nodes; });
     this.controller.bind(session, (open?: boolean): void => { this.setFindOpen(open ?? !this.findOpen); });
     this.onTheme();
@@ -139,6 +132,7 @@ export struct JadeMarkdownReader {
     this.virtualAccessibility.unbind();
     this.rendererSurface.unbind();
     if (this.session) { bridge.close(this.session); }
+    this.readerInput.unbind();
     this.session = undefined;
   }
 
@@ -156,7 +150,7 @@ export struct JadeMarkdownReader {
     if (this.session) { bridge.visible(this.session, this.active); }
     this.virtualAccessibility.setVisible(this.active);
     if (this.active) { this.rendererSurface.metrics(); }
-    else { this.cancelMouse(); }
+    else { this.readerInput.cancelMouse(); }
   }
 
   private toast(message: string): void {
@@ -277,7 +271,7 @@ export struct JadeMarkdownReader {
   }
 
   private closeFindAndSelection(): void {
-    this.pointer(13);
+    this.readerInput.pointer(13);
     this.setFindOpen(false);
   }
 
@@ -286,9 +280,9 @@ export struct JadeMarkdownReader {
     const ctrl = event.getModifierKeyState?.(['Ctrl']) === true;
     const reverse = event.getModifierKeyState?.(['Shift']) === true;
     if (ctrl && event.keyCode === KeyCode.KEYCODE_A) {
-      this.pointer(12);
+      this.readerInput.pointer(12);
     } else if (ctrl && event.keyCode === KeyCode.KEYCODE_C) {
-      this.pointer(6);
+      this.readerInput.pointer(6);
     } else if (ctrl && event.keyCode === KeyCode.KEYCODE_F) {
       this.setFindOpen(true);
     } else if (event.keyCode === KeyCode.KEYCODE_ESCAPE) {
@@ -301,101 +295,6 @@ export struct JadeMarkdownReader {
     }
     event.stopPropagation();
   }
-
-  private touch(event: TouchEvent): void {
-    if (event.source === SourceType.Mouse) { return; }
-    if (event.type === TouchType.Cancel) { this.pointer(5); return; }
-    const finger = event.changedTouches[0];
-    if (!finger) { return; }
-    if (event.type === TouchType.Down) { this.pointer(9, finger.x, finger.y); }
-    else if (event.type === TouchType.Move) { this.pointer(10, finger.x, finger.y); }
-    else if (event.type === TouchType.Up) { this.pointer(11, finger.x, finger.y); }
-  }
-
-  private wheel(x: number, y: number): void {
-    if (this.session && (x !== 0 || y !== 0)) {
-      this.lastClickTime = -1;
-      if (this.mouseDown) { this.mouseMoved = true; }
-      bridge.wheel(this.session, this.rendererSurface.pixels(x), this.rendererSurface.pixels(y));
-    }
-  }
-
-  private pointer(kind: number, x: number = 0, y: number = 0): void {
-    if (this.session) {
-      bridge.pointer(this.session, kind, this.rendererSurface.pixels(x), this.rendererSurface.pixels(y));
-    }
-  }
-
-  private nearMousePoint(x: number, y: number, x0: number, y0: number): boolean {
-    const dx = x - x0;
-    const dy = y - y0;
-    return dx * dx + dy * dy <= 25;
-  }
-
-  private cancelMouse(): void {
-    this.mouseDown = false;
-    this.mouseLeftSurface = false;
-    this.lastClickTime = -1;
-    this.pointer(5);
-  }
-
-  private mouse(event: MouseEvent): void {
-    // ArkUI x/y are already local to the XComponent in vp, including floating windows.
-    if (event.action === MouseAction.Press && event.button === MouseButton.Left) {
-      this.focus(this.documentFocus);
-      this.mouseDown = true;
-      this.mouseLeftSurface = false;
-      this.mousePressX = event.x;
-      this.mousePressY = event.y;
-      this.mousePressTime = event.timestamp;
-      this.mouseMoved = false;
-      this.pointer(1, event.x, event.y);
-    } else if (event.action === MouseAction.Release && event.button === MouseButton.Left) {
-      const duration = event.timestamp - this.mousePressTime;
-      const click = this.mouseDown && !this.mouseMoved && duration >= 0 && duration <= 400000000 &&
-        this.nearMousePoint(event.x, event.y, this.mousePressX, this.mousePressY);
-      this.mouseDown = false;
-      this.mouseLeftSurface = false;
-      this.pointer(2, event.x, event.y);
-      // ArkUI event timestamps use nanoseconds; use viewport units for travel.
-      const interval = event.timestamp - this.lastClickTime;
-      if (click && this.lastClickTime >= 0 && interval > 0 && interval <= 500000000 &&
-        this.nearMousePoint(event.x, event.y, this.lastClickX, this.lastClickY)) {
-        this.lastClickTime = -1;
-        this.pointer(14, event.x, event.y);
-      } else {
-        this.lastClickTime = click ? event.timestamp : -1;
-        this.lastClickX = event.x;
-        this.lastClickY = event.y;
-      }
-    } else if (event.action === MouseAction.Move) {
-      // Wheel-adjacent moves can omit Left. Recover a missed release only
-      // after leaving the reader, not during a drag inside the document.
-      if (this.mouseDown && this.mouseLeftSurface && event.x >= 0 && event.x < this.areaW &&
-        event.y >= 0 && event.y < this.areaH) {
-        if (event.pressedButtons && !event.pressedButtons.includes(MouseButton.Left)) {
-          this.cancelMouse();
-        } else {
-          this.mouseLeftSurface = false;
-        }
-      }
-      if (this.mouseDown && !this.nearMousePoint(event.x, event.y, this.mousePressX, this.mousePressY)) {
-        this.mouseMoved = true;
-      }
-      this.pointer(0, event.x, event.y);
-    }
-  }
-
-  private pan(event: GestureEvent): void {
-    if (event.source === SourceType.Mouse) { return; }
-    const dx = this.lastPanX - event.offsetX;
-    const dy = this.lastPanY - event.offsetY;
-    this.lastPanX = event.offsetX;
-    this.lastPanY = event.offsetY;
-    if (Math.abs(dx) > Math.abs(dy)) { this.wheel(dx, 0); }
-    else { this.wheel(0, dy); }
-  }
-
 
   @Builder
   virtualDocument() {
@@ -423,56 +322,44 @@ export struct JadeMarkdownReader {
         .width('100%').height('100%')
         .id(this.documentFocus).focusable(true).defaultFocus(true)
         .onKeyEvent((event: KeyEvent) => { this.documentKey(event); })
-        .onBlur(() => { this.cancelMouse(); })
+        .onBlur(() => { this.readerInput.cancelMouse(); })
         .onSizeChange((_old: SizeOptions, next: SizeOptions) => {
           const width = Number(next.width);
           const height = Number(next.height);
           this.onViewport(width);
           if (this.areaW !== width || this.areaH !== height) {
             this.areaW = width; this.areaH = height;
+            this.readerInput.setArea(width, height);
             this.selection = new SelectionFrame();
           }
           this.rendererSurface.onArea(width, height);
         })
-        .onTouch((event: TouchEvent) => { this.touch(event); })
-        .onMouse((event: MouseEvent) => { this.mouse(event); })
-        .onHover((hovered: boolean) => {
-          if (!hovered) {
-            if (this.mouseDown) { this.mouseLeftSurface = true; }
-            else { this.pointer(5); }
-          }
-        })
+        .onTouch((event: TouchEvent) => { this.readerInput.touch(event); })
+        .onMouse((event: MouseEvent) => { this.readerInput.mouse(event, this.focusDocumentFromPointer); })
+        .onHover((hovered: boolean) => { this.readerInput.hover(hovered); })
         .onAxisEvent((event: AxisEvent) => {
-          this.wheel(event.getHorizontalAxisValue(), event.getVerticalAxisValue());
+          this.readerInput.wheel(event.getHorizontalAxisValue(), event.getVerticalAxisValue());
         })
-        .onClick((event: ClickEvent) => {
-          if (event.source !== SourceType.Mouse) { this.pointer(3, event.x, event.y); }
-        })
+        .onClick((event: ClickEvent) => { this.readerInput.click(event); })
         .gesture(GestureGroup(GestureMode.Parallel,
           PanGesture({ fingers: 1, direction: PanDirection.All, distance: 5 })
             .allowedTypes([SourceTool.Finger, SourceTool.Pen])
-            .onActionStart((event: GestureEvent) => {
-              // A touch pan cancels touch press, never the left-button drag.
-              if (event.source !== SourceType.Mouse) { this.lastPanX = 0; this.lastPanY = 0; this.pointer(5); }
-            })
-            .onActionUpdate((event: GestureEvent) => { this.pan(event); }),
+            .onActionStart((event: GestureEvent) => { this.readerInput.startPan(event); })
+            .onActionUpdate((event: GestureEvent) => { this.readerInput.pan(event); }),
           LongPressGesture({ repeat: false, duration: 400 })
             .allowedTypes([SourceTool.Finger, SourceTool.Pen])
-            .onAction((event: GestureEvent) => {
-              const finger = event.fingerList[0];
-              if (finger && event.source !== SourceType.Mouse) { this.pointer(4, finger.localX, finger.localY); }
-            })));
+            .onAction((event: GestureEvent) => { this.readerInput.longPress(event); })));
         }.width('100%').height('100%').accessibilityVirtualNode(this.virtualDocument)
         if (this.selection.start) {
           SelectionGrip({ kind: 7, pointX: this.selection.start.x, pointY: this.selection.start.y,
             viewW: this.selection.width, viewH: this.selection.height,
-            onGrip: (kind: number, x: number, y: number): void => this.pointer(kind, x, y),
+            onGrip: (kind: number, x: number, y: number): void => this.readerInput.pointer(kind, x, y),
             onGrab: (grabbed: boolean): void => { this.gripGrabbed = grabbed; } });
         }
         if (this.selection.end) {
           SelectionGrip({ kind: 8, pointX: this.selection.end.x, pointY: this.selection.end.y,
             viewW: this.selection.width, viewH: this.selection.height,
-            onGrip: (kind: number, x: number, y: number): void => this.pointer(kind, x, y),
+            onGrip: (kind: number, x: number, y: number): void => this.readerInput.pointer(kind, x, y),
             onGrab: (grabbed: boolean): void => { this.gripGrabbed = grabbed; } });
         }
         if ((this.selection.start || this.selection.end) && !this.gripGrabbed) {
@@ -480,7 +367,7 @@ export struct JadeMarkdownReader {
             .fontColor(this.dark ? '#F4F7FC' : '#202529')
             .backgroundColor(this.dark ? '#373D47' : '#F3F6FB')
             .position({ x: copyLeft(this.selection), y: copyTop(this.selection) })
-            .id('jade-copy-selection').onClick(() => { this.pointer(6); });
+            .id('jade-copy-selection').onClick(() => { this.readerInput.pointer(6); });
         }
       }.width('100%').layoutWeight(1).clip(true);
     }.width('100%').height('100%')
