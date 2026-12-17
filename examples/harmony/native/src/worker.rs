@@ -108,6 +108,7 @@ pub(super) struct Inbox {
     lifetime: AtomicU64,
     find_generation: AtomicU64,
     accessibility_subscription: AtomicU64,
+    accessibility_reveal: AtomicU64,
     closed: AtomicBool,
 }
 impl Inbox {
@@ -119,6 +120,7 @@ impl Inbox {
             lifetime: AtomicU64::new(1),
             find_generation: AtomicU64::new(1),
             accessibility_subscription: AtomicU64::new(0),
+            accessibility_reveal: AtomicU64::new(0),
             closed: AtomicBool::new(false),
         }
     }
@@ -157,12 +159,31 @@ impl Inbox {
             self.accessibility_subscription
                 .store(request.subscription, Ordering::Release);
             work.accessibility_mode = Some(request.subscription);
+            self.accessibility_reveal.store(0, Ordering::Release);
             work.accessibility.clear();
             self.wake.notify_one();
             return true;
         }
-        if request.subscription != current || current & 1 == 0 || work.accessibility.len() >= 8 {
+        if request.subscription != current || current & 1 == 0 {
             return false;
+        }
+        if request.command == accessibility::CANCEL_REVEAL {
+            if request.sequence != 0 && self.accessibility_reveal
+                .compare_exchange(request.sequence, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                work.accessibility.retain(|queued| queued.sequence != request.sequence);
+            }
+            return true;
+        }
+        if work.accessibility.len() >= 8 {
+            return false;
+        }
+        if matches!(request.command, accessibility::REVEAL_BEFORE | accessibility::REVEAL_AFTER) {
+            if request.sequence == 0 {
+                return false;
+            }
+            self.accessibility_reveal.store(request.sequence, Ordering::Release);
         }
         if !work.accessibility.contains(&request) {
             work.accessibility.push_back(request);
@@ -481,7 +502,9 @@ impl Reader {
             self.pending_draw |= subscription & 1 != 0;
         }
         for request in work.accessibility.drain(..) {
-            if request.subscription == inbox.accessibility_subscription.load(Ordering::Acquire) {
+            let keep = request.sequence == 0 ||
+                request.sequence == inbox.accessibility_reveal.load(Ordering::Acquire);
+            if keep && request.subscription == inbox.accessibility_subscription.load(Ordering::Acquire) {
                 self.accessibility_command(request);
             }
         }
@@ -734,20 +757,14 @@ impl Reader {
                     sequence: request.sequence,
                     target: None,
                 };
-                if let Some((key, anchor)) = page
-                    .document()
-                    .accessibility_neighbor_with_theme(request.key, ahead, &self.theme)
-                    .and_then(|key| Some((key, page.document().accessibility_anchor(key)?)))
+                let document = page.document();
+                if let Some((key, anchor)) = accessibility::neighbor(
+                    document, request.key, ahead, &self.theme, self.toolbar.is_some(),
+                )
+                .and_then(|key| Some((key, document.accessibility_anchor(key)?)))
                 {
                     if page.reveal_accessibility(&self.renderer, &self.theme, anchor) {
                         reply.target = Some(key);
-                    } else if let Some(metrics) = self.metrics {
-                        // At a huge paragraph or table, advance by the existing viewport path.
-                        page.scroll(
-                            &self.renderer,
-                            &self.theme,
-                            metrics.logical_height() * if ahead { 0.85 } else { -0.85 },
-                        );
                     }
                 }
                 self.accessibility_focus = Some(reply);
@@ -1101,6 +1118,10 @@ impl Reader {
         let presented = frame.finish(publish) == 0 && publish;
         if presented && current_geometry {
             let subscription = self.accessibility_subscription;
+            let receipt = self.accessibility_focus.filter(|reply| {
+                reply.sequence == inbox.accessibility_reveal.load(Ordering::Acquire)
+            });
+            self.accessibility_focus = receipt;
             if subscription & 1 != 0
                 && self.accessibility_document != 0
                 && subscription == inbox.accessibility_subscription.load(Ordering::Acquire)
@@ -1116,7 +1137,7 @@ impl Reader {
                         height.to_bits(),
                     ],
                 );
-                if (self.accessibility_stamp != Some(stamp) || self.accessibility_focus.is_some())
+                if (self.accessibility_stamp != Some(stamp) || receipt.is_some())
                     && accessibility::publish(
                         page.document(),
                         self.accessibility_document,
@@ -1133,13 +1154,18 @@ impl Reader {
                         },
                         theme,
                         self.toolbar.as_ref(),
-                        self.accessibility_focus,
+                        receipt,
                         self.callback.accessibility,
                         self.callback.data as *mut c_void,
                     )
                 {
                     self.accessibility_stamp = Some(stamp);
                     self.accessibility_focus = None;
+                    if let Some(reply) = receipt {
+                        let _ = inbox.accessibility_reveal.compare_exchange(
+                            reply.sequence, 0, Ordering::AcqRel, Ordering::Acquire,
+                        );
+                    }
                 }
             }
             self.publish_chrome(chrome);

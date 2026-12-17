@@ -93,6 +93,7 @@ pub(super) const REVEAL_BEFORE: u8 = 3;
 pub(super) const REVEAL_AFTER: u8 = 4;
 pub(super) const PAGE_UP: u8 = 5;
 pub(super) const PAGE_DOWN: u8 = 6;
+pub(super) const CANCEL_REVEAL: u8 = 7;
 pub(super) const STOP: u8 = 9;
 
 #[derive(Clone, Copy)]
@@ -142,6 +143,34 @@ fn bounded_u32(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
 }
 
+fn spoken(role: AccessibilityRole, label: &str) -> bool {
+    match role {
+        AccessibilityRole::Table { .. } | AccessibilityRole::Separator => false,
+        AccessibilityRole::Task { .. } | AccessibilityRole::TableCell { .. } => true,
+        _ => !label.trim().is_empty(),
+    }
+}
+
+/// Skip structural nodes whose virtual element is intentionally not focusable.
+/// This asks the source only; it does not traverse or measure an offscreen tree.
+pub(super) fn neighbor(
+    document: &ReaderDocument,
+    mut from: AccessibilityId,
+    forward: bool,
+    theme: &Theme,
+    copy_visible: bool,
+) -> Option<AccessibilityId> {
+    for _ in 0..128 {
+        let next = document.accessibility_neighbor_with_theme(from, forward, theme)?;
+        let node = document.accessibility_read(next)?;
+        if spoken(node.role, node.label) && (node.role != AccessibilityRole::CodeCopy || copy_visible) {
+            return Some(next);
+        }
+        from = next;
+    }
+    None
+}
+
 /// Receives the exact view used to paint the successfully submitted native buffer.
 pub(super) fn publish(
     document: &ReaderDocument,
@@ -188,7 +217,7 @@ pub(super) fn publish(
             continue;
         }
         let rect = bounds.and_then(|r| geometry.rect(r));
-        if rect.is_some() {
+        if rect.is_some() && spoken(node.role, label) {
             begin.get_or_insert(node.id);
             end = Some(node.id);
         }
@@ -258,10 +287,10 @@ pub(super) fn publish(
         });
     }
     let has_before = begin
-        .and_then(|id| document.accessibility_neighbor_with_theme(id, false, theme))
+        .and_then(|id| neighbor(document, id, false, theme, toolbar_font.is_some()))
         .is_some();
     let has_after = end
-        .and_then(|id| document.accessibility_neighbor_with_theme(id, true, theme))
+        .and_then(|id| neighbor(document, id, true, theme, toolbar_font.is_some()))
         .is_some();
     let frame = RawWindow {
         document: generation,

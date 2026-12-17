@@ -13,3 +13,6 @@ export const searchColors: (reader: object, ordinary: number, active: number) =>
 export const virtualAccessibility: (reader: object, enabled: boolean) => string;
 export const virtualAccessibilityAction: (reader: object, document: string, lease: string, block: string,
   part: string, action: number) => void;
+export const virtualAccessibilityReveal: (reader: object, document: string, lease: string, block: string,
+  part: string, forward: boolean, sequence: string) => boolean;
+export const virtualAccessibilityCancel: (reader: object, document: string, lease: string, sequence: string) => void;

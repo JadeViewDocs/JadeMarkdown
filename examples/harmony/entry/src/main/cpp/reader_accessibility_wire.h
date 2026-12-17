@@ -41,6 +41,11 @@ struct JmA11yNode {
     uint8_t action;
     JmA11yContext context;
 };
+enum JmA11yWindowFlags : uint32_t {
+    JmA11yContinueBefore = 1U << 0,
+    JmA11yContinueAfter = 1U << 1,
+    JmA11yHasFocusTarget = 1U << 2,
+};
 struct JmA11yWindow {
     uint64_t document;
     uint64_t subscription;
@@ -50,7 +55,7 @@ struct JmA11yWindow {
     size_t count;
     int32_t width;
     int32_t height;
-    uint32_t flags; // 1=before, 2=after, 4=focus target exists
+    uint32_t flags; // JmA11yWindowFlags
 };
 }
 static_assert(sizeof(JmA11yKey) == 16);

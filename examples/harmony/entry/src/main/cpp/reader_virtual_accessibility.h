@@ -69,7 +69,38 @@ public:
             std::sort(byKey_.begin(), byKey_.begin() + current_.size(),
                 [&](size_t a, size_t b) { return Less(current_[a].key, current_[b].key); });
         }
+        const auto first = std::find_if(current_.begin(), current_.end(), Focusable);
+        const auto last = std::find_if(current_.rbegin(), current_.rend(), Focusable);
+        before_ = (raw.flags & JmA11yContinueBefore) && first != current_.end()
+            ? std::optional<JmA11yKey>(first->key) : std::nullopt;
+        after_ = (raw.flags & JmA11yContinueAfter) && last != current_.rend()
+            ? std::optional<JmA11yKey>(last->key) : std::nullopt;
+        if (raw.focusSequence && raw.focusSequence == pendingSequence_) {
+            readySequence_ = raw.focusSequence;
+            readyTarget_ = raw.flags & JmA11yHasFocusTarget
+                ? std::optional<JmA11yKey>(raw.requestedFocus) : std::nullopt;
+        }
+        // Keep an acknowledgement across ordinary redraws until Take consumes it.
         dirty_ = true;
+        return true;
+    }
+
+    bool BeginReveal(uint64_t document, uint64_t lease, JmA11yKey key, bool forward, uint64_t sequence)
+    {
+        const auto& edge = forward ? after_ : before_;
+        if (!Enabled() || document != document_ || lease != lease_ || pendingSequence_ ||
+            !sequence || !edge || !Same(*edge, key)) { return false; }
+        pendingSequence_ = sequence;
+        return true;
+    }
+
+    bool CancelReveal(uint64_t document, uint64_t lease, uint64_t sequence)
+    {
+        if (document != document_ || lease != lease_ || !sequence || sequence != pendingSequence_) {
+            return false;
+        }
+        pendingSequence_ = readySequence_ = 0;
+        readyTarget_.reset();
         return true;
     }
 
@@ -89,8 +120,10 @@ public:
             !std::equal(current_.begin(), current_.end(), sent_.begin(), [](const Row& a, const Row& b) {
                 return SameSemantics(a, b);
             });
-        if (!changed && std::equal(current_.begin(), current_.end(), sent_.begin(),
-            [](const Row& a, const Row& b) { return a.rect == b.rect; })) { return std::nullopt; }
+        if (!changed && !readySequence_ && SameOptional(before_, sentBefore_) &&
+            SameOptional(after_, sentAfter_) &&
+            std::equal(current_.begin(), current_.end(), sent_.begin(),
+                [](const Row& a, const Row& b) { return a.rect == b.rect; })) { return std::nullopt; }
         reset_ = false;
         std::string out = "{\"document\":\"" + std::to_string(document_) + "\",\"lease\":\"" +
             std::to_string(lease_) + "\",\"replace\":" + (changed ? "true" : "false") + ",\"items\":[";
@@ -115,7 +148,20 @@ public:
             out += '[' + std::to_string(r[0]) + ',' + std::to_string(r[1]) + ',' +
                 std::to_string(r[2]) + ',' + std::to_string(r[3]) + ']';
         }
-        out += "]}";
+        out += ']';
+        AppendKey(out, "before", before_);
+        AppendKey(out, "after", after_);
+        if (readySequence_) {
+            out += ",\"focusSequence\":\"" + std::to_string(readySequence_) + '"';
+            if (readyTarget_ && std::any_of(current_.begin(), current_.end(), [&](const Row& row) {
+                return Focusable(row) && Same(row.key, *readyTarget_);
+            })) { AppendKey(out, "focus", readyTarget_); }
+            pendingSequence_ = readySequence_ = 0;
+            readyTarget_.reset();
+        }
+        out += '}';
+        sentBefore_ = before_;
+        sentAfter_ = after_;
         sent_ = current_; // copies references to labels, not their bytes
         return out;
     }
@@ -135,6 +181,24 @@ private:
     };
     static bool Less(JmA11yKey a, JmA11yKey b) { return a.block != b.block ? a.block < b.block : a.part < b.part; }
     static bool Same(JmA11yKey a, JmA11yKey b) { return a.block == b.block && a.part == b.part; }
+    static bool Focusable(const Row& row)
+    {
+        return row.role != kTable && (row.role == kTask || row.role == kTableCell ||
+            row.name->find_first_not_of(" \t\r\n") != std::string::npos);
+    }
+    static bool SameOptional(const std::optional<JmA11yKey>& a, const std::optional<JmA11yKey>& b)
+    {
+        return a.has_value() == b.has_value() && (!a || Same(*a, *b));
+    }
+    static void AppendKey(std::string& out, const char* name, const std::optional<JmA11yKey>& key)
+    {
+        if (!key) { return; }
+        out += ",\"";
+        out += name;
+        out += "Block\":\"" + std::to_string(key->block) + "\",\"";
+        out += name;
+        out += "Part\":\"" + std::to_string(key->part) + '"';
+    }
     static bool SameSemantics(const Row& a, const Row& b)
     {
         return Same(a.key, b.key) && a.flags == b.flags &&
@@ -183,10 +247,21 @@ private:
         }
         out += '"';
     }
-    void Reset() { current_.clear(); sent_.clear(); reset_ = true; dirty_ = true; }
+    void Reset()
+    {
+        current_.clear();
+        sent_.clear();
+        before_.reset(); after_.reset(); sentBefore_.reset(); sentAfter_.reset();
+        pendingSequence_ = readySequence_ = 0;
+        readyTarget_.reset();
+        reset_ = true;
+        dirty_ = true;
+    }
     uint64_t document_ = 0, lease_ = 0;
     bool dirty_ = false, reset_ = false;
     std::vector<Row> current_, sent_;
+    std::optional<JmA11yKey> before_, after_, sentBefore_, sentAfter_, readyTarget_;
+    uint64_t pendingSequence_ = 0, readySequence_ = 0;
     // Semantic reading order need not be sorted by opaque source key.
     std::array<size_t, kMaxNodes> byKey_{};
 };

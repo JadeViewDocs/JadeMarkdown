@@ -1,5 +1,7 @@
 import { accessibility } from '@kit.AccessibilityKit';
+import { UIContext } from '@kit.ArkUI';
 import bridge from 'libjademarkdown.so';
+import { focusAfterVirtualLayout } from './VirtualReaderFocus';
 
 // Internal bounded projection; the example and ArkTS don't own Markdown or layout.
 enum VirtualRole {
@@ -43,6 +45,20 @@ interface WireFrame {
   replace: boolean;
   items: SourceEntry[];
   rects: number[][];
+  beforeBlock?: string;
+  beforePart?: string;
+  afterBlock?: string;
+  afterPart?: string;
+  focusSequence?: string;
+  focusBlock?: string;
+  focusPart?: string;
+}
+
+interface Continuation {
+  document: string;
+  lease: string;
+  sequence: string;
+  scheduled: boolean;
 }
 
 @Observed
@@ -67,6 +83,8 @@ export class VirtualReaderNode {
   cellRow: number = 0;
   cellColumn: number = 0;
   cellHeader: boolean = false;
+  canReadBefore: boolean = false;
+  canReadAfter: boolean = false;
   x: number = 0;
   y: number = 0;
   width: number = 0;
@@ -110,6 +128,14 @@ export class VirtualReaderNode {
 
 export class VirtualReaderAccessibility {
   private session?: object;
+  private context?: UIContext;
+  private prefix: string = '';
+  private document: string = '';
+  private pending?: Continuation;
+  private before?: VirtualReaderNode;
+  private after?: VirtualReaderNode;
+  private sequence: number = 0;
+  private deadline: number = -1;
   private visible: boolean = false;
   private enabled: boolean = false;
   private reader: boolean = false;
@@ -122,8 +148,10 @@ export class VirtualReaderAccessibility {
   private readonly readerChanged = (value: boolean): void => { this.reader = value; this.sync(); };
   private readonly auxiliaryChanged = (value: boolean): void => { this.auxiliary = value; this.sync(); };
 
-  bind(session: object, update: (nodes: VirtualReaderNode[]) => void): void {
+  bind(session: object, context: UIContext, prefix: string, update: (nodes: VirtualReaderNode[]) => void): void {
     this.session = session;
+    this.context = context;
+    this.prefix = prefix;
     this.update = update;
     try {
       accessibility.on('screenReaderStateChange', this.readerChanged);
@@ -150,6 +178,7 @@ export class VirtualReaderAccessibility {
     this.reader = false;
     this.auxiliary = false;
     this.session = undefined;
+    this.context = undefined;
     this.update = undefined;
   }
 
@@ -160,19 +189,92 @@ export class VirtualReaderAccessibility {
     if (!session) { return; }
     const demand = this.visible && (this.reader || this.auxiliary);
     if (demand === this.enabled) { return; }
+    if (!demand) { this.cancelContinuation(); }
     this.enabled = demand;
     const lease: string = bridge.virtualAccessibility(session, demand);
     this.lease = lease;
     if (!demand) {
+      this.document = '';
+      this.setEdges(undefined, undefined);
       this.nodes = [];
       this.update?.(this.nodes);
     }
+  }
+
+  private setEdges(before?: VirtualReaderNode, after?: VirtualReaderNode): void {
+    if (before !== this.before) {
+      if (this.before) { this.before.canReadBefore = false; }
+      this.before = before;
+      if (before) { before.canReadBefore = true; }
+    }
+    if (after !== this.after) {
+      if (this.after) { this.after.canReadAfter = false; }
+      this.after = after;
+      if (after) { after.canReadAfter = true; }
+    }
+  }
+
+  private findNode(block?: string, part?: string): VirtualReaderNode | undefined {
+    if (block === undefined || part === undefined) { return undefined; }
+    const key: string = this.document + ':' + block + ':' + part;
+    return this.nodes.find((node: VirtualReaderNode): boolean => node.key === key);
+  }
+
+  private releaseContinuation(): Continuation | undefined {
+    const pending = this.pending;
+    this.pending = undefined;
+    if (this.deadline >= 0) { clearTimeout(this.deadline); this.deadline = -1; }
+    return pending;
+  }
+
+  cancelContinuation(): void {
+    const pending = this.releaseContinuation();
+    const session = this.session;
+    if (pending && session) {
+      bridge.virtualAccessibilityCancel(session, pending.document, pending.lease, pending.sequence);
+    }
+  }
+
+  continueFrom(node: VirtualReaderNode, forward: boolean): void {
+    const session = this.session;
+    if (!session || !this.enabled || !this.visible || this.pending ||
+        node !== (forward ? this.after : this.before)) { return; }
+    this.sequence = this.sequence % 0xFFFFFFFF + 1;
+    const pending: Continuation = {
+      document: this.document, lease: this.lease, sequence: this.sequence.toString(), scheduled: false
+    };
+    if (!bridge.virtualAccessibilityReveal(session, pending.document,
+      pending.lease, node.block, node.part, forward, pending.sequence)) { return; }
+    this.pending = pending;
+    // Bound the lifetime of a request if the surface disappears before its acknowledgement.
+    this.deadline = setTimeout((): void => { this.cancelContinuation(); }, 2000);
+  }
+
+  private receiveFocus(wire: WireFrame): void {
+    const pending = this.pending;
+    if (!pending || pending.scheduled || pending.document !== wire.document ||
+        pending.lease !== wire.lease || pending.sequence !== wire.focusSequence) { return; }
+    const target = this.findNode(wire.focusBlock, wire.focusPart);
+    const context = this.context;
+    if (!context || !target) { this.releaseContinuation(); return; }
+    pending.scheduled = true;
+    focusAfterVirtualLayout(context, this.prefix + '-ax-' + target.key, (): boolean => {
+      if (this.pending !== pending) { return false; }
+      this.releaseContinuation();
+      return this.enabled && this.visible && this.document === pending.document && this.lease === pending.lease &&
+        this.findNode(target.block, target.part) === target && target.width > 0 && target.height > 0;
+    });
   }
 
   accept(raw: string, density: number): void {
     if (!this.enabled || !Number.isFinite(density) || density <= 0) { return; }
     const wire: WireFrame = JSON.parse(raw) as WireFrame;
     if (wire.lease !== this.lease || wire.rects.length > 128) { return; }
+    if (wire.document !== this.document) {
+      this.cancelContinuation();
+      this.document = wire.document;
+      this.setEdges(undefined, undefined);
+    }
     if (wire.replace) {
       if (wire.items.length !== wire.rects.length) { return; }
       const byKey: Map<string, VirtualReaderNode> = new Map();
@@ -187,7 +289,9 @@ export class VirtualReaderAccessibility {
     }
     if (wire.rects.length !== this.nodes.length) { return; }
     this.nodes.forEach((node: VirtualReaderNode, i: number) => { node.bounds(wire.rects[i], density); });
+    this.setEdges(this.findNode(wire.beforeBlock, wire.beforePart), this.findNode(wire.afterBlock, wire.afterPart));
     if (wire.replace) { this.update?.(this.nodes); }
+    this.receiveFocus(wire);
   }
 
   activate(node: VirtualReaderNode): void {
@@ -203,6 +307,19 @@ export struct VirtualReaderElement {
   @ObjectLink node: VirtualReaderNode;
   prefix: string = '';
   activate: (node: VirtualReaderNode) => void = () => {};
+  resume: (node: VirtualReaderNode, forward: boolean) => void = () => {};
+
+  private readingActions(): AccessibilityCustomAction[] | undefined {
+    if (!this.node.canReadBefore && !this.node.canReadAfter) { return undefined; }
+    const actions: AccessibilityCustomAction[] = [];
+    if (this.node.canReadBefore) {
+      actions.push({ name: '继续向上阅读', onAction: () => { this.resume(this.node, false); } });
+    }
+    if (this.node.canReadAfter) {
+      actions.push({ name: '继续向下阅读', onAction: () => { this.resume(this.node, true); } });
+    }
+    return actions;
+  }
 
   private name(): string {
     if (this.node.role === VirtualRole.Task && !this.node.label) { return '任务'; }
@@ -250,6 +367,7 @@ export struct VirtualReaderElement {
         .width(this.node.width).height(this.node.height)
         .position({ x: this.node.x, y: this.node.y })
         .accessibilityLevel('yes')
+        .accessibilityCustomActions(this.readingActions())
         .accessibilityText(this.node.label)
         .accessibilityRole(this.node.role === VirtualRole.Link ?
           AccessibilityRoleType.HYPERLINK : AccessibilityRoleType.BUTTON)
@@ -261,6 +379,7 @@ export struct VirtualReaderElement {
         .width(this.node.width).height(this.node.height)
         .position({ x: this.node.x, y: this.node.y })
         .accessibilityLevel('yes')
+        .accessibilityCustomActions(this.readingActions())
         .accessibilityText(this.name())
         .accessibilityRole(AccessibilityRoleType.CHECKBOX)
         .accessibilityChecked(this.node.checked === 1)
@@ -273,6 +392,7 @@ export struct VirtualReaderElement {
         .width(this.node.width).height(this.node.height)
         .position({ x: this.node.x, y: this.node.y })
         .accessibilityLevel('yes')
+        .accessibilityCustomActions(this.readingActions())
         .accessibilityText(this.name())
         .accessibilityRole(this.readOnlyRole())
         .accessibilityDescription(this.contextDescription())

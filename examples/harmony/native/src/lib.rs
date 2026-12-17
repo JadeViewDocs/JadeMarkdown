@@ -16,7 +16,7 @@ mod worker;
 
 #[cfg(target_env = "ohos")]
 mod bridge {
-    use crate::accessibility::{Emit, Request, PAGE_DOWN, STOP};
+    use crate::accessibility::{Emit, Request, CANCEL_REVEAL, PAGE_DOWN, STOP};
     use crate::input::Pointer;
     use crate::worker::{self, Callback, Inbox, Metrics, Notify, Release, MAX_BYTES};
     use std::{ffi::c_void, ptr, slice, sync::Arc};
@@ -88,7 +88,7 @@ mod bridge {
         let (Ok(block), Ok(part)) = (usize::try_from(block), usize::try_from(part)) else {
             return false;
         };
-        if command > PAGE_DOWN && command != STOP {
+        if command > PAGE_DOWN && command != CANCEL_REVEAL && command != STOP {
             return false;
         }
         handle.0.accessibility(Request {

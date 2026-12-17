@@ -120,7 +120,8 @@ export struct JadeMarkdownReader {
     this.session = session;
     this.rendererSurface.bind(session, this.getUIContext());
     this.readerInput.bind(session);
-    this.virtualAccessibility.bind(session, (nodes: VirtualReaderNode[]): void => { this.virtualNodes = nodes; });
+    this.virtualAccessibility.bind(session, this.getUIContext(), this.documentFocus,
+      (nodes: VirtualReaderNode[]): void => { this.virtualNodes = nodes; });
     this.controller.bind(session, (open?: boolean): void => { this.setFindOpen(open ?? !this.findOpen); });
     this.onTheme();
     this.onSearchColors();
@@ -236,6 +237,7 @@ export struct JadeMarkdownReader {
   private setFindOpen(open: boolean): void {
     if (!this.session || (!open && !this.findOpen)) { return; }
     if (open !== this.findOpen) {
+      if (open) { this.virtualAccessibility.cancelContinuation(); }
       this.findOpen = open;
       this.onFindVisibilityChange(open);
       if (!open) {
@@ -301,7 +303,11 @@ export struct JadeMarkdownReader {
     Stack({ alignContent: Alignment.TopStart }) {
       ForEach(this.virtualNodes, (node: VirtualReaderNode) => {
         VirtualReaderElement({ node: node, prefix: this.documentFocus,
-          activate: (item: VirtualReaderNode): void => { this.virtualAccessibility.activate(item); } });
+          activate: (item: VirtualReaderNode): void => { this.virtualAccessibility.activate(item); },
+          resume: (item: VirtualReaderNode, forward: boolean): void => {
+            this.virtualAccessibility.continueFrom(item, forward);
+          }
+        });
       }, (node: VirtualReaderNode): string => node.key);
     }.width('100%').height('100%')
   }

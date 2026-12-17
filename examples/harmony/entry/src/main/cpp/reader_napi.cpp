@@ -293,6 +293,53 @@ napi_value VirtualAccessibilityAction(napi_env env, napi_callback_info info)
     return Empty(env);
 }
 
+napi_value VirtualAccessibilityReveal(napi_env env, napi_callback_info info)
+{
+    napi_value a[7]{};
+    Session* session;
+    uint64_t document = 0, lease = 0, sequence = 0;
+    JmA11yKey key{};
+    bool forward = false;
+    bool won = false;
+    if (Args(env, info, 7, a) && (session = Get(env, a[0])) && session->reader &&
+        Decimal(env, a[1], document) && Decimal(env, a[2], lease) &&
+        Decimal(env, a[3], key.block) && Decimal(env, a[4], key.part) &&
+        napi_get_value_bool(env, a[5], &forward) == napi_ok && Decimal(env, a[6], sequence)) {
+        {
+            std::lock_guard lock(session->port->frames);
+            won = session->port->tree.BeginReveal(document, lease, key, forward, sequence);
+        }
+        if (won) {
+            // Queue after releasing the snapshot lock; the worker owns layout.
+            won = jm_oh_reader_accessibility(session->reader, document, key.block, key.part,
+                forward ? 4 : 3, lease, sequence);
+            if (!won) {
+                std::lock_guard lock(session->port->frames);
+                session->port->tree.CancelReveal(document, lease, sequence);
+            }
+        }
+    }
+    napi_value result = nullptr;
+    napi_get_boolean(env, won, &result);
+    return result;
+}
+
+napi_value VirtualAccessibilityCancel(napi_env env, napi_callback_info info)
+{
+    napi_value a[4]{};
+    Session* session;
+    uint64_t document = 0, lease = 0, sequence = 0;
+    if (!Args(env, info, 4, a) || !(session = Get(env, a[0])) || !session->reader ||
+        !Decimal(env, a[1], document) || !Decimal(env, a[2], lease) ||
+        !Decimal(env, a[3], sequence)) { return Empty(env); }
+    {
+        std::lock_guard lock(session->port->frames);
+        session->port->tree.CancelReveal(document, lease, sequence);
+    }
+    jm_oh_reader_accessibility(session->reader, document, 0, 0, 7, lease, sequence);
+    return Empty(env);
+}
+
 napi_value Surface(napi_env env, napi_callback_info info)
 {
     napi_value a[2]{};
@@ -411,6 +458,8 @@ napi_value Init(napi_env env, napi_value exports)
         {"document", nullptr, Document, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"virtualAccessibility", nullptr, VirtualAccessibility, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"virtualAccessibilityAction", nullptr, VirtualAccessibilityAction, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"virtualAccessibilityReveal", nullptr, VirtualAccessibilityReveal, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"virtualAccessibilityCancel", nullptr, VirtualAccessibilityCancel, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"surface", nullptr, Surface, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"size", nullptr, Size, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"visible", nullptr, SetFlag<jm_oh_reader_visible>, nullptr, nullptr, nullptr, napi_default, nullptr},
