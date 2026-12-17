@@ -1,0 +1,60 @@
+plugins { id 'com.android.library' }
+
+// Keep the one-ABI smoke build separate from distributable, dual-ABI AAR outputs.
+def smoke = providers.gradleProperty('jadeSmokeX86').getOrElse('false').toBoolean()
+def nativeLibs = layout.buildDirectory.dir('generated/jniLibs/' + (smoke ? 'x86-only' : 'both'))
+
+android {
+    namespace 'run.jade.markdown'
+    compileSdk 35
+    ndkVersion '27.3.13750724'
+    defaultConfig {
+        minSdk 26
+        consumerProguardFiles 'consumer-rules.pro'
+    }
+    sourceSets.main.jniLibs.srcDir nativeLibs
+}
+
+// Keep the normal Cargo workspace lock and resolve both ABIs from exactly the same sources.
+def rustTargets = ['x86_64': 'x86_64-linux-android']
+if (!smoke) rustTargets['arm64-v8a'] = 'aarch64-linux-android'
+def workspace = rootDir.parentFile
+def sdk = android.sdkDirectory
+def ndk = new File(sdk, "ndk/${android.ndkVersion}")
+def os = System.getProperty('os.name').toLowerCase(Locale.ROOT)
+def host = os.contains('win') ? 'windows-x86_64' : os.contains('mac') ? 'darwin-x86_64' : 'linux-x86_64'
+def toolchain = new File(ndk, "toolchains/llvm/prebuilt/${host}/bin")
+def rustOutput = new File(workspace, 'target')
+
+def compileRust = tasks.register('compileRust') {
+    inputs.files(new File(workspace, 'Cargo.lock'), new File(workspace, 'Cargo.toml'),
+            fileTree(new File(workspace, 'src')), fileTree(new File(rootDir, 'native')))
+    inputs.property('ndkVersion', android.ndkVersion)
+    inputs.property('abis', rustTargets.keySet().toList())
+    outputs.dir(nativeLibs)
+    doLast {
+        rustTargets.each { abi, triple ->
+            def name = triple.replace('-', '_')
+            def cc = new File(toolchain, "${triple}26-clang" + (host.startsWith('windows') ? '.cmd' : ''))
+            if (!cc.isFile()) throw new GradleException("Missing NDK compiler: ${cc}")
+            project.exec {
+                workingDir workspace
+                environment 'ANDROID_NDK', ndk.absolutePath
+                environment 'CARGO_TARGET_DIR', rustOutput.absolutePath
+                environment "CARGO_TARGET_${name.toUpperCase(Locale.ROOT)}_LINKER", cc.absolutePath
+                environment "CC_${name}", cc.absolutePath
+                environment "AR_${name}", new File(toolchain, 'llvm-ar' + (host.startsWith('windows') ? '.exe' : '')).absolutePath
+                environment 'RUSTFLAGS', '-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384'
+                environment 'CARGO_PROFILE_RELEASE_STRIP', 'symbols'
+                commandLine 'cargo', 'build', '--locked', '--release', '--target', triple, '-p', 'jade-markdown-android'
+            }
+            def so = new File(rustOutput, "${triple}/release/libjade_markdown_android.so")
+            if (!so.isFile()) throw new GradleException("Cargo did not build ${so}")
+            project.copy {
+                from so
+                into nativeLibs.get().dir(abi)
+            }
+        }
+    }
+}
+tasks.named('preBuild').configure { dependsOn compileRust }

@@ -1,0 +1,17 @@
+plugins { id 'com.android.application' }
+
+android {
+    namespace 'run.jade.markdown.demo'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'run.jade.markdown.demo'
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName '1.0'
+        testInstrumentationRunner 'run.jade.markdown.demo.Smoke'
+    }
+    sourceSets.main.assets.srcDir '../../examples/media'
+    packaging.jniLibs.useLegacyPackaging = false
+}
+dependencies { implementation project(':library') }
