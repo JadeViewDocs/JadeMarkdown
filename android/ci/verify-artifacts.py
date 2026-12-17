@@ -1,0 +1,55 @@
+"""Verify native architecture, JNI exports and 16 KiB ELF segment alignment in both packages."""
+import hashlib
+import pathlib
+import struct
+import subprocess
+import tempfile
+import zipfile
+
+root = pathlib.Path(__file__).resolve().parents[1]
+out = root / "build/evidence"
+out.mkdir(parents=True, exist_ok=True)
+name = "libjade_markdown_android.so"
+exports = {"open", "paint", "hit", "suspend", "close"}
+architectures = {"x86_64": 62, "arm64-v8a": 183}
+
+
+def check_library(blob, abi):
+    assert blob[:6] == b"\x7fELF\x02\x01", "not a 64-bit little endian ELF"
+    assert struct.unpack_from("<H", blob, 18)[0] == architectures[abi], "wrong ELF machine"
+    offset = struct.unpack_from("<Q", blob, 32)[0]
+    size, count = struct.unpack_from("<HH", blob, 54)
+    alignments = []
+    for i in range(count):
+        hdr = struct.unpack_from("<IIQQQQQQ", blob, offset + size * i)
+        if hdr[0] == 1:  # PT_LOAD
+            assert hdr[7] >= 16384 and (hdr[2] - hdr[3]) % 16384 == 0, "not 16 KiB aligned"
+            alignments.append(hdr[7])
+    assert alignments
+    with tempfile.NamedTemporaryFile(suffix=".so") as f:
+        f.write(blob)
+        f.flush()
+        symbols = subprocess.check_output(["readelf", "--dyn-syms", "-W", f.name], text=True)
+        for method in exports:
+            assert f"Java_run_jade_markdown_NativeBridge_{method}" in symbols
+    print(f"{abi}: bytes={len(blob)} PT_LOAD={alignments} JNI={len(exports)} "
+          f"sha256={hashlib.sha256(blob).hexdigest()}")
+
+
+for package, libdir in [
+    (root / "library/build/outputs/aar/library-release.aar", "jni"),
+    (root / "demo/build/outputs/apk/debug/demo-debug.apk", "lib"),
+]:
+    print(package.name, package.stat().st_size)
+    with zipfile.ZipFile(package) as z:
+        for architecture in architectures:
+            item = z.getinfo(f"{libdir}/{architecture}/{name}")
+            if libdir == "lib":
+                assert item.compress_type == zipfile.ZIP_STORED, "APK native libraries must be uncompressed"
+            check_library(z.read(item), architecture)
+
+for triple in ("x86_64-linux-android", "aarch64-linux-android"):
+    keys = list((root.parent / "target" / triple / "release/build").glob("**/out/skia/key.txt"))
+    expected = f"-{triple}-jpegd-jpege-pdf-textlayout"
+    assert any(key.read_text().strip().endswith(expected) for key in keys), f"missing CPU prebuilt: {triple}"
+    print("Skia binary-cache:", ", ".join(key.read_text().strip() for key in keys))
