@@ -1,12 +1,15 @@
 package run.jade.markdown.demo;
 
+import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.Activity;
 import android.app.Instrumentation;
+import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.graphics.Bitmap;
 import android.graphics.Color;
+import android.graphics.Rect;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.os.ParcelFileDescriptor;
@@ -14,6 +17,9 @@ import android.util.Log;
 import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
+import java.lang.reflect.Field;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.util.concurrent.atomic.AtomicReference;
@@ -27,7 +33,7 @@ public final class Smoke extends Instrumentation {
     private static final String TAG = "JadeSmoke";
     private ReaderActivity activity;
     private JadeMarkdownView reader;
-    private volatile String error, word, image, copied;
+    private volatile String error, word, image, copied, selectionCopied;
     private float density;
     private final int[] origin = new int[2];
 
@@ -49,12 +55,8 @@ public final class Smoke extends Instrumentation {
                     @Override public void onError(String message) { error = message; }
                     @Override public void onImage(String value) { image = value; }
                     @Override public void onWord(String value) { word = value; }
-                    @Override public void onCodeCopied() {
-                        ClipboardManager clip = activity.getSystemService(ClipboardManager.class);
-                        if (clip != null && clip.hasPrimaryClip()) {
-                            copied = clip.getPrimaryClip().getItemAt(0).getText().toString();
-                        }
-                    }
+                    @Override public void onCodeCopied() { copied = clipboardText(); }
+                    @Override public void onSelectionCopied() { selectionCopied = clipboardText(); }
                 });
             });
             settle(0);
@@ -79,10 +81,10 @@ public final class Smoke extends Instrumentation {
         int width = frame.getWidth();
         int heading = 0, body = 0, emoji = 0, orange = 0, cyan = 0, panelTop = -1;
         for (int y = 0; y < frame.getHeight(); y++) {
-            if (panelTop == -1 && near(frame.getPixel(dp(32), y), 244, 246, 248, 2)) {
+            if (panelTop == -1 && lightCodePanel(frame.getPixel(dp(32), y))) {
                 int row = 0;
                 for (int x = dp(24); x < width - dp(24); x += 6) {
-                    if (near(frame.getPixel(x, y), 244, 246, 248, 2)) row++;
+                    if (lightCodePanel(frame.getPixel(x, y))) row++;
                 }
                 if (row > (width - dp(48)) / 10) panelTop = y;
             }
@@ -116,13 +118,160 @@ public final class Smoke extends Instrumentation {
         frame.recycle();
         tap(dp(200), imageY, 50);
         await("image hit", () -> "alpha.png".equals(image));
-        tap(dp(55), dp(34), 800);
-        await("word hit", () -> word != null && word.contains("Jade"));
-        tap(width - dp(55), panelTop + dp(24), 65);
+        // Real DOWN must change visible button pixels before UP may write clipboard.
+        float copyX = width - dp(55), copyY = panelTop + dp(24);
+        Bitmap normal = screenshot("code-copy-normal");
+        copied = null;
+        long framesAtDown = stats().presented;
+        long down = SystemClock.uptimeMillis();
+        touch(down, MotionEvent.ACTION_DOWN, copyX, copyY);
+        settle(framesAtDown);
+        Bitmap pressed = screenshot("code-copy-pressed");
+        int changed = 0;
+        for (int py = (int)copyY - dp(6); py < copyY + dp(6); py++)
+            for (int px = (int)copyX - dp(12); px < copyX + dp(12); px++)
+                if (normal.getPixel(px, py) != pressed.getPixel(px, py)) changed++;
+        normal.recycle();
+        pressed.recycle();
+        check(changed > 40 && copied == null, "Code Copy press must paint without copying");
+        touch(down, MotionEvent.ACTION_UP, copyX, copyY);
         await("real clipboard", () -> copied != null);
         check("let text = \"你好，Android 🌱\";\n    println!(\"{text}\");\n".equals(copied),
                 "Wrong clipboard body, indentation, unicode or trailing linefeed");
-        Log.i(TAG, "PASS image hit, word hit, system clipboard (UTF-8 body + final LF)");
+        verifyTouchSelection(width);
+        long frames = stats().presented;
+        selectionCopied = null;
+        runOnMainSync(reader::selectAll);
+        String entire = selectedText();
+        check(entire.startsWith("JadeMarkdown\n") && entire.contains("只有实际发生变化")
+                && !entire.contains("```"), "Select all missed the off-screen tail");
+        settle(frames);
+        runOnMainSync(reader::copySelection);
+        await("selection clipboard", () -> selectionCopied != null);
+        check(entire.equals(selectionCopied), "Selected text differs from the system clipboard");
+        frames = stats().presented;
+        runOnMainSync(reader::clearSelection);
+        check(selectedText().isEmpty(), "Clear selection did not reset the native range");
+        settle(frames);
+        Log.i(TAG, "PASS image, long-press selection, original code, select all and selection clipboard");
+    }
+
+    private void verifyTouchSelection(int width) throws Exception {
+        android.app.UiAutomation ui = getUiAutomation();
+        AccessibilityServiceInfo service = ui.getServiceInfo();
+        service.flags |= AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS;
+        ui.setServiceInfo(service);
+        Bitmap before = screenshot("before-selection-handles");
+        long frames = stats().presented;
+        tap(dp(55), dp(34), 800);
+        await("word hit", () -> word != null && word.contains("Jade"));
+        settle(frames);
+        check(word.equals(selectedText()), "Long press did not select the visible word");
+
+        // Read the real drawn handle position to send a true DOWN, MOVE and UP
+        // through the Android view. Do not call the native drag handler directly.
+        float[] handle = onUi(this::visibleRightHandle);
+        Rect[] rectangles = onUi(this::visibleHandleRects);
+        Bitmap handles = screenshot("selection-handles");
+        for (Rect rect : rectangles) {
+            int changed = 0;
+            for (int y = rect.top + 1; y < rect.bottom; ++y)
+                for (int x = rect.left; x < rect.right; ++x)
+                    if (before.getPixel(x, y) != handles.getPixel(x, y)) changed++;
+            check(changed > Math.max(6, dp(5)), "A handle was not visible in Surface pixels");
+        }
+        before.recycle();
+        handles.recycle();
+        frames = stats().presented;
+        drag(handle[0], handle[1], dp(125) + handle[2], dp(83) + handle[3]);
+        settle(frames);
+        String expanded = selectedText();
+        check(expanded.startsWith(word + "\n") && expanded.length() > word.length(),
+                "Dragging the right handle did not expand across paragraphs");
+
+        final String initial = "jade-selection-copy-sentinel";
+        runOnMainSync(() -> {
+            ClipboardManager clipboard = activity.getSystemService(ClipboardManager.class);
+            check(clipboard != null, "Android clipboard missing");
+            clipboard.setPrimaryClip(ClipData.newPlainText("Jade smoke", initial));
+            selectionCopied = null;
+        });
+        check(initial.equals(onUi(this::clipboardText)), "Could not seed the device clipboard");
+        String copy = activity.getString(android.R.string.copy);
+        AtomicReference<AccessibilityNodeInfo> item = new AtomicReference<>();
+        await("floating Copy action", () -> {
+            for (AccessibilityWindowInfo window : ui.getWindows()) {
+                AccessibilityNodeInfo root = window.getRoot();
+                if (root == null) continue;
+                for (AccessibilityNodeInfo node : root.findAccessibilityNodeInfosByText(copy)) {
+                    boolean isCopy = copy.equalsIgnoreCase(String.valueOf(node.getText()))
+                            || copy.equalsIgnoreCase(String.valueOf(node.getContentDescription()));
+                    if (node.isVisibleToUser() && isCopy) {
+                        AccessibilityNodeInfo clickable = node.isClickable() ? node : node.getParent();
+                        if (clickable != null && clickable.isClickable()) {
+                            item.set(clickable);
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        });
+        Rect copyButton = new Rect();
+        item.get().getBoundsInScreen(copyButton);
+        check(!copyButton.isEmpty(), "Floating Copy action has no touch target");
+        tap(copyButton.exactCenterX() - origin[0], copyButton.exactCenterY() - origin[1], 60);
+        await("floating Copy confirmed with the selected text", () -> expanded.equals(selectionCopied));
+        check(expanded.equals(onUi(this::clipboardText)), "Real Copy did not replace the clipboard sentinel");
+        long clearFrame = stats().presented;
+        tap(width - dp(5), onUi(reader::getHeight) - dp(6), 65);
+        settle(clearFrame);
+        check(selectedText().isEmpty(), "A tap away from both handles did not clear selection");
+        Log.i(TAG, "PASS long press, real handle drag, native Copy, blank tap");
+    }
+
+    private float[] visibleRightHandle() {
+        try {
+            Object controls = field(JadeMarkdownView.class, "selectionControls").get(reader);
+            Object frame = field(controls.getClass(), "frame").get(controls);
+            check(frame != null, "No presented selection frame");
+            Class<?> type = frame.getClass();
+            float[] points = (float[]) field(type, "carets").get(frame);
+            Rect[] handles = (Rect[]) field(type, "handles").get(frame);
+            check(handles[0] != null && handles[1] != null, "Both handles must have painted bounds");
+            Rect bounds = handles[1];
+            float x = bounds.exactCenterX(), y = bounds.exactCenterY();
+            return new float[] {x, y, x - points[2], y - points[3] + dp(2)};
+        } catch (ReflectiveOperationException failure) {
+            throw new AssertionError(failure);
+        }
+    }
+
+    private Rect[] visibleHandleRects() {
+        try {
+            Object controls = field(JadeMarkdownView.class, "selectionControls").get(reader);
+            Object frame = field(controls.getClass(), "frame").get(controls);
+            Rect[] handles = (Rect[]) field(frame.getClass(), "handles").get(frame);
+            return new Rect[] {new Rect(handles[0]), new Rect(handles[1])};
+        } catch (ReflectiveOperationException failure) {
+            throw new AssertionError(failure);
+        }
+    }
+
+    private static Field field(Class<?> owner, String name) throws ReflectiveOperationException {
+        Field field = owner.getDeclaredField(name);
+        field.setAccessible(true);
+        return field;
+    }
+
+    private void drag(float x0, float y0, float x1, float y1) {
+        long down = SystemClock.uptimeMillis();
+        touch(down, MotionEvent.ACTION_DOWN, x0, y0);
+        for (int i = 1; i <= 12; ++i) {
+            SystemClock.sleep(18);
+            touch(down, MotionEvent.ACTION_MOVE, x0 + (x1 - x0) * i / 12, y0 + (y1 - y0) * i / 12);
+        }
+        touch(down, MotionEvent.ACTION_UP, x1, y1);
     }
 
     private void verifyPowerAndBurst() throws Exception {
@@ -269,9 +418,29 @@ public final class Smoke extends Instrumentation {
 
     private int dp(int n) { return Math.round(n * density); }
 
+    private static boolean lightCodePanel(int color) {
+        // Surface screenshots can round the same light panel through RGB565.
+        return near(color, 244, 246, 248, 2) || near(color, 247, 247, 247, 2);
+    }
+
     private static boolean near(int color, int r, int g, int b, int tolerance) {
         return Math.abs(Color.red(color) - r) <= tolerance && Math.abs(Color.green(color) - g) <= tolerance
                 && Math.abs(Color.blue(color) - b) <= tolerance;
+    }
+
+    private String selectedText() {
+        AtomicReference<String> selection = new AtomicReference<>();
+        runOnMainSync(() -> reader.getSelectedText(selection::set));
+        await("selected text", () -> selection.get() != null);
+        return selection.get();
+    }
+
+    private String clipboardText() {
+        ClipboardManager clip = activity.getSystemService(ClipboardManager.class);
+        ClipData value = clip == null ? null : clip.getPrimaryClip();
+        if (value == null || value.getItemCount() == 0) return null;
+        CharSequence text = value.getItemAt(0).getText();
+        return text == null ? null : text.toString();
     }
 
     private FrameStats stats() { return onUi(reader::frameStats); }

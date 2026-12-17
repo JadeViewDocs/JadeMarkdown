@@ -12,7 +12,9 @@ root = pathlib.Path(__file__).resolve().parents[1]
 out = root / "build/evidence"
 out.mkdir(parents=True, exist_ok=True)
 name = "libjade_markdown_android.so"
-exports = {"open", "paint", "hit", "suspend", "close"}
+exports = {"open", "paint", "hit", "suspend", "close",
+           "accessibilitySnapshot", "accessibilityActivate", "accessibilityReveal",
+           "accessibilitySetSelection", "codeCopy"}
 parser = argparse.ArgumentParser()
 parser.add_argument("--smoke-x86", action="store_true", help="Only the emulator APK is built")
 smoke = parser.parse_args().smoke_x86
@@ -48,7 +50,7 @@ def check_library(blob, abi):
           f"sha256={hashlib.sha256(blob).hexdigest()}")
 
 
-packages = [(root / "demo/build/outputs/apk/debug/demo-debug.apk", "lib")]
+packages = [(root.parent / "examples/android/build/outputs/apk/debug/demo-debug.apk", "lib")]
 if not smoke:
     packages.append((root / "library/build/outputs/aar/library-release.aar", "jni"))
 for package, libdir in packages:

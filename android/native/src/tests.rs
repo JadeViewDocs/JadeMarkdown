@@ -169,3 +169,269 @@ fn image_access_requires_explicit_root() {
             .all(|hit| *hit == Action::Image("alpha.png".into())));
     }
 }
+
+#[test]
+fn whole_selection_copies_without_layout_and_remains_across_reflow() {
+    let content = format!(
+        "{}\n# 最末标记 🌱\n",
+        "Mixed **Markdown** and `fn 中文()`.\n\n".repeat(160)
+    );
+    let mut page = Reader::new(&content, None).unwrap();
+    assert!(page.selected_text().is_empty());
+    assert!(page.select_all());
+    assert!(!page.select_all());
+    let selected = page.selected_text();
+    assert!(selected.starts_with("Mixed Markdown and fn 中文()."));
+    assert!(selected.ends_with("最末标记 🌱"));
+    assert!(!selected.contains('`'));
+    page.fit([360, 600], 1., style(), 0.).unwrap();
+    page.suspend();
+    page.fit([1280, 720], 2., style(), 0.).unwrap();
+    assert_eq!(page.selected_text(), selected);
+    assert!(page.clear_selection());
+    assert!(!page.clear_selection());
+    assert!(page.selected_text().is_empty());
+}
+
+#[test]
+fn long_press_updates_visible_selection_without_changing_original_text() {
+    let mut page = Reader::new("# JadeMarkdown\n\nMixed text 🌱", None).unwrap();
+    page.fit([360, 530], 1., style(), 0.).unwrap();
+    let info = ImageInfo::new((360, 530), ColorType::RGBA8888, AlphaType::Premul, None);
+    let mut before = vec![0; 360 * 530 * 4];
+    let mut after = vec![0; 360 * 530 * 4];
+    page.paint(
+        surfaces::wrap_pixels(&info, &mut before, 360 * 4, None)
+            .unwrap()
+            .canvas(),
+    )
+    .unwrap();
+    let mut found = false;
+    for y in (15..60).step_by(2) {
+        if let Some(Action::Word(word)) = page.hit(55., y as f32, true) {
+            if word == "JadeMarkdown" {
+                found = true;
+                break;
+            }
+        }
+    }
+    assert!(found, "The visible heading has a real long-press hit");
+    assert_eq!(page.selected_text(), "JadeMarkdown");
+    page.paint(
+        surfaces::wrap_pixels(&info, &mut after, 360 * 4, None)
+            .unwrap()
+            .canvas(),
+    )
+    .unwrap();
+    assert_ne!(before, after, "The native surface paints the selected word");
+}
+
+fn press_word(reader: &mut Reader, word: &str) {
+    let [a, y] = reader.text_point(word, false).expect("word start");
+    let [b, _] = reader.text_point(word, true).expect("word end");
+    assert_eq!(
+        reader.hit((a + b) * 0.5, y, true),
+        Some(Action::Word(word.into()))
+    );
+}
+
+#[test]
+fn drag_both_handles_and_cross_the_fixed_endpoint() {
+    let mut page = Reader::new(
+        "# Alpha before\n\nCenter select more\n\nLater tail 中文\n\n[Docs](https://example.org)\n\n    code\n",
+        None,
+    )
+    .unwrap();
+    page.fit([720, 1000], 2., style(), 0.).unwrap();
+    press_word(&mut page, "select");
+    let [sx, sy, ex, ey] = page.selection_carets().expect("two presented carets");
+    assert!(sx < ex && sy.is_finite() && (sy - ey).abs() < 0.1);
+
+    let [x, y] = page.text_point("Later", true).unwrap();
+    page.drag_selection(1, true, x, y);
+    assert_eq!(page.selected_text(), " more\nLater");
+    let [a, _b, c, _d] = page.selection_carets().unwrap();
+    assert!(
+        a.is_finite() && c.is_finite(),
+        "crossed handles remain visible"
+    );
+
+    let [x, y] = page.text_point("Alpha", false).unwrap();
+    // Same gesture: drag back across the fixed end, which must remain "select"'s end.
+    page.drag_selection(1, true, x, y);
+    assert_eq!(page.selected_text(), "Alpha before\nCenter select");
+
+    let [x, y] = page.text_point("tail", true).unwrap();
+    page.drag_selection(2, false, x, y);
+    let selected = "Alpha before\nCenter select more\nLater tail";
+    assert_eq!(page.selected_text(), selected);
+
+    let [a, y] = page.text_point("Docs", false).unwrap();
+    let [b, _] = page.text_point("Docs", true).unwrap();
+    assert_eq!(
+        page.hit((a + b) * 0.5, y, false),
+        Some(Action::Link("https://example.org".into()))
+    );
+    assert_eq!(page.selected_text(), selected);
+    let (x, y) = page.button().unwrap();
+    assert_eq!(page.hit(x, y, false), Some(Action::Code("code\n".into())));
+    assert_eq!(page.selected_text(), selected);
+
+    assert_eq!(page.hit(710., 950., false), Some(Action::SelectionCleared));
+    assert_eq!(page.hit(710., 950., false), None);
+    assert!(page.selected_text().is_empty() && page.selection_carets().is_none());
+}
+
+#[test]
+fn dragging_pins_the_global_anchor_after_the_visible_window_rebases() {
+    let mut markdown = String::from("Alpha before\n\n");
+    for i in 0..300 {
+        markdown.push_str(&format!("record {i:04} has more data\n\n"));
+    }
+    let mut page = Reader::new(&markdown, None).unwrap();
+    page.fit([720, 940], 2., style(), 0.).unwrap();
+    press_word(&mut page, "Alpha");
+    page.drag_selection(7, false, 300., 450.);
+    for _ in 0..28 {
+        page.fit([720, 940], 2., style(), 290.).unwrap();
+        page.drag_selection(7, false, 300., 700.);
+    }
+    assert!(
+        page.position().0 > 0,
+        "the first source block left the retained window"
+    );
+    let [sx, sy, ex, ey] = page.selection_carets().expect("one visible endpoint");
+    assert!(sx.is_nan() && sy.is_nan() && ex.is_finite() && ey.is_finite());
+    let selected = page.selected_text();
+    assert!(selected.starts_with("Alpha before\nrecord 0000"));
+    assert!(selected.contains("record 0040"));
+}
+
+#[test]
+fn sentence_end_punctuation_has_two_visible_carets_and_exact_copy_text() {
+    for (source, mark) in [
+        ("# Selection\n\nAn ordinary sentence.", "."),
+        ("# Selection\n\n打开这份示例。", "。"),
+        ("# Selection\n\n渲染正文 `hi`。", "。"),
+    ] {
+        for density in [1.0, 2.0, 3.0] {
+            let mut page = Reader::new(source, None).unwrap();
+            page.fit(
+                [(360. * density) as u32, (510. * density) as u32],
+                density,
+                style(),
+                0.,
+            )
+            .unwrap();
+            press_word(&mut page, mark);
+            assert_eq!(page.selected_text(), mark);
+            let [ax, ay, bx, by] = page
+                .selection_carets()
+                .expect("punctuation has a selection");
+            assert!(ax.is_finite() && ay.is_finite() && bx.is_finite() && by.is_finite());
+            assert!(
+                ax < bx && (ay - by).abs() < 0.1,
+                "two distinct handles for {source:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn accessibility_snapshot_is_bounded_and_routes_real_code_and_link() {
+    use jade_markdown::{AccessibilityAction, AccessibilityId};
+    let mut text = String::from(
+        "# 安卓\n\n[reference](https://example.invalid)\n\n```rs\nlet x = \"文🙂\";\n```\n\n",
+    );
+    for i in 0..4000 {
+        use std::fmt::Write;
+        writeln!(text, "Body paragraph {i}\n").unwrap();
+    }
+    let mut reader = Reader::new(&text, None).unwrap();
+    reader.fit([750, 1050], 2., style(), 0.).unwrap();
+    let snapshot = reader.accessibility_snapshot();
+    assert!(snapshot.lines().count() <= jade_markdown::ACCESSIBILITY_MAX_NODES);
+    assert!(snapshot
+        .lines()
+        .any(|line| line.contains("\tHEADING\t") && line.ends_with("安卓")));
+    assert!(!snapshot.contains("paragraph 3999"));
+    let id = |role: &str| {
+        let row: Vec<&str> = snapshot
+            .lines()
+            .map(|line| line.splitn(12, '\t').collect::<Vec<_>>())
+            .find(|c| c[4] == role)
+            .unwrap();
+        AccessibilityId {
+            block: row[0].parse().unwrap(),
+            part: row[1].parse().unwrap(),
+        }
+    };
+    let copy = id("COPY");
+    assert_eq!(
+        reader.accessibility_action(copy, AccessibilityAction::Copy),
+        Some(('C', "let x = \"文🙂\";\n".to_string()))
+    );
+    assert_eq!(
+        reader.accessibility_action(id("LINK"), AccessibilityAction::Activate),
+        Some(('L', "https://example.invalid".to_string()))
+    );
+    assert!(reader
+        .accessibility_action(copy, AccessibilityAction::Activate)
+        .is_none());
+    let mut hidden = style();
+    hidden.toolbar = false;
+    reader.fit([750, 1050], 2., hidden, 0.).unwrap();
+    assert!(!reader.accessibility_snapshot().contains("\tCOPY\t"));
+    assert!(reader
+        .accessibility_action(copy, AccessibilityAction::Copy)
+        .is_none());
+}
+
+#[test]
+fn accessibility_reveal_rebases_visible_layout_and_keeps_source_selection() {
+    let text = (0..1024)
+        .map(|i| format!("Section {i} 🌱中文.\n\n"))
+        .collect::<String>();
+    let mut reader = Reader::new(&text, None).unwrap();
+    reader.fit([640, 840], 2., style(), 0.).unwrap();
+    let mut id = jade_markdown::AccessibilityId { block: 0, part: 0 };
+    for _ in 0..40 {
+        id = reader.accessibility_reveal(id, true).unwrap();
+    }
+    assert_eq!(id.block, 40);
+    assert_eq!(reader.accessibility_set_selection(id, 11, 13), Some(true));
+    assert_eq!(reader.selected_text(), "🌱");
+    reader.fit([640, 840], 2., style(), 0.).unwrap();
+    assert!(reader.accessibility_snapshot().contains("Section 40"));
+    assert!(!reader.accessibility_snapshot().contains("Section 1023"));
+    assert_eq!(reader.selected_text(), "🌱");
+}
+
+#[test]
+fn copy_targets_share_visible_geometry_and_pressed_pixels() {
+    let mut reader = Reader::new("# Title\n\n```rust\nlet 文 = \"🌱\";\n```", None).unwrap();
+    reader.fit([750, 1050], 2., style(), 0.).unwrap();
+    let (x, y) = reader.button().expect("visible Code Copy");
+    let mut targets = [0.; 10];
+    assert_eq!(reader.code_copy_targets(&mut targets), 5);
+    let [index, left, top, right, bottom] = targets[..5].try_into().unwrap();
+    assert!(left <= x && x < right && top <= y && y < bottom);
+    assert!((bottom - top) >= 96.0);
+    assert_eq!(
+        reader.copy_original_code(index as usize).as_deref(),
+        Some("let 文 = \"🌱\";\n")
+    );
+    assert!(reader.copy_original_code(0).is_none());
+    let raster = |pressed| {
+        let mut surface = surfaces::raster_n32_premul((750, 1050)).unwrap();
+        reader.paint_with_copy(surface.canvas(), pressed).unwrap();
+        surface.peek_pixels().unwrap().bytes().unwrap().to_vec()
+    };
+    let normal = raster(None);
+    let pressed = raster(Some(index as usize));
+    assert_ne!(normal, pressed, "pressed Copy is visibly different");
+    let mut disabled = style();
+    disabled.toolbar = false;
+    reader.fit([750, 1050], 2., disabled, 0.).unwrap();
+    assert_eq!(reader.code_copy_targets(&mut targets), 0);
+}

@@ -24,10 +24,8 @@ public final class ReaderActivity extends Activity {
         reader.setListener(new JadeMarkdownView.Listener() {
             @Override public void onLink(String url) { show(url); }
             @Override public void onImage(String name) { show(name); }
-            @Override public void onWord(String word) { show(word); }
-            @Override public void onCodeCopied() {
-                if (android.os.Build.VERSION.SDK_INT < 33) show("Copied");
-            }
+            @Override public void onCodeCopied() { showCopied(); }
+            @Override public void onSelectionCopied() { showCopied(); }
             @Override public void onError(String message) {
                 JadeMarkdownView.Listener.super.onError(message);
                 show(message);
@@ -76,6 +74,10 @@ public final class ReaderActivity extends Activity {
 
     private static boolean isDark(Configuration config) {
         return (config.uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    private void showCopied() {
+        if (android.os.Build.VERSION.SDK_INT < 33) show("Copied");
     }
 
     private void show(String message) {

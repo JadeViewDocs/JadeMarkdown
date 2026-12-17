@@ -9,8 +9,16 @@ final class NativeBridge {
 
     static native void open(byte[] content, byte[] root);
     static native int paint(Bitmap bitmap, float density, float textScale, float delta,
-                            boolean dark, boolean toolbar);
+                            boolean dark, boolean toolbar, long drag, boolean dragStart,
+                            float dragX, float dragY, float[] selection, int pressedCopy, float[] copyTargets);
+    static native String codeCopy(int block);
     static native String hit(float x, float y, boolean longPress);
+    static native boolean setSelection(boolean all);
+    static native String selectedText();
+    static native String accessibilitySnapshot();
+    static native String accessibilityReveal(long block, long part, boolean forward);
+    static native int accessibilitySetSelection(long block, long part, int start, int end);
+    static native String accessibilityActivate(long block, long part, int action);
     static native void suspend();
     static native void close();
 }

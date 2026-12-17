@@ -11,7 +11,7 @@ android {
         versionName '1.0'
         testInstrumentationRunner 'run.jade.markdown.demo.Smoke'
     }
-    sourceSets.main.assets.srcDir '../../examples/media'
+    sourceSets.main.assets.srcDir rootProject.file('../examples/media')
     packaging.jniLibs.useLegacyPackaging = false
 }
 dependencies { implementation project(':library') }

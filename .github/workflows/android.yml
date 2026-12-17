@@ -45,8 +45,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           [[ "$RUN_ID" =~ ^[0-9]+$ ]]
-          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name android-test-apks --dir android/demo/build/outputs/apk
-          cd android/demo/build/outputs/apk
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name android-test-apks --dir examples/android/build/outputs/apk
+          cd examples/android/build/outputs/apk
           sha256sum -c SHA256SUMS
       - name: Boot API 35 and verify KVM, x86_64 and Package Manager before compiling
         id: boot
@@ -81,7 +81,7 @@ jobs:
             args=(-PjadeSmokeX86=true)
           fi
           gradle -p android --no-daemon --max-workers=2 --console=plain "${args[@]}" :demo:assembleDebug :demo:assembleDebugAndroidTest
-          cd android/demo/build/outputs/apk
+          cd examples/android/build/outputs/apk
           sha256sum debug/demo-debug.apk androidTest/debug/demo-debug-androidTest.apk > SHA256SUMS
       - name: Save the two APKs before any on-device test
         if: env.MODE != 'reuse'
@@ -89,9 +89,9 @@ jobs:
         with:
           name: android-test-apks
           path: |
-            android/demo/build/outputs/apk/debug/demo-debug.apk
-            android/demo/build/outputs/apk/androidTest/debug/demo-debug-androidTest.apk
-            android/demo/build/outputs/apk/SHA256SUMS
+            examples/android/build/outputs/apk/debug/demo-debug.apk
+            examples/android/build/outputs/apk/androidTest/debug/demo-debug-androidTest.apk
+            examples/android/build/outputs/apk/SHA256SUMS
           if-no-files-found: error
           retention-days: 3
       - name: Verify ELF, JNI, CPU prebuilt and 16 KiB APK packaging
@@ -103,7 +103,7 @@ jobs:
           options=()
           if [[ "$MODE" == smoke ]]; then options+=(--smoke-x86); fi
           python3 android/ci/verify-artifacts.py "${options[@]}" | tee android/build/evidence/packages.txt
-          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 android/demo/build/outputs/apk/debug/demo-debug.apk > android/build/evidence/zipalign.txt
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 examples/android/build/outputs/apk/debug/demo-debug.apk > android/build/evidence/zipalign.txt
           tail -1 android/build/evidence/zipalign.txt
       - name: Exercise the running Android device
         if: env.MODE != 'package'

@@ -7,3 +7,4 @@ dependencyResolutionManagement {
 }
 rootProject.name = 'JadeMarkdown'
 include ':library', ':demo'
+project(':demo').projectDir = file('../examples/android')

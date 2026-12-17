@@ -1,1 +1,4 @@
 /target/
+
+# Android example Gradle outputs
+/examples/android/build/

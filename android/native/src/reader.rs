@@ -1,8 +1,11 @@
 //! A moving window of real JadeMarkdown blocks. No bitmap or JNI objects live here.
+mod selection;
+
 use crate::style::Style;
 use jade_markdown::{
     skia::{Canvas, Contains, Font, FontMgr, FontStyle, Point, Rect},
-    CopyButtonState, Event, ReaderDocument, Renderer, Theme, ViewportAnchor, WindowLayout,
+    CopyButtonState, Event, ReaderDocument, ReaderSelection, Renderer, TextPosition, TextSelection,
+    Theme, ViewportAnchor, WindowLayout,
 };
 use std::{path::PathBuf, sync::Arc};
 
@@ -14,6 +17,7 @@ const SHIFT_AFTER: usize = 32;
 pub(crate) enum Action {
     Code(String),
     Word(String),
+    SelectionCleared,
     Link(String),
     Image(String),
     Task(usize, bool),
@@ -22,10 +26,13 @@ pub(crate) enum Action {
 pub(crate) struct Reader {
     engine: Renderer,
     document: Arc<ReaderDocument>,
+    selection: ReaderSelection,
+    selection_drag: Option<(i64, TextPosition)>,
     root: Option<PathBuf>,
     button_font: Font,
     view: Option<View>,
     resume: Option<ViewportAnchor>,
+    semantic_target: Option<jade_markdown::AccessibilityId>,
 }
 
 struct View {
@@ -74,10 +81,13 @@ impl Reader {
         Ok(Self {
             engine: Renderer::default(),
             document: Arc::new(ReaderDocument::parse(source)),
+            selection: ReaderSelection::default(),
+            selection_drag: None,
             root,
             button_font: Font::new(face, 12.0),
             view: None,
             resume: None,
+            semantic_target: None,
         })
     }
 
@@ -169,27 +179,244 @@ impl Reader {
         i32::from(up) | (i32::from(down) << 1)
     }
 
+    pub fn select_all(&mut self) -> bool {
+        self.selection_drag = None;
+        self.selection.select_all(&self.document)
+    }
+
+    pub fn clear_selection(&mut self) -> bool {
+        self.selection_drag = None;
+        self.selection.clear()
+    }
+
+    pub fn selected_text(&self) -> String {
+        self.selection.selected_text(&self.document)
+    }
+
+    pub fn accessibility_snapshot(&self) -> String {
+        use jade_markdown::{AccessibilityAction as A, AccessibilityRole as R};
+        use std::fmt::Write;
+        let Some(v) = &self.view else {
+            return String::new();
+        };
+        let mut result = String::new();
+        for n in v.window.measured().accessibility_window(
+            &self.document,
+            v.first,
+            v.scroll..v.scroll + v.height,
+        ) {
+            let bounds = if n.role == R::CodeCopy {
+                v.window.measured().accessibility_code_copy_bounds(
+                    n.id, v.first, v.scroll..v.scroll + v.height, &v.theme, &self.button_font,
+                ).and_then(|[left, top, right, bottom]| {
+                    let rect = [left.max(0.0), top.max(v.scroll),
+                                right.min(v.width), bottom.min(v.scroll + v.height)];
+                    (rect[0] < rect[2] && rect[1] < rect[3]).then_some(rect)
+                })
+            } else {
+                n.bounds
+            };
+            let Some([x1, y1, x2, y2]) = bounds else { continue; };
+            let role = match n.role {
+                R::Heading { .. } => "HEADING",
+                R::Link => "LINK",
+                R::Image if n.label.is_empty() => continue,
+                R::Image => "IMAGE",
+                R::ListItem { .. } => "LIST_ITEM",
+                R::Task { .. } => "TASK",
+                R::Table { .. } => "TABLE",
+                R::TableCell { .. } => "TABLE_CELL",
+                R::BlockQuote { .. } => "QUOTE",
+                R::CodeBlock => "CODE",
+                R::CodeTitle => "CODE_TITLE",
+                R::CodeCopy => "COPY",
+                _ => "TEXT",
+            };
+            let mut action = match n.action {
+                Some(A::Activate) => 1,
+                Some(A::Copy) => 2,
+                None => 0,
+            };
+            // Do not claim movement over a truncated cell/link or a UI-only Copy label.
+            if self
+                .document
+                .accessibility_text(n.id)
+                .is_some_and(|text| text == n.label)
+            {
+                action |= 4;
+            }
+            let (pb, pp) = n.parent.map_or(("-".to_owned(), "-".to_owned()), |p| {
+                (p.block.to_string(), p.part.to_string())
+            });
+            let scale = v.density;
+            let left = (x1 * scale).floor() as i32;
+            let top = ((y1 - v.scroll) * scale).floor() as i32;
+            let right = (x2 * scale).ceil() as i32;
+            let bottom = ((y2 - v.scroll) * scale).ceil() as i32;
+            let checked = u8::from(matches!(n.role, R::Task { checked: true, .. }));
+            let context = self.document.accessibility_context(n.id);
+            // Keep display ordinal independent of one-based collection position.
+            // No artificial list group is synthesized from the bounded viewport.
+            let ordinal = context.list_ordinal.map_or_else(|| "-".to_owned(), |n| n.to_string());
+            let position = context.position_in_set.unwrap_or(0);
+            let size = context.set_size.unwrap_or(0);
+            let list_depth = context.list_depth;
+            let quote_depth = context.quote_depth;
+            // Tab fields followed by the label. Line separators are not structural text to speak.
+            let label = n.label.replace(['\n', '\r'], " ");
+            let _ = writeln!(result, "{}\t{}\t{pb}\t{pp}\t{role}\t{action}\t{checked}\t{left}\t{top}\t{right}\t{bottom}\t{ordinal}\t{position}\t{size}\t{list_depth}\t{quote_depth}\t{label}",
+                n.id.block, n.id.part);
+        }
+        result
+    }
+
+    pub fn accessibility_reveal(
+        &mut self,
+        mut at: jade_markdown::AccessibilityId,
+        forward: bool,
+    ) -> Option<jade_markdown::AccessibilityId> {
+        // Character/word traversal is content-only. Title and Copy are
+        // separately traversable in the visible tree; never speak them as code.
+        for _ in 0..16 {
+            at = self.document.accessibility_neighbor(at, forward)?;
+            if self
+                .document
+                .accessibility_text(at)
+                .is_some_and(|text| !text.is_empty())
+            {
+                self.resume = Some(self.document.accessibility_anchor(at)?);
+                self.semantic_target = Some(at);
+                self.view = None;
+                return Some(at);
+            }
+        }
+        None
+    }
+
+    pub fn accessibility_set_selection(
+        &mut self,
+        id: jade_markdown::AccessibilityId,
+        start: usize,
+        end: usize,
+    ) -> Option<bool> {
+        let a = self.document.accessibility_text_position(id, start)?;
+        let b = self.document.accessibility_text_position(id, end)?;
+        Some(
+            self.selection
+                .set((a != b).then(|| TextSelection::new(a, b))),
+        )
+    }
+
+    pub fn accessibility_action(
+        &self,
+        id: jade_markdown::AccessibilityId,
+        action: jade_markdown::AccessibilityAction,
+    ) -> Option<(char, String)> {
+        let v = self.view.as_ref()?;
+        let permitted = v
+            .window
+            .measured()
+            .accessibility_window_with_focus(
+                &self.document,
+                v.first,
+                v.scroll..v.scroll + v.height,
+                self.semantic_target,
+            )
+            .iter()
+            .any(|n| {
+                n.id == id && n.action == Some(action)
+            });
+        if !permitted {
+            return None;
+        }
+        match self.document.accessibility_action_with_theme(id, action, &v.theme)? {
+            Event::LinkClick { url, .. } => Some(('L', url)),
+            Event::CodeCopy { text, .. } => Some(('C', text)),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
     pub fn paint(&self, canvas: &Canvas) -> Result<(), &'static str> {
+        self.paint_with_copy(canvas, None)
+    }
+
+    pub fn code_copy_targets(&self, output: &mut [f32]) -> usize {
+        let Some(v) = &self.view else { return 0 };
+        let height = v.height * v.density;
+        let width = v.width * v.density;
+        let mut count = 0;
+        for (index, block) in v.buttons() {
+            let Some(bounds) = v.theme.code_copy.bounds(block, &self.button_font) else {
+                continue;
+            };
+            let paint_top = bounds.top - v.scroll;
+            let paint_bottom = bounds.bottom - v.scroll;
+            if paint_bottom <= 0.0 || paint_top >= v.height {
+                continue;
+            }
+            let pad = (48.0 - bounds.height()).max(0.0) / 2.0;
+            let rect = bounds.with_outset((4.0, pad));
+            let left = (rect.left * v.density).clamp(0.0, width);
+            let top = ((rect.top - v.scroll) * v.density).clamp(0.0, height);
+            let right = (rect.right * v.density).clamp(0.0, width);
+            let bottom = ((rect.bottom - v.scroll) * v.density).clamp(0.0, height);
+            if left >= right || top >= bottom {
+                continue;
+            }
+            let Some(row) = output.get_mut(count..count + 5) else {
+                break;
+            };
+            // Android admits at most 16 MiB UTF-8, so every actual block index is exact in f32.
+            row.copy_from_slice(&[index as f32, left, top, right, bottom]);
+            count += 5;
+        }
+        count
+    }
+
+    pub fn copy_original_code(&self, index: usize) -> Option<String> {
+        Some(self.document.code_source(index)?.into_owned())
+    }
+
+    pub fn paint_with_copy(
+        &self,
+        canvas: &Canvas,
+        pressed: Option<usize>,
+    ) -> Result<(), &'static str> {
         let v = self.view.as_ref().ok_or("No Android layout")?;
         canvas.clear(v.theme.background);
         canvas.save();
         canvas.scale((v.density, v.density));
         canvas.translate((0.0, -v.scroll));
-        v.window
-            .measured()
-            .paint(canvas, v.scroll..v.scroll + v.height, &v.theme);
-        for (_, block) in v.buttons() {
+        let layout = v.window.measured();
+        let visible = v.scroll..v.scroll + v.height;
+        layout.paint(canvas, visible.clone(), &v.theme);
+        if let Some((a, b)) = self
+            .selection
+            .range()
+            .and_then(|range| layout.local_selection(range.anchor, range.focus, v.first))
+        {
+            layout.paint_selection(canvas, a, b, visible, v.theme.selection);
+        }
+        for (index, block) in v.buttons() {
             if let Some(bounds) = v.theme.code_copy.bounds(block, &self.button_font) {
-                v.theme
-                    .code_copy
-                    .paint(canvas, bounds, &self.button_font, CopyButtonState::Normal);
+                v.theme.code_copy.paint(
+                    canvas,
+                    bounds,
+                    &self.button_font,
+                    if pressed == Some(index) {
+                        CopyButtonState::Pressed
+                    } else {
+                        CopyButtonState::Normal
+                    },
+                );
             }
         }
         canvas.restore();
         Ok(())
     }
 
-    pub fn hit(&self, x: f32, y: f32, long_press: bool) -> Option<Action> {
+    pub fn hit(&mut self, x: f32, y: f32, long_press: bool) -> Option<Action> {
         let v = self.view.as_ref()?;
         let p = [x / v.density, y / v.density + v.scroll];
         if !(0.0..v.width).contains(&p[0]) || !(v.scroll..v.scroll + v.height).contains(&p[1]) {
@@ -198,7 +425,15 @@ impl Reader {
         let layout = v.window.measured();
         if long_press {
             let (a, b) = layout.word_at(p)?;
-            return Some(Action::Word(layout.selected_text(a, b)));
+            let range =
+                TextSelection::new(a.with_block_base(v.first)?, b.with_block_base(v.first)?);
+            let word = self.document.selected_text(range);
+            if word.is_empty() {
+                return None;
+            }
+            self.selection_drag = None;
+            self.selection.set(Some(range));
+            return Some(Action::Word(word));
         }
         for (index, block) in v.buttons() {
             if let Some(bounds) = v.theme.code_copy.bounds(block, &self.button_font) {
@@ -212,12 +447,24 @@ impl Reader {
                 }
             }
         }
-        match layout.click_with_block_base(p, v.first)? {
-            Event::LinkClick { url, .. } => Some(Action::Link(url)),
-            Event::ImageClick { dest, .. } => Some(Action::Image(dest)),
-            Event::TaskClick { index, checked, .. } => Some(Action::Task(index, checked)),
-            _ => None,
+        match layout.click_with_block_base(p, v.first) {
+            Some(Event::LinkClick { url, .. }) => Some(Action::Link(url)),
+            Some(Event::ImageClick { dest, .. }) => Some(Action::Image(dest)),
+            Some(Event::TaskClick { index, checked, .. }) => Some(Action::Task(index, checked)),
+            _ => self.clear_selection().then_some(Action::SelectionCleared),
         }
+    }
+
+    #[cfg(test)]
+    pub fn text_point(&self, needle: &str, end: bool) -> Option<[f32; 2]> {
+        let view = self.view.as_ref()?;
+        let layout = view.window.measured();
+        let span = layout.find(needle).into_iter().next()?;
+        let [x, y] = layout.selection_caret(if end { span.to } else { span.from }, end)?;
+        Some([
+            (x + if end { 0.5 } else { -0.5 }) * view.density,
+            (y - view.scroll - 2.0) * view.density,
+        ])
     }
 
     #[cfg(test)]

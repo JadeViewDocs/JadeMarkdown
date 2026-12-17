@@ -10,7 +10,7 @@
 sdkmanager --install 'platform-tools' 'platforms;android-35' 'build-tools;35.0.0' 'ndk;27.3.13750724'
 rustup target add x86_64-linux-android aarch64-linux-android
 gradle -p android :library:assembleRelease :demo:assembleDebug
-adb install -r -t android/demo/build/outputs/apk/debug/demo-debug.apk
+adb install -r -t examples/android/build/outputs/apk/debug/demo-debug.apk
 adb shell am start -n run.jade.markdown.demo/.ReaderActivity
 ```
 
@@ -57,7 +57,7 @@ reader.setMarkdown("# JadeMarkdown\n\nAndroid 原生阅读 🌱");
 
 - `android/native`：独立 Rust cdylib，单向依赖根 crate。复用解析、窗口排版、原文锚点、代码标题、复制按钮、文字命中与本地图片限制。Android 入口和像素缓冲边界与纯 Rust 阅读状态分开。核心不依赖 JNI、Android 或编辑器。
 - `android/library`：Java 视图管理 Surface、密度与字号、触控、剪贴板和宿主事件。每个挂载的视图拥有一个串行渲染线程；JNI 环境、Java 局部引用和锁定的像素都不跨调用保存。关闭或重新挂载不能持有旧视图的回调或在新文档上执行旧点击。
-- `android/demo`：使用公开视图接口，读取内置 UTF-8 文档和本地图片。没有网络权限，不执行网页脚本，不隐式打开链接或请求文件权限。
+- `examples/android`：使用公开视图接口，读取内置 UTF-8 文档和本地图片。没有网络权限，不执行网页脚本，不隐式打开链接或请求文件权限。
 - 生产路径只绘制一个视口。原生层直接写入工作线程独占、按尺寸复用的 RGBA 位图，Java 只在短暂的 Surface 锁内送显，按实际行跨度处理像素。文档、主题或 Surface 变化会丢弃旧帧。连续缩放期间，已开始的有效帧可以先显示，后续样本只排入一个最新值，避免手指滑动时画面一直等到松手。释放 Surface 时停止提交；视图卸载后在原线程销毁排版状态和位图。
 
 ## 交互与大文档
@@ -83,7 +83,7 @@ cargo test --locked --release -p jade-markdown-android
 # 以下用于独占、可丢弃的 Linux/KVM 测试机，不要对日常设备运行
 gradle -p android :library:assembleRelease :demo:assembleDebug :demo:assembleDebugAndroidTest
 python3 android/ci/verify-artifacts.py
-"$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 android/demo/build/outputs/apk/debug/demo-debug.apk
+"$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 examples/android/build/outputs/apk/debug/demo-debug.apk
 bash android/ci/emulator.sh
 ```
 
