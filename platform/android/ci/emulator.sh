@@ -109,8 +109,8 @@ adb shell settings put global transition_animation_scale 0
 adb shell settings put global animator_duration_scale 0
 adb shell settings put system accelerometer_rotation 0
 adb shell cmd uimode night no
-adb install -r -t ../examples/android/build/outputs/apk/debug/demo-debug.apk
-adb install -r -t ../examples/android/build/outputs/apk/androidTest/debug/demo-debug-androidTest.apk
+adb install -r -t ../../examples/android/build/outputs/apk/debug/demo-debug.apk
+adb install -r -t ../../examples/android/build/outputs/apk/androidTest/debug/demo-debug-androidTest.apk
 adb logcat -c
 status=0
 timeout 160 adb shell am instrument -w -r run.jade.markdown.demo.test/run.jade.markdown.demo.Smoke \

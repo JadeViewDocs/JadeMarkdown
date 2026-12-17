@@ -9,12 +9,12 @@
 ```sh
 sdkmanager --install 'platform-tools' 'platforms;android-35' 'build-tools;35.0.0' 'ndk;27.3.13750724'
 rustup target add x86_64-linux-android aarch64-linux-android
-gradle -p android :library:assembleRelease :demo:assembleDebug
+gradle -p platform/android :library:assembleRelease :demo:assembleDebug
 adb install -r -t examples/android/build/outputs/apk/debug/demo-debug.apk
 adb shell am start -n run.jade.markdown.demo/.ReaderActivity
 ```
 
-需要已有匹配 ABI 的设备或模拟器。命令以 Linux 为例。库位于 `android/library/build/outputs/aar/library-release.aar`；
+需要已有匹配 ABI 的设备或模拟器。命令以 Linux 为例。库位于 `platform/android/library/build/outputs/aar/library-release.aar`；
 演示包为本地调试签名，不是发布包。需要节省下载体积时可让消费端按 ABI 拆包，不能用 x86_64 的库代替 ARM64。
 Gradle 在 `preBuild` 下为两种 ABI 执行锁定依赖的 Cargo release 构建，产物不手工拷入源码。不要保留旧版同名的 JNI 库。
 
@@ -55,8 +55,8 @@ reader.setMarkdown("# JadeMarkdown\n\nAndroid 原生阅读 🌱");
 
 ## 分层与生命周期
 
-- `android/native`：独立 Rust cdylib，单向依赖根 crate。复用解析、窗口排版、原文锚点、代码标题、复制按钮、文字命中与本地图片限制。Android 入口和像素缓冲边界与纯 Rust 阅读状态分开。核心不依赖 JNI、Android 或编辑器。
-- `android/library`：Java 视图管理 Surface、密度与字号、触控、剪贴板和宿主事件。每个挂载的视图拥有一个串行渲染线程；JNI 环境、Java 局部引用和锁定的像素都不跨调用保存。关闭或重新挂载不能持有旧视图的回调或在新文档上执行旧点击。
+- `platform/android/native`：独立 Rust cdylib，单向依赖根 crate。复用解析、窗口排版、原文锚点、代码标题、复制按钮、文字命中与本地图片限制。Android 入口和像素缓冲边界与纯 Rust 阅读状态分开。核心不依赖 JNI、Android 或编辑器。
+- `platform/android/library`：Java 视图管理 Surface、密度与字号、触控、剪贴板和宿主事件。每个挂载的视图拥有一个串行渲染线程；JNI 环境、Java 局部引用和锁定的像素都不跨调用保存。关闭或重新挂载不能持有旧视图的回调或在新文档上执行旧点击。
 - `examples/android`：使用公开视图接口，读取内置 UTF-8 文档和本地图片。没有网络权限，不执行网页脚本，不隐式打开链接或请求文件权限。
 - 生产路径只绘制一个视口。原生层直接写入工作线程独占、按尺寸复用的 RGBA 位图，Java 只在短暂的 Surface 锁内送显，按实际行跨度处理像素。文档、主题或 Surface 变化会丢弃旧帧。连续缩放期间，已开始的有效帧可以先显示，后续样本只排入一个最新值，避免手指滑动时画面一直等到松手。释放 Surface 时停止提交；视图卸载后在原线程销毁排版状态和位图。
 
@@ -81,10 +81,10 @@ reader.setMarkdown("# JadeMarkdown\n\nAndroid 原生阅读 🌱");
 cargo test --locked --release -p jade-markdown --all-targets
 cargo test --locked --release -p jade-markdown-android
 # 以下用于独占、可丢弃的 Linux/KVM 测试机，不要对日常设备运行
-gradle -p android :library:assembleRelease :demo:assembleDebug :demo:assembleDebugAndroidTest
-python3 android/ci/verify-artifacts.py
+gradle -p platform/android :library:assembleRelease :demo:assembleDebug :demo:assembleDebugAndroidTest
+python3 platform/android/ci/verify-artifacts.py
 "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 examples/android/build/outputs/apk/debug/demo-debug.apk
-bash android/ci/emulator.sh
+bash platform/android/ci/emulator.sh
 ```
 
 [GitHub 工作流](../.github/workflows/android.yml) 有三个独立模式，默认分支上可手动调用。普通提交不编译，开发分支仅在提交信息包含 `[android-smoke]` 时执行一次 smoke。
@@ -93,7 +93,7 @@ bash android/ci/emulator.sh
 - `package`：双 ABI 包和对齐校验，无模拟器。单架构的调试产物不能代替它。
 - `reuse`：指定本仓库可信的旧运行编号，从 `android-test-apks` 恢复同签名的一对 APK、核对校验和，跳过整个编译阶段。不能混用不同运行的调试签名。构件默认保留三天。
 
-日志和 PNG 写入 `android/build/evidence`。屏幕检查使用固定测试样本、密度与主题，不是对所有设备的字体一致性保证。ARM64 校验包括打包、机器类型、JNI 导出、ELF 的 LOAD 段和 APK 内偏移对齐，不代表已在真机或 16 KiB 页系统运行。
+日志和 PNG 写入 `platform/android/build/evidence`。屏幕检查使用固定测试样本、密度与主题，不是对所有设备的字体一致性保证。ARM64 校验包括打包、机器类型、JNI 导出、ELF 的 LOAD 段和 APK 内偏移对齐，不代表已在真机或 16 KiB 页系统运行。
 
 ## 验收顺序
 

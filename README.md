@@ -63,11 +63,11 @@ cargo run --locked --release --bin jade-render -- examples/markdown-preview.md 8
 
 ## Android 原生视图
 
-`android/library` 提供可嵌入的 `JadeMarkdownView`，使用相同的 Rust/Skia 核心和 Android 系统字体，
+`platform/android/library` 提供可嵌入的 `JadeMarkdownView`，使用相同的 Rust/Skia 核心和 Android 系统字体，
 不创建 WebView。滑动、双指缩放、长按取词、点击复制和本地图片均由原生视图处理。静止时不连续刷新。
 目标为 API 26+ 的 x86_64 和 arm64-v8a；模拟器测试和 ARM64 编译是不同级别的验证。
 
-在仓库根目录运行 `gradle -p android :library:assembleRelease :demo:assembleDebug`。
+在仓库根目录运行 `gradle -p platform/android :library:assembleRelease :demo:assembleDebug`。
 准备工具链、安装 APK、宿主回调、当前边界及能耗测试见 [Android 接入与验证](docs/android.md)。
 
 ## 鸿蒙原生示例（手机、平板和 PC）

@@ -50,7 +50,7 @@ def check_library(blob, abi):
           f"sha256={hashlib.sha256(blob).hexdigest()}")
 
 
-packages = [(root.parent / "examples/android/build/outputs/apk/debug/demo-debug.apk", "lib")]
+packages = [(root.parent.parent / "examples/android/build/outputs/apk/debug/demo-debug.apk", "lib")]
 if not smoke:
     packages.append((root / "library/build/outputs/aar/library-release.aar", "jni"))
 for package, libdir in packages:

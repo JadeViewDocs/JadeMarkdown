@@ -54,7 +54,7 @@ jobs:
         timeout-minutes: 8
         env:
           JADE_HOSTED_CI: 'true'
-        run: bash android/ci/emulator.sh boot
+        run: bash platform/android/ci/emulator.sh boot
       - name: Resolve build-only tools
         if: env.MODE != 'reuse'
         shell: bash
@@ -80,7 +80,7 @@ jobs:
           else
             args=(-PjadeSmokeX86=true)
           fi
-          gradle -p android --no-daemon --max-workers=2 --console=plain "${args[@]}" :demo:assembleDebug :demo:assembleDebugAndroidTest
+          gradle -p platform/android --no-daemon --max-workers=2 --console=plain "${args[@]}" :demo:assembleDebug :demo:assembleDebugAndroidTest
           cd examples/android/build/outputs/apk
           sha256sum debug/demo-debug.apk androidTest/debug/demo-debug-androidTest.apk > SHA256SUMS
       - name: Save the two APKs before any on-device test
@@ -99,30 +99,30 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p android/build/evidence
+          mkdir -p platform/android/build/evidence
           options=()
           if [[ "$MODE" == smoke ]]; then options+=(--smoke-x86); fi
-          python3 android/ci/verify-artifacts.py "${options[@]}" | tee android/build/evidence/packages.txt
-          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 examples/android/build/outputs/apk/debug/demo-debug.apk > android/build/evidence/zipalign.txt
-          tail -1 android/build/evidence/zipalign.txt
+          python3 platform/android/ci/verify-artifacts.py "${options[@]}" | tee platform/android/build/evidence/packages.txt
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 examples/android/build/outputs/apk/debug/demo-debug.apk > platform/android/build/evidence/zipalign.txt
+          tail -1 platform/android/build/evidence/zipalign.txt
       - name: Exercise the running Android device
         if: env.MODE != 'package'
         timeout-minutes: 4
-        run: bash android/ci/emulator.sh smoke
+        run: bash platform/android/ci/emulator.sh smoke
       - name: Stop this job's emulator
         if: always() && steps.boot.outcome == 'success'
-        run: bash android/ci/emulator.sh stop
+        run: bash platform/android/ci/emulator.sh stop
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: android-evidence
-          path: android/build/evidence/
+          path: platform/android/build/evidence/
           if-no-files-found: ignore
           retention-days: 3
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: success() && env.MODE == 'package'
         with:
           name: android-native
-          path: android/library/build/outputs/aar/library-release.aar
+          path: platform/android/library/build/outputs/aar/library-release.aar
           if-no-files-found: error
           retention-days: 3

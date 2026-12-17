@@ -7,9 +7,9 @@
 | `src/style` | 主题、字体、链接/选区样式和代码工具栏样式。 |
 | `src/bin/jade-render` | 命令行渲染工具。 |
 | `examples/reader` | Windows / Linux 示例宿主，处理窗口、滚动、缩放和复制。 |
-| `android/native` | Rust Android 桥：复用文档与局部排版，在独占的位图上用实际行跨度绘制。 |
-| `android/library` | [Android 视图](android.md) 的帧调度、触摸、Surface 生命周期和剪贴板。 |
-| `android/demo` | Android 示例宿主及真实画面、输入、空闲与恢复的设备测试。 |
+| `platform/android/native` | Rust Android 桥：复用文档与局部排版，在独占的位图上用实际行跨度绘制。 |
+| `platform/android/library` | [Android 视图](android.md) 的帧调度、触摸、Surface 生命周期和剪贴板。 |
+| `examples/android` | Android 示例宿主及真实画面、输入、空闲与恢复的设备测试。 |
 
 库默认只需要 Rust Markdown 解析和 Skia CPU 绘制／排版，不依赖 ImGui、WebView、Node 或 GPU。宿主提供 Canvas，Windows 示例可选在 D3D12 交换链上直接绘制；布局、命中与 CPU 使用同一套实现。Skia 的 Unicode 和字形塑形数据不能随意去掉，否则会影响中文换行、emoji 和命中。
 

@@ -63,7 +63,7 @@ fn incremental_scroll_rebases_in_both_directions_and_keeps_anchor_on_resize() {
 
 #[test]
 fn paint_real_cpu_frame_with_stride_padding_and_local_image() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/media");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/media");
     let mut page = Reader::new(
         "# Android\n\nEnglish 中文 🌱\n\n![sample](alpha.png)\n\n|A|B|\n|-|-|\n|one|2|",
         Some(root),
@@ -156,7 +156,7 @@ fn image_access_requires_explicit_root() {
     let doc = "![Sample](alpha.png)\n\n![Blocked](../media/alpha.png)";
     for allow in [false, true] {
         let root =
-            allow.then(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/media"));
+            allow.then(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/media"));
         let mut page = Reader::new(doc, root).unwrap();
         page.fit([720, 1180], 2., style(), 0.).unwrap();
         let images: Vec<_> = (0..1180)

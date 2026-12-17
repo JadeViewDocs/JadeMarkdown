@@ -18,7 +18,7 @@ android {
 // Keep the normal Cargo workspace lock and resolve both ABIs from exactly the same sources.
 def rustTargets = ['x86_64': 'x86_64-linux-android']
 if (!smoke) rustTargets['arm64-v8a'] = 'aarch64-linux-android'
-def workspace = rootDir.parentFile
+def workspace = rootDir.parentFile.parentFile
 def sdk = android.sdkDirectory
 def ndk = new File(sdk, "ndk/${android.ndkVersion}")
 def os = System.getProperty('os.name').toLowerCase(Locale.ROOT)
