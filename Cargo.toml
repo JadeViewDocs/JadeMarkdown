@@ -67,5 +67,6 @@ x11-clipboard = "0.9.3"
 
 [workspace]
 members = ["platform/android/native"]
+exclude = ["platform/harmony/native"]
 default-members = ["."]
 resolver = "2"
