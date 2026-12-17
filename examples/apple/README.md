@@ -1,48 +1,37 @@
-# JadeMarkdown native Apple host
+# Apple reader examples
 
-`JadeReaderView` is an AppKit view on macOS and a UIKit view on iOS/iPadOS.
-Both render the original JadeMarkdown document and layout through the Rust library
-in `native/`. The example owns native presentation and clipboard integration;
-it does not parse Markdown, replace the renderer, use a WebView, or speak text itself.
+The examples only assemble a native window or controller and supply Markdown
+and a link-opening policy. The Swift bridge and Rust static library are in
+[`platform/apple/`](../../platform/apple); the renderer and semantic model
+remain in the repository's `src/`.
 
-In a macOS or iOS application target, add this local Swift package, link the
-target-appropriate release build of `libjade_markdown_apple.a` from `native/`, and
-configure the application's library search path for its platform/architecture.
-Device, simulator, and macOS libraries are separate target outputs. The package's
-deployment declarations are integration intent, not validated minimum versions.
+## macOS
 
-```swift
-import JadeAppleReader
+The `JadeMacReaderDemo` executable opens a native AppKit window. Pass an
+optional Markdown file path to read that file, with local image paths
+resolved relative to its directory. After building the matching
+`libjade_markdown_apple.a`, point SwiftPM at its directory:
 
-// In the already-present native controller's view hierarchy:
-let reader = JadeReaderView(frame: container.bounds)
-container.addSubview(reader)
-reader.autoresizingMask = [.width, .height] // AppKit
-// UIKit instead: reader.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-reader.onOpenLink = { target in
-    // Apply your app's URL/scheme policy, then open explicitly.
-    return openLinkUsingApplicationPolicy(target)
-}
-reader.open(markdown, resourceRoot: directoryURL)
+```sh
+swift run --package-path examples/apple/demo \
+  -Xlinker -L -Xlinker /absolute/path/to/macos-library-dir \
+  JadeMacReaderDemo examples/code-samples.md
 ```
 
-The read order, stable source IDs, and attached link/copy actions come from the
-shared reader core. Accessibility bounds come from the same layout and visible
-viewport as the Skia frame, with button bounds shared with paint and pointer hit
-testing. Decorative images are skipped; named images retain their alt text.
-The task list exposes read-only checked states, lists speak their ordinal, and
-code blocks expose separate titles and actionable copy buttons. Tables expose
-bounded, located cells; they do not yet provide a full native table navigation
-surface. AppKit and UIKit lifecycle, frame conversion, notifications and actions
-remain separate. On-demand snapshots replace the previous one rather than
-constructing a document-wide tree on each scroll. The draw loop does not request
-a snapshot unless completing a system-requested reveal. No VoiceOver flag is
-required for other system clients to query the tree. UIKit releases its cache when
-VoiceOver turns off; macOS uses demand-based projection with no perpetual observer.
-Writing to the system clipboard happens only on explicit copy action.
+## iOS and iPadOS
 
-This is a native integration source example, not a signed app or validated Apple
-distribution artifact. Xcode SDK compile/link, OS-release combinations, real
-VoiceOver reading/action/focus behavior and large-document workloads have not
-been run. Paging waits for a native draw and confirms the target has real visible
-bounds before announcing; actual OS focus movement must be checked on both systems.
+Add the local package at `examples/apple/demo` to an Xcode iOS application and link its
+`JadeUIKitReaderDemo` product, then set that app target's library search path
+to the matching SDK/architecture directory for `libjade_markdown_apple.a`.
+Create a controller from a scene or other application entry:
+
+```swift
+import JadeUIKitReaderDemo
+
+window.rootViewController = ReaderViewController(markdown: "# JadeMarkdown")
+```
+
+The controller is not an iOS executable: the consuming app supplies the
+application and scene lifecycle, bundle and signing. The examples and link
+instructions are source-only; Apple build and VoiceOver behavior have not
+been verified here.
