@@ -8,6 +8,9 @@ publish = false
 [lib]
 crate-type = ["staticlib", "rlib"]
 
+[features]
+example-preview = []
+
 [dependencies]
 # Do not enable the Desktop prebuilt-only/PDF combination. Keep the existing
 # JadeMarkdown renderer (including Skia Paragraph and syntax), not a second renderer.

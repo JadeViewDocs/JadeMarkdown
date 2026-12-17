@@ -4,6 +4,13 @@
 
 **保留同一套构图；差异限于系统字体。** 不带额外字体，不加锐化、gamma、像素修正或平台专用的字形增强。底层仍需要 FreeType 读取系统字体，以及 Skia Paragraph 的 ICU/HarfBuzz 维持跨平台换行语义。
 
+## 目录与接入
+
+- 在 DevEco Studio 打开 `examples/harmony/`。它仍是完整 Stage/HAP 示例，保留入口、工具栏、资源，以及 DevEco 的 CMake 入口和 `libjademarkdown.so` 类型包声明。
+- `platform/harmony/native/` 是可复用的 Rust 桥，`platform/harmony/cpp/` 是 HarmonyOS Node-API、无障碍和 NativeWindow 适配。算法和脚手架不移入其它平台，跨平台渲染仍由仓库根的 `src/` 负责。
+- 新宿主的 CMake 可包含 `platform/harmony/cpp/JadeMarkdownHarmony.cmake` 构建同名 `jademarkdown` 目标；示例才传 `JM_HARMONY_PREVIEW_PNG` 来编入预览图。平台桥默认无需示例资源。
+- 现有 `entry/src/main/ets/reader/` 是待提取的 ArkTS 桥。后续可用单独的 HAR 暴露 Reader、Surface、输入和无障碍组件，示例通过 ohpm 本地依赖接入；先核实 HAR 的原生库/声明包归属和 DevEco 打包，再移动，避免让组件靠跨模块相对导入试错。
+
 ## 小范围技术预检
 
 - 用华为官方 DevEco Studio 26.0.1（HarmonyOS SDK 26.0.1 Release）。Rust 的 x86_64-unknown-linux-ohos 和 aarch64-unknown-linux-ohos 只是 ABI 工具链名字，应用 runtimeOS 为 HarmonyOS。

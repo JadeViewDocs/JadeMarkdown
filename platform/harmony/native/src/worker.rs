@@ -7,8 +7,13 @@ use crate::{
     surface::Surface,
 };
 use jade_markdown::{
-    skia::{Canvas, Color, Contains, Data, Font, FontMgr, FontStyle, Image, Point, Rect},
-    CopyButtonState, Event, ImageLoader, ReaderSelection, Renderer, TextSelection, Theme,
+    skia::{Canvas, Color, Contains, Font, FontMgr, FontStyle, Point, Rect},
+    CopyButtonState, Event, ReaderSelection, Renderer, TextSelection, Theme,
+};
+#[cfg(feature = "example-preview")]
+use jade_markdown::{
+    skia::{Data, Image},
+    ImageLoader,
 };
 use std::{
     collections::VecDeque,
@@ -295,12 +300,14 @@ pub(super) fn spawn(callback: Callback) -> std::io::Result<Arc<Inbox>> {
     Ok(inbox)
 }
 
+#[cfg(feature = "example-preview")]
 struct FixtureImage;
+#[cfg(feature = "example-preview")]
 impl ImageLoader for FixtureImage {
     fn load(&self, name: &str) -> Option<Image> {
         (name == "jade-preview.png").then_some(())?;
         Image::from_encoded(Data::new_copy(include_bytes!(
-            "../../entry/src/main/resources/rawfile/jade-preview.png"
+            env!("JADE_HARMONY_PREVIEW_PNG")
         )))
     }
 }
@@ -367,11 +374,13 @@ fn renderer(inbox: &Arc<Inbox>, bundled: bool) -> Renderer {
             }
         }
     });
+    #[cfg(feature = "example-preview")]
     if bundled {
-        renderer.with_image_loader(Arc::new(FixtureImage))
-    } else {
-        renderer
+        return renderer.with_image_loader(Arc::new(FixtureImage));
     }
+    #[cfg(not(feature = "example-preview"))]
+    let _ = bundled;
+    renderer
 }
 
 impl Reader {
