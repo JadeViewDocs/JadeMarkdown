@@ -87,7 +87,13 @@ python3 android/ci/verify-artifacts.py
 bash android/ci/emulator.sh
 ```
 
-[GitHub 工作流](../.github/workflows/android.yml) 会在全新执行器上创建 x86_64 API 35 虚拟设备，使用真实 View、系统截图和剪贴板。日志和 PNG 写入 `android/build/evidence`。屏幕检查使用固定测试样本、密度与主题，不是对所有设备的字体一致性保证。ARM64 校验包括打包、机器类型、JNI 导出、ELF 的 LOAD 段和 APK 内偏移对齐，不代表已在真机或 16 KiB 页系统运行。
+[GitHub 工作流](../.github/workflows/android.yml) 有三个独立模式，默认分支上可手动调用。普通提交不编译，开发分支仅在提交信息包含 `[android-smoke]` 时执行一次 smoke。
+
+- `smoke`：先在全新标准执行器上启动 x86_64 API 35 设备，确认开机及包管理器后才用 `-PjadeSmokeX86=true` 编译单架构。先保存可重用的演示和测试 APK，再检查真实 View、系统截图和剪贴板。失败即停止。
+- `package`：双 ABI 包和对齐校验，无模拟器。单架构的调试产物不能代替它。
+- `reuse`：指定本仓库可信的旧运行编号，从 `android-test-apks` 恢复同签名的一对 APK、核对校验和，跳过整个编译阶段。不能混用不同运行的调试签名。构件默认保留三天。
+
+日志和 PNG 写入 `android/build/evidence`。屏幕检查使用固定测试样本、密度与主题，不是对所有设备的字体一致性保证。ARM64 校验包括打包、机器类型、JNI 导出、ELF 的 LOAD 段和 APK 内偏移对齐，不代表已在真机或 16 KiB 页系统运行。
 
 ## 验收顺序
 

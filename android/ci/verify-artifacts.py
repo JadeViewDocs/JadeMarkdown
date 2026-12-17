@@ -1,4 +1,5 @@
 """Verify native architecture, JNI exports and 16 KiB ELF segment alignment in both packages."""
+import argparse
 import hashlib
 import pathlib
 import re
@@ -12,7 +13,12 @@ out = root / "build/evidence"
 out.mkdir(parents=True, exist_ok=True)
 name = "libjade_markdown_android.so"
 exports = {"open", "paint", "hit", "suspend", "close"}
-architectures = {"x86_64": 62, "arm64-v8a": 183}
+parser = argparse.ArgumentParser()
+parser.add_argument("--smoke-x86", action="store_true", help="Only the emulator APK is built")
+smoke = parser.parse_args().smoke_x86
+architectures = {"x86_64": 62}
+if not smoke:
+    architectures["arm64-v8a"] = 183
 
 
 def check_library(blob, abi):
@@ -42,19 +48,21 @@ def check_library(blob, abi):
           f"sha256={hashlib.sha256(blob).hexdigest()}")
 
 
-for package, libdir in [
-    (root / "library/build/outputs/aar/library-release.aar", "jni"),
-    (root / "demo/build/outputs/apk/debug/demo-debug.apk", "lib"),
-]:
+packages = [(root / "demo/build/outputs/apk/debug/demo-debug.apk", "lib")]
+if not smoke:
+    packages.append((root / "library/build/outputs/aar/library-release.aar", "jni"))
+for package, libdir in packages:
     print(package.name, package.stat().st_size)
     with zipfile.ZipFile(package) as z:
+        libraries = {path for path in z.namelist() if path.endswith("/" + name)}
+        assert libraries == {f"{libdir}/{abi}/{name}" for abi in architectures}, "unexpected ABI set"
         for architecture in architectures:
             item = z.getinfo(f"{libdir}/{architecture}/{name}")
             if libdir == "lib":
                 assert item.compress_type == zipfile.ZIP_STORED, "APK native libraries must be uncompressed"
             check_library(z.read(item), architecture)
 
-for triple in ("x86_64-linux-android", "aarch64-linux-android"):
+for triple in (["x86_64-linux-android"] if smoke else ["x86_64-linux-android", "aarch64-linux-android"]):
     keys = list((root.parent / "target" / triple / "release/build").glob("**/out/skia/key.txt"))
     expected = f"-{triple}-jpegd-jpege-pdf-textlayout"
     assert any(key.read_text().strip().endswith(expected) for key in keys), f"missing CPU prebuilt: {triple}"

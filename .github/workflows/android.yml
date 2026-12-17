@@ -1,21 +1,31 @@
 name: Android native reader
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 'smoke: boot then x86_64 only; package: dual ABI without device; reuse: previously saved test APKs'
+        type: choice
+        options: [smoke, package, reuse]
+        default: smoke
+      run_id:
+        description: 'For reuse only: trusted Android workflow run in this private repository'
+        type: string
+        required: false
   push:
     branches: [feat/android-native]
 
 permissions:
   contents: read
-
-concurrency:
-  group: android-native-${{ github.ref }}
-  cancel-in-progress: true
+  actions: read
 
 jobs:
   native:
+    # An ordinary code change must never start an expensive rebuild on this branch.
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[android-smoke]')
     runs-on: ubuntu-24.04
-    timeout-minutes: 22
+    timeout-minutes: 18
     env:
+      MODE: ${{ inputs.mode || 'smoke' }}
       CARGO_TERM_COLOR: never
       CARGO_BUILD_JOBS: "2"
       RUSTUP_TOOLCHAIN: "1.100.1"
@@ -23,37 +33,85 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - name: Resolve Android toolchain
+      - name: Resolve the SDK and record available space
+        run: |
+          test -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          df -h "$RUNNER_TEMP"
+      - name: Restore matching APK pair without compiling
+        if: env.MODE == 'reuse'
+        env:
+          RUN_ID: ${{ inputs.run_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name android-test-apks --dir android/demo/build/outputs/apk
+          cd android/demo/build/outputs/apk
+          sha256sum -c SHA256SUMS
+      - name: Boot API 35 and verify KVM, x86_64 and Package Manager before compiling
+        id: boot
+        if: env.MODE != 'package'
+        timeout-minutes: 8
+        env:
+          JADE_HOSTED_CI: 'true'
+        run: bash android/ci/emulator.sh boot
+      - name: Resolve build-only tools
+        if: env.MODE != 'reuse'
         shell: bash
         run: |
           set -euo pipefail
           echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target x86_64-linux-android,aarch64-linux-android
-          test -f "$ANDROID_HOME/ndk/27.3.13750724/source.properties" || sdkmanager --install 'ndk;27.3.13750724'
-          test -f "$ANDROID_HOME/platforms/android-35/android.jar" || sdkmanager --install 'platforms;android-35'
-          test -x "$ANDROID_HOME/build-tools/35.0.0/zipalign" || sdkmanager --install 'build-tools;35.0.0'
+          targets=x86_64-linux-android
+          if [[ "$MODE" == package ]]; then targets+=,aarch64-linux-android; fi
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$targets"
+          test -f "$ANDROID_HOME/ndk/27.3.13750724/source.properties" || "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'ndk;27.3.13750724'
+          test -f "$ANDROID_HOME/platforms/android-35/android.jar" || "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'platforms;android-35'
+          test -x "$ANDROID_HOME/build-tools/35.0.0/zipalign" || "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'build-tools;35.0.0'
           cd "$RUNNER_TEMP"
-          curl -fLsS --retry 2 https://services.gradle.org/distributions/gradle-8.13-bin.zip -o gradle.zip
+          curl -fLsS https://services.gradle.org/distributions/gradle-8.13-bin.zip -o gradle.zip
           echo '20f1b1176237254a6fc204d8434196fa11a4cfb387567519c61556e8710aed78  gradle.zip' | sha256sum -c -
           unzip -q gradle.zip
           echo "$RUNNER_TEMP/gradle-8.13/bin" >> "$GITHUB_PATH"
-      - name: Build both native targets, AAR, demo APK and instrumentation
+      - name: Build only the requested ABIs
+        if: env.MODE != 'reuse'
         run: |
-          gradle -p android --no-daemon --max-workers=2 --console=plain :library:assembleRelease :demo:assembleDebug :demo:assembleDebugAndroidTest
+          if [[ "$MODE" == package ]]; then
+            args=(:library:assembleRelease)
+          else
+            args=(-PjadeSmokeX86=true)
+          fi
+          gradle -p android --no-daemon --max-workers=2 --console=plain "${args[@]}" :demo:assembleDebug :demo:assembleDebugAndroidTest
+          cd android/demo/build/outputs/apk
+          sha256sum debug/demo-debug.apk androidTest/debug/demo-debug-androidTest.apk > SHA256SUMS
+      - name: Save the two APKs before any on-device test
+        if: env.MODE != 'reuse'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: android-test-apks
+          path: |
+            android/demo/build/outputs/apk/debug/demo-debug.apk
+            android/demo/build/outputs/apk/androidTest/debug/demo-debug-androidTest.apk
+            android/demo/build/outputs/apk/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 3
       - name: Verify ELF, JNI, CPU prebuilt and 16 KiB APK packaging
+        if: env.MODE != 'reuse'
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p android/build/evidence
-          python3 android/ci/verify-artifacts.py | tee android/build/evidence/packages.txt
+          options=()
+          if [[ "$MODE" == smoke ]]; then options+=(--smoke-x86); fi
+          python3 android/ci/verify-artifacts.py "${options[@]}" | tee android/build/evidence/packages.txt
           "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 android/demo/build/outputs/apk/debug/demo-debug.apk > android/build/evidence/zipalign.txt
           tail -1 android/build/evidence/zipalign.txt
-      - name: Exercise the real x86_64 Android view and clipboard
-        run: |
-          # API 35 enforces a 6 GiB userdata minimum regardless of -partition-size.
-          # Release build-only tools *on this disposable hosted runner only*.
-          cargo clean --target-dir "$GITHUB_WORKSPACE/target"
-          sdkmanager --uninstall 'ndk;27.3.13750724'
-          df -h "$RUNNER_TEMP"
-          bash android/ci/emulator.sh
+      - name: Exercise the running Android device
+        if: env.MODE != 'package'
+        timeout-minutes: 4
+        run: bash android/ci/emulator.sh smoke
+      - name: Stop this job's emulator
+        if: always() && steps.boot.outcome == 'success'
+        run: bash android/ci/emulator.sh stop
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
@@ -62,10 +120,9 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: success()
+        if: success() && env.MODE == 'package'
         with:
           name: android-native
-          path: |
-            android/library/build/outputs/aar/library-release.aar
-            android/demo/build/outputs/apk/debug/demo-debug.apk
+          path: android/library/build/outputs/aar/library-release.aar
+          if-no-files-found: error
           retention-days: 3
