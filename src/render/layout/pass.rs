@@ -58,6 +58,7 @@ impl WindowLayout {
 #[derive(Clone)]
 pub(super) struct LayoutInput {
     renderer: Arc<()>,
+    font_generation: Arc<()>,
     document: Arc<ReaderDocument>,
     root: Option<PathBuf>,
     theme: Theme,
@@ -147,6 +148,7 @@ impl Renderer {
         WindowLayout {
             input: LayoutInput {
                 renderer: self.identity.clone(),
+                font_generation: self.font_generation.clone(),
                 document,
                 root,
                 theme,
@@ -218,6 +220,7 @@ impl Renderer {
     ) -> LayoutJob {
         let input = LayoutInput {
             renderer: self.identity.clone(),
+            font_generation: self.font_generation.clone(),
             document,
             root,
             theme,
@@ -229,7 +232,9 @@ impl Renderer {
     /// and assets root are unchanged. For other changes start a fresh layout job.
     pub fn start_reflow_job(&self, previous: &Layout, width: f32) -> Option<LayoutJob> {
         let input = previous.input.as_ref()?;
-        if !Arc::ptr_eq(&self.identity, &input.renderer) {
+        if !Arc::ptr_eq(&self.identity, &input.renderer)
+            || !Arc::ptr_eq(&self.font_generation, &input.font_generation)
+        {
             return None;
         }
         let mut job = self.job_from_input(input.clone(), width);
@@ -393,6 +398,7 @@ impl Renderer {
         let started = budget.map(|_| Instant::now());
         let (width, margin) = (pass.layout.width, pass.margin);
         let pool = pass.layout.paragraph_pool.clone();
+        let fonts = pass.layout.fonts.clone();
         let pool = &pool;
         let announce = pass.announce;
         let emit = |event| {
@@ -420,6 +426,7 @@ impl Renderer {
                 &spec.alt
             };
             self.basic(
+                &fonts,
                 &SharedBlock::from(Block {
                     align,
                     runs: vec![Run {
@@ -470,7 +477,7 @@ impl Renderer {
                             _ => theme.paragraph_gap,
                         };
                         (
-                            self.basic(block, y, margin, width, theme, pool, pass.reuse.at(i)),
+                            self.basic(&fonts, block, y, margin, width, theme, pool, pass.reuse.at(i)),
                             gap,
                         )
                     }
@@ -485,7 +492,7 @@ impl Renderer {
                     if let Some(row) = table.rows.get(rows.len()) {
                         let row_y = rows.last().map_or(0.0, |r| r.rect.bottom);
                         rows.push(supplement::table_row(
-                            &self.fonts, table, row, row_y, &mut pass.cells, pool,
+                            &fonts, table, row, row_y, &mut pass.cells, pool,
                             width - 2.0 * margin, theme, doc.options,
                         ));
                         paint.bottom = y + rows.last().unwrap().rect.bottom;

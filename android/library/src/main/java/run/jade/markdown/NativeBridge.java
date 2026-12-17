@@ -15,6 +15,7 @@ final class NativeBridge {
     static native String hit(float x, float y, boolean longPress);
     static native boolean setSelection(boolean all);
     static native String selectedText();
+    static native String setFonts(int[] metadata, byte[][] values, byte[] locale, byte[][] languages);
     static native String accessibilitySnapshot();
     static native String accessibilityReveal(long block, long part, boolean forward);
     static native int accessibilitySetSelection(long block, long part, int start, int end);

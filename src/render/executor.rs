@@ -1,5 +1,6 @@
 //! Own Skia state on one thread; only commands and owned results cross the queue.
 use super::Renderer;
+use crate::{FontConfig, FontConfigError};
 use std::{
     io, mem,
     sync::{
@@ -17,7 +18,7 @@ pub enum RenderMode {
     Inline,
 }
 
-type Job<S> = Box<dyn FnOnce(&Renderer, &mut S) + Send>;
+type Job<S> = Box<dyn FnOnce(&mut Renderer, &mut S) + Send>;
 
 enum Command<S> {
     Work(Job<S>),
@@ -102,6 +103,34 @@ impl<S: 'static> RenderExecutor<S> {
         &mut self,
         job: impl FnOnce(&Renderer, &mut S) + Send + 'static,
     ) -> io::Result<()> {
+        self.enqueue(move |renderer, state| job(renderer, state))
+    }
+
+    /// Replace fonts on the render owner. Pass None to restore legacy theme
+    /// fonts. Poll the receiver for the result, then start a fresh layout on
+    /// this executor. Earlier layouts keep their font collection.
+    pub fn configure_fonts(
+        &mut self,
+        config: Option<FontConfig>,
+    ) -> io::Result<mpsc::Receiver<Result<(), FontConfigError>>> {
+        let (send, receive) = mpsc::channel();
+        self.enqueue(move |renderer, _| {
+            let result = match config.as_ref() {
+                Some(config) => renderer.set_font_config(config),
+                None => {
+                    renderer.clear_font_config();
+                    Ok(())
+                }
+            };
+            let _ = send.send(result);
+        })?;
+        Ok(receive)
+    }
+
+    fn enqueue(
+        &mut self,
+        job: impl FnOnce(&mut Renderer, &mut S) + Send + 'static,
+    ) -> io::Result<()> {
         match &mut self.execution {
             Execution::Background { queue, .. } => {
                 queue.send(Command::Work(Box::new(job))).map_err(|_| {
@@ -162,6 +191,55 @@ mod tests {
     use super::*;
     use crate::{Layout, ReaderDocument, Theme};
     use std::{rc::Rc, time::Duration};
+
+    #[test]
+    fn configuring_fonts_is_serial_and_keeps_render_owner() {
+        for mode in [RenderMode::Inline, RenderMode::Background] {
+            let mut queue = RenderExecutor::with_mode(mode).unwrap();
+            let status = queue
+                .configure_fonts(Some(FontConfig {
+                    locale: Some("zh-Hant".into()),
+                    system_font_revision: Some("font-test".into()),
+                    ..FontConfig::default()
+                }))
+                .unwrap();
+            status
+                .recv_timeout(Duration::from_secs(15))
+                .unwrap()
+                .unwrap();
+            let current = queue
+                .request(|renderer, _| renderer.font_cache_fingerprint())
+                .unwrap();
+            assert!(current
+                .recv_timeout(Duration::from_secs(15))
+                .unwrap()
+                .is_some());
+            let status = queue
+                .configure_fonts(Some(FontConfig {
+                    locale: Some("not_a_bcp47_tag".into()),
+                    ..FontConfig::default()
+                }))
+                .unwrap();
+            assert!(status
+                .recv_timeout(Duration::from_secs(15))
+                .unwrap()
+                .is_err());
+            let current = queue
+                .request(|renderer, _| renderer.has_font_config())
+                .unwrap();
+            assert!(current.recv_timeout(Duration::from_secs(15)).unwrap());
+            queue
+                .configure_fonts(None)
+                .unwrap()
+                .recv_timeout(Duration::from_secs(15))
+                .unwrap()
+                .unwrap();
+            let current = queue
+                .request(|renderer, _| renderer.has_font_config())
+                .unwrap();
+            assert!(!current.recv_timeout(Duration::from_secs(15)).unwrap());
+        }
+    }
 
     #[test]
     fn default_runs_off_thread_and_keeps_skia_layout_on_that_thread() {

@@ -1,8 +1,8 @@
 //! Retain document geometry, but keep native paragraphs only for the viewport.
-use super::paragraph;
+use super::{fonts::FontSet, paragraph};
 use crate::{core::SharedBlock, Theme};
 use pulldown_cmark::Alignment;
-use skia_safe::textlayout::{FontCollection, Paragraph};
+use skia_safe::textlayout::Paragraph;
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
@@ -73,12 +73,7 @@ impl Cold {
             Source::Marker => {
                 paragraph::plain(fonts, plain, &paragraph::marker_style(theme), self.width)
             }
-            Source::CodeTitle => paragraph::plain(
-                fonts,
-                plain,
-                &paragraph::code_title_style(theme),
-                self.width,
-            ),
+            Source::CodeTitle => paragraph::code_title(fonts, plain, self.width, theme),
         };
         let text = Rc::new(text);
         self.remember(Rc::clone(&text));
@@ -119,7 +114,7 @@ struct Cached {
 
 pub(super) struct ParagraphPool {
     pub(super) keep_measured: Cell<bool>,
-    fonts: FontCollection,
+    fonts: FontSet,
     theme: Theme,
     next: Cell<usize>,
     frame: Cell<usize>,
@@ -128,7 +123,7 @@ pub(super) struct ParagraphPool {
 }
 
 impl ParagraphPool {
-    pub(super) fn new(fonts: FontCollection, theme: Theme) -> Rc<Self> {
+    pub(super) fn new(fonts: FontSet, theme: Theme) -> Rc<Self> {
         Rc::new(Self {
             keep_measured: Cell::new(false),
             fonts,

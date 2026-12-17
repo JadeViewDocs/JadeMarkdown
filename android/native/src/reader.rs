@@ -91,6 +91,18 @@ impl Reader {
         })
     }
 
+    pub fn replace_fonts(
+        &mut self,
+        config: &jade_markdown::FontConfig,
+    ) -> Result<(), jade_markdown::FontConfigError> {
+        self.engine.set_font_config(config)?;
+        // Existing renderer data and source selection stay; only font-dependent layout is invalidated.
+        if let Some(view) = self.view.take() {
+            self.resume = view.anchor();
+        }
+        Ok(())
+    }
+
     fn window(&self, width: f32, height: f32, density: f32, style: Style, lead: usize) -> View {
         let theme = style.theme();
         let anchor = self.view.as_ref().and_then(View::anchor).or(self.resume);

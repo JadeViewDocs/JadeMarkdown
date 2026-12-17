@@ -1,20 +1,21 @@
 //! Shaping, positioning, painting and hit-testing share one Skia paragraph per text region.
 mod inline_padding;
 
-use inline_padding::Offsets;
 use super::compact::{Cold, ParagraphPool, Pool, Source};
+use super::fonts::{FontSet, RunWriter};
 use super::layout::TextGeometry;
 #[cfg(feature = "syntax")]
 use super::syntax;
 use crate::core::{Face, Kind, Script, SharedBlock};
 use crate::{Theme, Type};
+use inline_padding::Offsets;
 use pulldown_cmark::Alignment;
 use skia_safe::{
-    textlayout::{
-        FontCollection, Paragraph, ParagraphBuilder, ParagraphStyle, RectHeightStyle,
-        RectWidthStyle, TextAlign, TextDecoration, TextStyle,
-    },
     Canvas, Color, Color4f, FontStyle, Paint, Rect,
+    textlayout::{
+        Paragraph, ParagraphBuilder, ParagraphStyle, RectHeightStyle, RectWidthStyle, TextAlign,
+        TextDecoration, TextStyle,
+    },
 };
 use std::ops::Range;
 use std::{rc::Rc, sync::Arc};
@@ -190,22 +191,53 @@ pub(super) fn code_title_style(theme: &Theme) -> TextStyle {
     style
 }
 
-pub fn plain(fonts: &FontCollection, text: &str, style: &TextStyle, width: f32) -> Paragraph {
+pub fn plain(fonts: &FontSet, text: &str, style: &TextStyle, width: f32) -> Paragraph {
+    plain_with(fonts, text, style, width, None)
+}
+
+pub(super) fn code_title(
+    fonts: &FontSet,
+    text: &str,
+    width: f32,
+    theme: &Theme,
+) -> Paragraph {
+    plain_with(fonts, text, &code_title_style(theme), width, Some(theme))
+}
+
+fn plain_with(
+    fonts: &FontSet,
+    text: &str,
+    style: &TextStyle,
+    width: f32,
+    code_theme: Option<&Theme>,
+) -> Paragraph {
     let mut builder = builder(fonts, style, Alignment::None);
-    builder.add_text(text);
+    if fonts.resolved.is_some() {
+        RunWriter::new(fonts, text, code_theme).push(&mut builder, style, text, code_theme.is_some());
+    } else {
+        builder.add_text(text);
+    }
     let mut paragraph = builder.build();
     paragraph.layout(width);
     paragraph
 }
 
-pub(crate) fn plain_content(
-    fonts: &FontCollection,
+pub(super) fn code_title_content(
+    fonts: &FontSet,
     text: &str,
-    style: &TextStyle,
     width: f32,
+    theme: &Theme,
 ) -> Content {
+    unstyled_content(code_title(fonts, text, width, theme), text)
+}
+
+pub(crate) fn plain_content(fonts: &FontSet, text: &str, style: &TextStyle, width: f32) -> Content {
+    unstyled_content(plain(fonts, text, style, width), text)
+}
+
+fn unstyled_content(paragraph: Paragraph, text: &str) -> Content {
     Content::new(
-        plain(fonts, text, style, width),
+        paragraph,
         text.into(),
         Vec::new(),
         None,
@@ -215,7 +247,7 @@ pub(crate) fn plain_content(
 }
 
 pub fn shape_aligned(
-    fonts: &FontCollection,
+    fonts: &FontSet,
     block: &SharedBlock,
     theme: &Theme,
     width: f32,
@@ -226,7 +258,7 @@ pub fn shape_aligned(
 
 /// 初始布局先按纯色排版，等可视区高亮完成后再用 [`shape_highlighted`] 替换。
 pub(crate) fn shape_plain(
-    fonts: &FontCollection,
+    fonts: &FontSet,
     block: &SharedBlock,
     theme: &Theme,
     width: f32,
@@ -243,7 +275,7 @@ pub(crate) fn shape_plain(
 
 #[cfg(feature = "syntax")]
 pub(crate) fn shape_highlighted(
-    fonts: &FontCollection,
+    fonts: &FontSet,
     block: &SharedBlock,
     theme: &Theme,
     width: f32,
@@ -267,7 +299,7 @@ enum Highlight<'a> {
 }
 
 fn shape_with(
-    fonts: &FontCollection,
+    fonts: &FontSet,
     block: &SharedBlock,
     theme: &Theme,
     width: f32,
@@ -295,6 +327,7 @@ fn shape_with(
         },
     );
     let mut builder = builder(fonts, &base, align);
+    let mut writer = RunWriter::new(fonts, block.display_text(), Some(theme));
     let mut links = Vec::new();
     let mut underlines = Vec::new();
     let mut backgrounds = Vec::new();
@@ -377,30 +410,30 @@ fn shape_with(
             };
             match highlight {
                 Highlight::None(_) => {
-                    builder.push_style(&style).add_text(s).pop();
+                    writer.push(&mut builder, &style, s, face.code);
                 }
                 #[cfg(feature = "syntax")]
                 Highlight::Spans(spans) => {
-                    push_span_styles(&mut builder, &style, s, run_start, spans);
+                    push_span_styles(&mut builder, &mut writer, &style, s, run_start, spans);
                 }
                 Highlight::Inline => {
                     #[cfg(feature = "syntax")]
                     if !s.is_empty() {
                         for segment in syntax::highlight(s, block.language.as_deref(), theme) {
                             style.set_color(segment.color);
-                            builder.push_style(&style).add_text(segment.text).pop();
+                            writer.push(&mut builder, &style, segment.text, face.code);
                         }
                     } else {
-                        builder.push_style(&style).add_text(s).pop();
+                        writer.push(&mut builder, &style, s, face.code);
                     }
                     #[cfg(not(feature = "syntax"))]
-                    builder.push_style(&style).add_text(s).pop();
+                    writer.push(&mut builder, &style, s, face.code);
                 }
             }
             offset = end;
             continue;
         }
-        builder.push_style(&style).add_text(s).pop();
+        writer.push(&mut builder, &style, s, face.code);
         offset = end;
         bytes += s.len();
         if inline_code && !runs.peek().is_some_and(|(_, next)| next.face.code && !next.face.highlight) {
@@ -432,6 +465,7 @@ fn shape_with(
 #[cfg(feature = "syntax")]
 fn push_span_styles(
     builder: &mut ParagraphBuilder,
+    writer: &mut RunWriter<'_>,
     base: &TextStyle,
     text: &str,
     run_start: usize,
@@ -454,22 +488,16 @@ fn push_span_styles(
             continue;
         }
         if local_start > cursor {
-            builder
-                .push_style(base)
-                .add_text(&text[cursor..local_start])
-                .pop();
+            writer.push(builder, base, &text[cursor..local_start], true);
         }
         let overlap_start = local_start.max(cursor);
         let mut colored = base.clone();
         colored.set_color(*color);
-        builder
-            .push_style(&colored)
-            .add_text(&text[overlap_start..local_end])
-            .pop();
+        writer.push(builder, &colored, &text[overlap_start..local_end], true);
         cursor = local_end;
     }
     if cursor < text.len() {
-        builder.push_style(base).add_text(&text[cursor..]).pop();
+        writer.push(builder, base, &text[cursor..], true);
     }
 }
 
@@ -630,14 +658,14 @@ pub fn text_style(theme: &Theme, size: Type, face: Face) -> TextStyle {
     style
 }
 
-fn builder(fonts: &FontCollection, text: &TextStyle, align: Alignment) -> ParagraphBuilder {
+fn builder(fonts: &FontSet, text: &TextStyle, align: Alignment) -> ParagraphBuilder {
     let mut settings = ParagraphStyle::new();
     settings.set_text_style(text).set_text_align(match align {
         Alignment::Left | Alignment::None => TextAlign::Left,
         Alignment::Center => TextAlign::Center,
         Alignment::Right => TextAlign::Right,
     });
-    ParagraphBuilder::new(&settings, fonts.clone())
+    ParagraphBuilder::new(&settings, fonts.collection.clone())
 }
 
 #[cfg(test)]

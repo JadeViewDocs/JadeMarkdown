@@ -338,6 +338,40 @@ fn sentence_end_punctuation_has_two_visible_carets_and_exact_copy_text() {
 }
 
 #[test]
+fn font_profile_failure_preserves_view_and_success_reflows_at_same_source() {
+    use jade_markdown::{FontConfig, FontSource};
+    let document = (0..400)
+        .map(|i| format!("Text {i} 中文 🌱\n\n"))
+        .collect::<String>();
+    let mut page = Reader::new(&document, None).unwrap();
+    page.fit([720, 1080], 2., style(), 0.).unwrap();
+    for _ in 0..11 {
+        page.fit([720, 1080], 2., style(), 218.).unwrap();
+    }
+    page.select_all();
+    let before = page.position();
+    assert!(before.1 > 0);
+    let invalid = FontConfig {
+        chinese: vec![FontSource::bytes(vec![0, 1, 2])],
+        ..FontConfig::default()
+    };
+    assert!(page.replace_fonts(&invalid).is_err());
+    assert_eq!(page.position(), before);
+    assert!(page.selected_text().ends_with("Text 399 中文 🌱"));
+    let valid = FontConfig {
+        chinese: vec![FontSource::system_default()],
+        latin: vec![FontSource::family("sans-serif")],
+        emoji: vec![FontSource::system_default()],
+        code: vec![FontSource::family("monospace")],
+        ..FontConfig::default()
+    };
+    page.replace_fonts(&valid).unwrap();
+    page.fit([720, 1080], 2., style(), 0.).unwrap();
+    assert_eq!(page.position().1, before.1);
+    assert!(page.selected_text().ends_with("Text 399 中文 🌱"));
+}
+
+#[test]
 fn accessibility_snapshot_is_bounded_and_routes_real_code_and_link() {
     use jade_markdown::{AccessibilityAction, AccessibilityId};
     let mut text = String::from(

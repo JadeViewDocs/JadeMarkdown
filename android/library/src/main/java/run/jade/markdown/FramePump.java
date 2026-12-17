@@ -15,6 +15,7 @@ final class FramePump implements RenderWorker.Client, Choreographer.FrameCallbac
     private final Choreographer vsync = Choreographer.getInstance();
     private RenderWorker worker;
     private RenderWorker.Source source;
+    private FontProfile fontProfile = FontProfile.DEFAULT;
     private boolean visible, dirty, scheduled, inFlight, hitting, presented, copying;
     private boolean dark, toolbar = true;
     private int width, height, flingY, directions;
@@ -88,6 +89,16 @@ final class FramePump implements RenderWorker.Client, Choreographer.FrameCallbac
         if (toolbar == value) return;
         toolbar = value;
         changed();
+    }
+
+    void fonts(FontProfile profile) {
+        if (fontProfile == profile) return;
+        fontProfile = profile;
+        changed();
+    }
+
+    @Override public void fontsFinished(RenderWorker origin, FontProfile profile, String error) {
+        if (worker == origin && fontProfile == profile) owner.fontResult(error);
     }
 
     float zoom() { return zoom; }
@@ -211,7 +222,7 @@ final class FramePump implements RenderWorker.Client, Choreographer.FrameCallbac
                 / (15 * metrics.density);
         float textScale = Math.max(.25f, Math.min(6f, fontScale * zoom));
         worker.postFrame(new RenderWorker.Frame(source, width, height, metrics.density, textScale,
-                delta, dark, toolbar, epoch, drag, owner.semanticClient() ? semanticDemand.current() : 0, owner.pressedCodeCopy()));
+                delta, dark, toolbar, epoch, drag, fontProfile, owner.semanticClient() ? semanticDemand.current() : 0, owner.pressedCodeCopy()));
         if (!dragging) drag = null; // Include the final UP sample once.
         delta = 0;
         dirty = false;

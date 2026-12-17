@@ -233,7 +233,7 @@ fn display_url(url: &str) -> &str {
 
 /// 超出最大宽度时保留首尾、中间省略；按实际排版宽度做二分。
 fn fit_url(
-    fonts: &skia_safe::textlayout::FontCollection,
+    fonts: &super::fonts::FontSet,
     style: &skia_safe::textlayout::TextStyle,
     text: &str,
     max_width: f32,

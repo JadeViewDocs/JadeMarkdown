@@ -5,6 +5,7 @@ mod compact;
 mod document_search;
 mod event;
 mod executor;
+mod fonts;
 mod layout;
 mod paint;
 mod paragraph;

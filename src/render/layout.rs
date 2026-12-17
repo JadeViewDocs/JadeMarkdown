@@ -15,13 +15,14 @@ pub(super) use reuse::TextGeometry;
 
 use super::compact::{Pool, Source};
 use super::event::{Event, EventHandler, NoticeStatus};
+use super::fonts::FontSet;
 use super::paragraph::{self, Content};
 use super::supplement::{self, Extra};
 use crate::core::SharedBlock;
 use crate::core::{ImageSpec, Kind};
 use crate::Theme;
 use pulldown_cmark::Alignment;
-use skia_safe::{textlayout::FontCollection, Color, FontMgr, Rect};
+use skia_safe::{Color, Rect};
 use std::cell::RefCell;
 use std::collections::HashMap;
 #[cfg(feature = "syntax")]
@@ -31,7 +32,8 @@ use std::sync::Arc;
 
 pub struct Renderer {
     identity: Arc<()>,
-    fonts: FontCollection,
+    font_generation: Arc<()>,
+    fonts: FontSet,
     image_loader: Option<Arc<dyn super::ImageLoader>>,
     event_handler: Option<EventHandler>,
 }
@@ -47,7 +49,7 @@ pub struct Layout {
     pub(crate) selectable: bool,
     pub(super) accessibility_code_copy: Option<Box<str>>,
     events: Option<EventHandler>,
-    pub(crate) fonts: FontCollection,
+    pub(super) fonts: FontSet,
     pub(super) paragraph_pool: Pool,
     pub(crate) viewport: RefCell<ViewportState>,
     #[cfg(feature = "syntax")]
@@ -122,11 +124,10 @@ pub(crate) struct CodeSource {
 
 impl Default for Renderer {
     fn default() -> Self {
-        let mut fonts = FontCollection::new();
-        fonts.set_default_font_manager(FontMgr::new(), None);
-        fonts.enable_font_fallback();
+        let fonts = FontSet::default();
         Self {
             identity: Arc::new(()),
+            font_generation: Arc::new(()),
             fonts,
             image_loader: None,
             event_handler: None,
@@ -135,6 +136,45 @@ impl Default for Renderer {
 }
 
 impl Renderer {
+    /// Replace all configured fonts atomically for subsequent layouts. Existing
+    /// layouts, incremental passes, and their viewport caches retain their fonts.
+    pub fn set_font_config(
+        &mut self,
+        config: &crate::FontConfig,
+    ) -> Result<(), crate::FontConfigError> {
+        let fonts = FontSet::configured(config)?;
+        self.fonts = fonts;
+        self.font_generation = Arc::new(());
+        Ok(())
+    }
+
+    pub fn with_font_config(
+        mut self,
+        config: &crate::FontConfig,
+    ) -> Result<Self, crate::FontConfigError> {
+        self.set_font_config(config)?;
+        Ok(self)
+    }
+
+    pub fn clear_font_config(&mut self) {
+        if self.fonts.resolved.is_some() {
+            self.fonts = FontSet::default();
+            self.font_generation = Arc::new(());
+        }
+    }
+
+    /// Include this in a host's persistent layout fingerprint. None has no
+    /// stable environment key; a host using configured fonts should not read
+    /// a disk coordinate hint in this case. A default/unconfigured renderer
+    /// can retain the host's existing font environment key.
+    pub fn font_cache_fingerprint(&self) -> Option<[u8; 16]> {
+        self.fonts.resolved.as_ref()?.persistent_key
+    }
+
+    pub fn has_font_config(&self) -> bool {
+        self.fonts.resolved.is_some()
+    }
+
     /// 注入自定义图片加载器；启用后优先于内置的同目录本地图片读取。
     pub fn with_image_loader(mut self, loader: Arc<dyn super::ImageLoader>) -> Self {
         self.image_loader = Some(loader);
@@ -173,6 +213,7 @@ impl Renderer {
 
     fn basic(
         &self,
+        fonts: &FontSet,
         block: &SharedBlock,
         y: f32,
         margin: f32,
@@ -207,7 +248,7 @@ impl Renderer {
         let content = if let Some((geometry, pool)) = reused.zip(pool.as_ref()) {
             Content::from_text_geometry(geometry, block, pool, shape_width, source())
         } else {
-            let mut content = paragraph::shape_plain(&self.fonts, block, theme, shape_width);
+            let mut content = paragraph::shape_plain(fonts, block, theme, shape_width);
             content.park(pool, shape_width, source);
             content
         };
@@ -244,8 +285,7 @@ impl Renderer {
             }
             if theme.code_toolbar_enabled && theme.code_title.enabled {
                 let label = theme.code_title.label(block.language.as_deref());
-                let style = paragraph::code_title_style(theme);
-                let mut title = paragraph::plain_content(&self.fonts, label, &style, area);
+                let mut title = paragraph::code_title_content(fonts, label, area, theme);
                 title.park(pool, area, || Source::CodeTitle);
                 out.title = Some(Box::new((
                     title,
@@ -279,7 +319,7 @@ impl Renderer {
                 None => {
                     let label = marker.ordinal.map_or_else(|| "•".into(), |n| format!("{n}."));
                     let style = paragraph::marker_style(theme);
-                    let mut p = paragraph::plain_content(&self.fonts, &label, &style, width);
+                    let mut p = paragraph::plain_content(fonts, &label, &style, width);
                     p.park(pool, width, || Source::Marker);
                     let dx = if label.ends_with('.') {
                         step.max(p.intrinsic_width() + 4.0)

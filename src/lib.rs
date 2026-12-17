@@ -2,6 +2,7 @@
 pub mod accessibility;
 mod core;
 pub mod file_cache;
+pub mod fonts;
 pub mod navigation;
 mod render;
 pub mod search;
@@ -9,6 +10,7 @@ mod style;
 
 pub use accessibility::{AccessibilityAction, AccessibilityContext, AccessibilityId, AccessibilityNode, AccessibilityRole, AccessibilityTextScript, AccessibilityTextStyle, ACCESSIBILITY_MAX_NODES};
 pub use core::{Document, ParseOptions, ReaderDocument, ReaderSelection, TextPosition, TextSelection};
+pub use fonts::{FontConfig, FontConfigError, FontRule, FontSelector, FontSource};
 #[cfg(feature = "syntax")]
 pub use render::HighlightPrefetch;
 pub use render::{

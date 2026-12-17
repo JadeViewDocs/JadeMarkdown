@@ -1,6 +1,7 @@
 //! Paint table and image blocks with Skia's ordinary CPU drawing primitives.
 use super::compact::{Pool, Source};
 use super::document_search::SearchInk;
+use super::fonts::FontSet;
 use super::paragraph;
 use crate::core::{
     blocks,
@@ -10,7 +11,7 @@ use crate::core::{
 use crate::{ParseOptions, Theme};
 use pulldown_cmark::Alignment;
 use skia_safe::{
-    textlayout::FontCollection, Canvas, Color4f, Data, FilterMode, Image, Paint, Rect,
+    Canvas, Color4f, Data, FilterMode, Image, Paint, Rect,
     SamplingOptions,
 };
 use std::{collections::HashMap, path::Path, rc::Rc, sync::Arc};
@@ -28,7 +29,7 @@ impl CellCache {
         cell: Option<&TableCell>,
         width: f32,
         align: Alignment,
-        fonts: &FontCollection,
+        fonts: &FontSet,
         theme: &Theme,
         options: ParseOptions,
         pool: &Pool,
@@ -175,7 +176,7 @@ impl Extra {
 }
 
 pub(crate) fn table_row(
-    fonts: &FontCollection,
+    fonts: &FontSet,
     source: &Table,
     row: &[Arc<TableCell>],
     y: f32,
@@ -257,7 +258,7 @@ mod tests {
 
     #[test]
     fn identical_table_runs_share_content_but_keep_geometry_and_style() {
-        let fonts = FontCollection::new();
+        let fonts = FontSet::default();
         let mut cache = CellCache::default();
         let theme = Theme::dark();
         let options = ParseOptions::default();

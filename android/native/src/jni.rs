@@ -67,6 +67,132 @@ fn utf8(env: *mut JNIEnv, bytes: jbyteArray, max: usize) -> Result<String> {
     String::from_utf8(buf).map_err(|_| "Invalid UTF-8 input")
 }
 
+/// Local array elements are read immediately and their JNI references released.
+fn font_element(
+    env: *mut JNIEnv,
+    array: jni_sys::jobjectArray,
+    index: i32,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    unsafe {
+        let api = &**env;
+        let value = api.GetObjectArrayElement.unwrap()(env, array, index);
+        if value.is_null() {
+            return Err("Font source bytes missing");
+        }
+        let len = api.GetArrayLength.unwrap()(env, value);
+        let result = if len < 0 || len as usize > limit {
+            Err("Android font source exceeds the configuration budget")
+        } else {
+            let mut data = vec![0u8; len as usize];
+            if len != 0 {
+                api.GetByteArrayRegion.unwrap()(env, value, 0, len, data.as_mut_ptr().cast());
+            }
+            if api.ExceptionCheck.unwrap()(env) != 0 {
+                Err("Could not read font source")
+            } else {
+                Ok(data)
+            }
+        };
+        api.DeleteLocalRef.unwrap()(env, value);
+        result
+    }
+}
+
+fn android_font_config(
+    env: *mut JNIEnv,
+    metadata: jni_sys::jintArray,
+    values: jni_sys::jobjectArray,
+    locale: jbyteArray,
+    languages: jni_sys::jobjectArray,
+) -> Result<jade_markdown::FontConfig> {
+    use jade_markdown::{FontConfig, FontRule, FontSource};
+    if metadata.is_null() || values.is_null() || languages.is_null() {
+        return Err("Invalid Android font profile");
+    }
+    let (count, language_count, rows) = unsafe {
+        let api = &**env;
+        let count = api.GetArrayLength.unwrap()(env, values);
+        let language_count = api.GetArrayLength.unwrap()(env, languages);
+        if !(0..=256).contains(&count)
+            || !(0..=256).contains(&language_count)
+            || api.GetArrayLength.unwrap()(env, metadata) != count * 3
+        {
+            return Err("Invalid Android font profile length");
+        }
+        let mut rows = vec![0; count as usize * 3];
+        if count > 0 {
+            api.GetIntArrayRegion.unwrap()(env, metadata, 0, count * 3, rows.as_mut_ptr());
+            if api.ExceptionCheck.unwrap()(env) != 0 {
+                return Err("Could not read font profile metadata");
+            }
+        }
+        (count, language_count, rows)
+    };
+    let mut config = FontConfig::default();
+    let string = |bytes| String::from_utf8(bytes).map_err(|_| "Invalid UTF-8 in font profile");
+    if !locale.is_null() {
+        config.locale = Some(utf8(env, locale, 256)?);
+    }
+    for i in 0..language_count {
+        let language = string(font_element(env, languages, i, 256)?)?;
+        config.rules.push(FontRule::language(language, Vec::new()));
+    }
+    let mut remaining = 128 * 1024 * 1024;
+    for i in 0..count {
+        let row = &rows[i as usize * 3..][..3];
+        let index = u32::try_from(row[2]).map_err(|_| "Invalid font face index")?;
+        let source = match row[1] {
+            0 if index == 0 => FontSource::system_default(),
+            1 if index == 0 => FontSource::family(string(font_element(env, values, i, 1024)?)?),
+            2 => FontSource::file_face(string(font_element(env, values, i, 4096)?)?, index),
+            3 => {
+                let bytes = font_element(env, values, i, remaining.min(64 * 1024 * 1024))?;
+                remaining -= bytes.len();
+                FontSource::bytes_face(bytes, index)
+            }
+            _ => return Err("Invalid font source kind"),
+        };
+        match row[0] {
+            0 => config.chinese.push(source),
+            1 => config.latin.push(source),
+            2 => config.emoji.push(source),
+            3 => config.code.push(source),
+            4.. => config
+                .rules
+                .get_mut((row[0] - 4) as usize)
+                .ok_or("Invalid language font rule")?
+                .candidates
+                .push(source),
+            _ => return Err("Invalid font group"),
+        }
+    }
+    Ok(config)
+}
+
+/// Null denotes success. Validation errors are distinct from native layout failures.
+#[no_mangle]
+pub extern "system" fn Java_run_jade_markdown_NativeBridge_setFonts(
+    env: *mut JNIEnv,
+    _: jclass,
+    metadata: jni_sys::jintArray,
+    values: jni_sys::jobjectArray,
+    locale: jbyteArray,
+    languages: jni_sys::jobjectArray,
+) -> jstring {
+    call(env, || {
+        let profile = android_font_config(env, metadata, values, locale, languages)?;
+        PAGE.with(|page| {
+            let mut page = page.borrow_mut();
+            let reader = page.as_mut().ok_or("No Android document")?;
+            match reader.replace_fonts(&profile) {
+                Ok(()) => Ok(ptr::null_mut()),
+                Err(e) => java_text(env, e.to_string().encode_utf16()),
+            }
+        })
+    })
+}
+
 #[no_mangle]
 pub extern "system" fn Java_run_jade_markdown_NativeBridge_open(
     env: *mut JNIEnv,

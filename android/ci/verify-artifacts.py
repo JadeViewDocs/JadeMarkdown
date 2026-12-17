@@ -14,7 +14,7 @@ out.mkdir(parents=True, exist_ok=True)
 name = "libjade_markdown_android.so"
 exports = {"open", "paint", "hit", "suspend", "close",
            "accessibilitySnapshot", "accessibilityActivate", "accessibilityReveal",
-           "accessibilitySetSelection", "codeCopy"}
+           "accessibilitySetSelection", "setFonts", "codeCopy"}
 parser = argparse.ArgumentParser()
 parser.add_argument("--smoke-x86", action="store_true", help="Only the emulator APK is built")
 smoke = parser.parse_args().smoke_x86

@@ -40,10 +40,11 @@ final class RenderWorker {
         final long semantics;
         final long epoch;
         final Drag drag;
+        final FontProfile fonts;
         final int pressedCopy;
 
         Frame(Source source, int width, int height, float density, float textScale, float delta,
-              boolean dark, boolean toolbar, long epoch, Drag drag, long semantics, int pressedCopy) {
+              boolean dark, boolean toolbar, long epoch, Drag drag, FontProfile fonts, long semantics, int pressedCopy) {
             this.source = source;
             this.width = width;
             this.height = height;
@@ -54,6 +55,7 @@ final class RenderWorker {
             this.toolbar = toolbar;
             this.epoch = epoch;
             this.drag = drag;
+            this.fonts = fonts;
             this.semantics = semantics;
             this.pressedCopy = pressedCopy;
         }
@@ -69,6 +71,7 @@ final class RenderWorker {
         void frameFinished(RenderWorker worker, long epoch, int directions,
                            SelectionChrome.Frame handles, String semantics, float[] copy, String failure);
         void hitFinished(RenderWorker worker, long epoch, String action, String failure);
+        void fontsFinished(RenderWorker worker, FontProfile profile, String error);
     }
 
     private final HandlerThread thread = new HandlerThread("JadeMarkdown");
@@ -89,6 +92,8 @@ final class RenderWorker {
     private Bitmap bitmap;
     private SelectionChrome.Frame selectionFrame;
     private Source opened;
+    private FontProfile attempted = FontProfile.DEFAULT, accepted = FontProfile.DEFAULT;
+    private FontProfile installed = FontProfile.DEFAULT;
 
     RenderWorker(Client client, SurfaceHolder holder, SelectionChrome chrome, SemanticDemand semanticDemand) {
         this.client = client;
@@ -141,6 +146,7 @@ final class RenderWorker {
             throw new IllegalArgumentException("Viewport exceeds 16 megapixels");
         }
         if (!ensureOpen(r.source) || r.epoch != epoch) return -1;
+        applyFonts(r.fonts);
         if (r.epoch != epoch) return -1;
         if (bitmap == null || bitmap.getWidth() != r.width || bitmap.getHeight() != r.height) {
             releaseBitmap();
@@ -183,6 +189,7 @@ final class RenderWorker {
             byte[] root = requested.root == null ? null : requested.root.getBytes(StandardCharsets.UTF_8);
             if (currentSource != requested) return false;
             NativeBridge.open(input, root);
+            installed = FontProfile.DEFAULT;
             opened = requested;
         }
         return currentSource == requested;
@@ -205,6 +212,27 @@ final class RenderWorker {
             final String selected = text, failure = error;
             main.post(() -> done.complete(updated, selected, failure));
         });
+    }
+
+    private String tryFonts(FontProfile profile) {
+        try { return profile.apply(); }
+        catch (RuntimeException | LinkageError | OutOfMemoryError error) { return error.toString(); }
+    }
+
+    private void applyFonts(FontProfile requested) {
+        if (attempted != requested) {
+            attempted = requested;
+            final String result = tryFonts(requested);
+            if (result == null) accepted = installed = requested;
+            main.post(() -> client.fontsFinished(this, requested, result));
+        }
+        if (installed != accepted) {
+            // A replacement document has a fresh renderer. Reapply the last good profile
+            // once, then leave system fallback in place if an app file no longer exists.
+            final String result = tryFonts(accepted);
+            installed = accepted;
+            if (result != null) main.post(() -> client.fontsFinished(this, requested, result));
+        }
     }
 
     void postSemanticRead(long id, long token, SelectionDone done) {

@@ -29,6 +29,9 @@ path = "src/bin/jade-render/main.rs"
 
 [dependencies]
 crc32fast = "1.5"
+md5 = "0.8"
+regex-syntax = { version = "0.8", default-features = false, features = ["std", "unicode-bool", "unicode-gencat", "unicode-script"] }
+unicode-segmentation = "1.14"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 skia-safe = { version = "=0.159.0", default-features = false, features = ["binary-cache", "jpeg", "textlayout", "embed-icudtl"] }
 # 可选语法高亮；使用纯 Rust 的 fancy-regex，避免引入 oniguruma 本地库与额外体积。
@@ -52,7 +55,6 @@ winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11
 softbuffer = { version = "0.4.8", default-features = false, features = ["x11", "x11-dlopen"] }
 bytemuck = "1.24"
 x11-clipboard = "0.9.3"
-md5 = "0.8"
 
 [workspace]
 members = ["android/native"]

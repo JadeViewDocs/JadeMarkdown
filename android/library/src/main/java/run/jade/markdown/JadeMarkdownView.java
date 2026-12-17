@@ -29,6 +29,10 @@ public final class JadeMarkdownView extends SurfaceView implements SurfaceHolder
         /** Return true after writing the selection to a host-managed clipboard. */
         default boolean onCopySelection(String text) { return false; }
         default void onSelectionCopied() {}
+        /** Called once per current profile after validation on the renderer thread. */
+        default void onFontConfigurationResult(boolean applied, String error) {
+            if (!applied) onError(error);
+        }
         default void onError(String message) { Log.e("JadeMarkdown", message); }
     }
 
@@ -148,6 +152,11 @@ public final class JadeMarkdownView extends SurfaceView implements SurfaceHolder
     public void setCodeToolbarEnabled(boolean enabled) { pump.toolbar(enabled); }
     public void setZoom(float factor) { pump.zoom(factor); }
 
+    /** Update this reader's preferences, preserving the original text position and selection. */
+    public void setFontConfig(FontProfile profile) { pump.fonts(Objects.requireNonNull(profile)); }
+    public void resetFontConfig() { pump.fonts(FontProfile.DEFAULT); }
+
+    void fontResult(String error) { listener.onFontConfigurationResult(error == null, error); }
     public float getZoom() { return pump.zoom(); }
     public FrameStats frameStats() { return pump.snapshot(); }
 
