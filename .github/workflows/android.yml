@@ -48,8 +48,11 @@ jobs:
           tail -1 android/build/evidence/zipalign.txt
       - name: Exercise the real x86_64 Android view and clipboard
         run: |
-          # Only remove outputs in this disposable job, after native package checks.
+          # API 35 enforces a 6 GiB userdata minimum regardless of -partition-size.
+          # Release build-only tools *on this disposable hosted runner only*.
           cargo clean --target-dir "$GITHUB_WORKSPACE/target"
+          sdkmanager --uninstall 'ndk;27.3.13750724'
+          df -h "$RUNNER_TEMP"
           bash android/ci/emulator.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
