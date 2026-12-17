@@ -94,7 +94,9 @@ impl Layout {
         self.measured_viewport_offset_from(anchor, 0)
     }
 
-    pub(super) fn measured_viewport_offset_from(
+    /// Measured offset in a bounded viewport; an unmeasured table row has no offset yet.
+    #[doc(hidden)]
+    pub fn measured_viewport_offset_from(
         &self,
         anchor: ViewportAnchor,
         first: usize,

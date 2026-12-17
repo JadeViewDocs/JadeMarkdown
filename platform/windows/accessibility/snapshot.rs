@@ -1,0 +1,193 @@
+//! Bind stable source objects to native UIA roles, text ranges, and focus.
+use super::{measured_text::WindowsText, visible_text, Projection, Slot, State, TreeUpdate, DOCUMENT, ROOT};
+use accesskit::{Action, Node, NodeId, Role, Toggled, TreeId, TreeInfo};
+use crate::{AccessibilityNode, AccessibilityRole};
+use std::collections::HashMap;
+
+impl State {
+    pub(super) fn project_snapshot(
+        &mut self,
+        revision: u64,
+        title: &str,
+        geometry: Projection,
+        semantic: Vec<AccessibilityNode<'_>>,
+        text: WindowsText<'_>,
+        source: &crate::ReaderDocument,
+    ) -> Option<TreeUpdate> {
+        let picture = self.pending_picture.take().filter(|(click_revision, _)| *click_revision == revision);
+        if self.revision != revision {
+            self.reset(revision);
+        }
+        let previous = std::mem::take(&mut self.visible);
+        for node in &semantic {
+            let native = previous.get(&node.id).map_or_else(
+                || {
+                    self.counter += 1;
+                    NodeId(self.counter + DOCUMENT.0)
+                },
+                |slot| slot.native,
+            );
+            let readable_picture = node.role == AccessibilityRole::Image
+                && !node.label.trim().is_empty()
+                && node.bounds.and_then(|b| geometry.bounds(b)).is_some();
+            let slot = Slot { native, action: node.action, picture: readable_picture };
+            if readable_picture && picture.is_some_and(|(_, block)| block == node.id.block) {
+                self.focus = Some(native);
+                self.chrome_focused = false;
+            }
+            self.visible.insert(node.id, slot);
+        }
+        let mut children = HashMap::<NodeId, Vec<NodeId>>::new();
+        for item in &semantic {
+            let parent = item
+                .parent
+                .and_then(|id| self.visible.get(&id).map(|slot| slot.native))
+                .unwrap_or(DOCUMENT);
+            let slot = self.visible[&item.id];
+            children.entry(parent).or_default().push(slot.native);
+        }
+        let mut root = Node::new(Role::Window);
+        root.set_label("JadeMarkdown");
+        root.set_children(vec![DOCUMENT]);
+        root.add_action(Action::Focus);
+        let mut document = Node::new(Role::Document);
+        document.set_label(title);
+        document.set_bounds(geometry.viewport());
+        document.set_clips_children();
+        document.set_read_only();
+        document.set_children(children.remove(&DOCUMENT).unwrap_or_default());
+        document.add_action(Action::Focus);
+        document.add_action(Action::ScrollUp);
+        document.add_action(Action::ScrollDown);
+        self.scroll = (geometry.factor, geometry.scroll_max);
+        if geometry.scroll_max > 0.0 {
+            let pixel = |v: f32| f64::from(v) * f64::from(geometry.factor);
+            document.add_action(Action::SetScrollOffset);
+            document.set_scroll_y_min(0.0);
+            document.set_scroll_y_max(pixel(geometry.scroll_max));
+            document.set_scroll_y(pixel(geometry.offset[1].clamp(0.0, geometry.scroll_max)));
+        }
+
+        let measured = self.reading.project(text, geometry, &mut self.counter, !self.chrome_focused);
+        if let Some(selection) = measured.selection {
+            document.add_action(Action::SetTextSelection);
+            document.set_text_selection(selection);
+        }
+        let mut measured = measured.children;
+        // A range with even one geometry-free TextRun loses all bounding
+        // rectangles in AccessKit. If geometry is available, unsupported
+        // fragments remain named semantic nodes, not part of that range.
+        let use_fallback_runs = measured.is_empty();
+        let mut nodes = vec![(ROOT, root), (DOCUMENT, document)];
+        let mut text_budget = visible_text::MAX_RUNS;
+        for item in semantic {
+            let slot = self.visible[&item.id];
+            let mut node = native_node(item.role);
+            node.set_label(item.label);
+            if matches!(item.role, AccessibilityRole::ListItem { .. } | AccessibilityRole::Task { .. }) {
+                set_list_context(&mut node, source.accessibility_context(item.id));
+            }
+            let bounds = item.bounds.and_then(|b| geometry.bounds(b));
+            if let Some(bounds) = bounds {
+                node.set_bounds(bounds);
+            }
+            if slot.focusable() {
+                node.add_action(Action::Focus);
+            }
+            if slot.action.is_some() {
+                node.add_action(Action::Click);
+            }
+            let mut child_ids = if let Some(runs) = measured.remove(&item.id) {
+                let ids = runs.iter().map(|(id, _)| *id).collect();
+                nodes.extend(runs);
+                ids
+            } else if use_fallback_runs && bounds.is_some() {
+                visible_text::append(slot.native, &item, &mut text_budget, &mut nodes)
+            } else {
+                Vec::new()
+            };
+            child_ids.extend(children.remove(&slot.native).unwrap_or_default());
+            if !child_ids.is_empty() {
+                node.set_children(child_ids);
+            }
+            nodes.push((slot.native, node));
+        }
+        self.focus = self.focus.filter(|id| {
+            self.visible.values().any(|slot| slot.native == *id && slot.focusable())
+        });
+        let default_focus = if !self.chrome_focused {
+            DOCUMENT
+        } else {
+            ROOT
+        };
+        let update = TreeUpdate {
+            nodes,
+            tree: Some(TreeInfo::new(ROOT)),
+            tree_id: TreeId::ROOT,
+            // AccessKit only applies this logical focus when its HWND gains
+            // keyboard focus, and raises the native UIA focus event itself.
+            focus: self.focus.unwrap_or(default_focus),
+        };
+        if self.published.as_ref() == Some(&update) {
+            return None;
+        }
+        self.published = Some(update.clone());
+        Some(update)
+    }
+}
+
+fn native_node(role: AccessibilityRole) -> Node {
+    use AccessibilityRole as Markdown;
+    let mut node = Node::new(match role {
+        Markdown::Paragraph => Role::Label,
+        Markdown::BlockQuote { .. } => Role::Blockquote,
+        Markdown::Heading { .. } => Role::Heading,
+        Markdown::Link => Role::Link,
+        Markdown::Image => Role::Image,
+        Markdown::ListItem { .. } => Role::ListItem,
+        Markdown::Task { .. } => Role::CheckBox,
+        Markdown::Table { .. } => Role::Table,
+        Markdown::TableCell { header: true, .. } => Role::ColumnHeader,
+        Markdown::TableCell { .. } => Role::Cell,
+        Markdown::CodeTitle => Role::Label,
+        Markdown::CodeBlock => Role::Code,
+        Markdown::CodeCopy => Role::Button,
+        Markdown::Separator => Role::Splitter,
+        _ => Role::Label,
+    });
+    match role {
+        Markdown::Heading { level } => node.set_level(usize::from(level.saturating_sub(1))),
+        Markdown::BlockQuote { depth } => node.set_level(depth.saturating_sub(1)),
+        Markdown::ListItem { depth, .. } => node.set_level(depth.saturating_sub(1)),
+        Markdown::Task { checked, .. } => {
+            node.set_toggled(if checked { Toggled::True } else { Toggled::False });
+            node.set_read_only();
+        }
+        Markdown::Table { rows, columns } => {
+            node.set_row_count(rows);
+            node.set_column_count(columns);
+        }
+        Markdown::TableCell { row, column, .. } => {
+            node.set_row_index(row);
+            node.set_column_index(column);
+        }
+        _ => {}
+    }
+    node
+}
+
+fn set_list_context(node: &mut Node, context: crate::AccessibilityContext) {
+    if let Some(depth) = context.list_depth.checked_sub(1) {
+        node.set_level(depth);
+    }
+    // The source uses one-based items; AccessKit converts this value for UIA.
+    // SizeOfSet requires a real List container, not the document or this item.
+    if let Some(position) = context.position_in_set.and_then(|item| item.checked_sub(1)) {
+        node.set_position_in_set(position);
+    }
+    // An ordered list can start at 3 while its first item has PositionInSet 1.
+    // Expose the source's printed number as FullDescription, not Name/text.
+    if let Some(ordinal) = context.list_ordinal {
+        node.set_description(format!("{ordinal}."));
+    }
+}

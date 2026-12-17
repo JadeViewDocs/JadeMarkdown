@@ -9,12 +9,7 @@ mod reader;
 mod reader;
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
-fn main() {
-    if let Err(err) = reader::run() {
-        eprintln!("{err}");
-        std::process::exit(1);
-    }
-}
+include!("run.rs");
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
 fn main() {

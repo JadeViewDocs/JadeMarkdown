@@ -546,6 +546,12 @@ impl ReaderDocument {
         })
     }
 
+    /// Borrow the link target behind a source semantic address. Platform adapters can apply their existing URL-open policy without copying it.
+    pub fn accessibility_link_url(&self, id: Id) -> Option<&str> {
+        let source = self.accessibility_source(id)?;
+        (source.node.action == Some(Action::Activate)).then_some(source.url).flatten()
+    }
+
     /// Resolve a user activation against the current toolbar state. Host
     /// adapters should also reject stale or unpresented platform nodes.
     pub fn accessibility_action_with_theme(&self, id: Id, action: Action, theme: &Theme) -> Option<Event> {

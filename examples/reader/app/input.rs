@@ -1,13 +1,14 @@
 //! Input and OS actions live in the host, separate from document rendering.
 use super::view::scroll_thumb;
 use super::Reader;
-use jade_markdown::{skia::Rect, Layout, NoticeStatus, TextPosition};
+use jade_markdown::{skia::Rect, Event, Layout, NoticeStatus, TextPosition};
 use std::time::Instant;
 
 #[derive(Clone, Copy)]
 pub(super) struct Press {
     pointer: PhysicalPosition<f64>,
-    anchor: Option<TextPosition>,
+    pub(super) anchor: Option<TextPosition>,
+    pub(super) defer_document_focus: bool,
 }
 
 impl Press {
@@ -346,6 +347,12 @@ impl Reader {
                 if let Some((layout, view, at)) = self.presented_point() {
                     if press.distance(position, view.factor) > 3.0 {
                         let to = layout.hit(at).and_then(|at| at.with_block_base(view.first));
+                        if press.defer_document_focus {
+                            self.accessibility.focus_text_at(press.anchor);
+                            if let Some(pressed) = &mut self.pressed {
+                                pressed.defer_document_focus = false;
+                            }
+                        }
                         self.last_click = None;
                         self.active_word = None;
                         self.picture_selection = None;
@@ -394,9 +401,12 @@ impl Reader {
             return;
         }
         if down {
+            let active = self.accessibility.needed();
             self.pressed = self.presented_point().map(|(layout, view, at)| Press {
                 pointer: self.pointer,
                 anchor: layout.hit(at).and_then(|at| at.with_block_base(view.first)),
+                // Let a genuine image click own focus on release, not hover or drag.
+                defer_document_focus: active && layout.picture_at(at).is_some(),
             });
             return;
         }
@@ -409,7 +419,12 @@ impl Reader {
             self.last_click = None;
             return;
         }
-        if layout.click_with_block_base(at, view.first).is_some() {
+        if let Some(event) = layout.click_with_block_base(at, view.first) {
+            if let Event::ImageClick { index, .. } = event {
+                if self.search.is_none() && self.zoom_edit.is_none() {
+                    self.accessibility.focus_picture(self.revision.document, index);
+                }
+            }
             self.last_click = None;
             self.selection = None;
             self.active_word = None;

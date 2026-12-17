@@ -7,7 +7,8 @@ pub(super) const HELP: &str = "Usage: reader [OPTIONS] [MARKDOWN.md]\n\
     --navigation-cache DIRECTORY               opt in to reading/writing coordinate hints\n\
     --navigation-cache-read-only DIRECTORY     opt in to reading hints only\n\
     --navigation-font-key KEY                  identify this font/layout environment\n\
-    --at-y Y                                   start at a logical layout coordinate";
+    --at-y Y                                   start at a logical layout coordinate\n\
+    --accessibility                            expose this document to AT-SPI (feature required)";
 
 #[derive(Default)]
 pub(super) struct Options {
@@ -16,6 +17,8 @@ pub(super) struct Options {
     pub renderer: RenderMode,
     pub cache: cache::Options,
     pub at_y: Option<f32>,
+    #[cfg(feature = "linux-accessibility")]
+    pub accessibility: bool,
 }
 
 impl Options {
@@ -37,6 +40,12 @@ impl Options {
                     break;
                 }
                 Some("--no-render-thread") => config.renderer = RenderMode::Inline,
+                Some("--accessibility") => {
+                    #[cfg(feature = "linux-accessibility")]
+                    { config.accessibility = true; }
+                    #[cfg(not(feature = "linux-accessibility"))]
+                    return Err("Build the Linux reader with --features linux-accessibility".into());
+                }
                 Some("--navigation-cache" | "--navigation-cache-read-only") => {
                     config.cache.mode = if arg == "--navigation-cache" {
                         CacheMode::ReadWrite

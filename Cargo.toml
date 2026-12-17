@@ -20,6 +20,8 @@ prebuilt-only = ["skia-safe/no-compile"]
 reader-d3d12 = ["upstream-cache", "skia-safe/d3d", "skia-safe/no-compile", "dep:windows"]
 # Export uses Skia's SVG Canvas, not its optional SVG DOM decoder.
 svg-export = []
+# Optional Linux AT-SPI support; normal startup does not publish a document tree.
+linux-accessibility = ["dep:accesskit", "dep:accesskit_unix"]
 # 代码块语法高亮（基于 syntect + Two Face）；关闭时不编译这些依赖，也不增加产物体积。
 syntax = ["dep:syntect", "dep:two-face"]
 
@@ -40,6 +42,9 @@ syntect = { version = "5.3", optional = true, default-features = false, features
 two-face = { version = "0.5", optional = true, default-features = false, features = ["syntect-fancy"] }
 
 [target.'cfg(windows)'.dependencies]
+# Native UIA; no windowing crate or accessibility tree is required by the renderer.
+accesskit = "=0.25.2"
+accesskit_windows = "=0.35.3"
 # Match rust-skia's windows-rs ABI for Ganesh backend handles.
 windows = { version = "0.101.0", default-features = false, optional = true, features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
 
@@ -48,6 +53,10 @@ windows = { version = "0.101.0", default-features = false, optional = true, feat
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 rfd = { version = "0.16", default-features = false }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security_Cryptography", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+accesskit = { version = "=0.25.2", optional = true }
+accesskit_unix = { version = "=0.24.1", optional = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # The reference Linux viewer presents CPU pixels through X11 or XWayland.

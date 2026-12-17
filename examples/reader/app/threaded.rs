@@ -1,6 +1,9 @@
 //! Adapt the library's serial render queue to winit without blocking its message pump.
 use super::{cache, navigation_probe, perf, presenter::Drawn, probe, reader, Reader};
-use jade_markdown::{Event, RenderExecutor, RenderMode, Renderer};
+use jade_markdown::{
+    accessibility::windows::{Mailbox, Provider, Request},
+    Event, RenderExecutor, RenderMode, Renderer,
+};
 use std::{
     path::PathBuf,
     sync::{mpsc, Arc, Mutex},
@@ -21,6 +24,8 @@ enum Wake {
     RetireGpuChild,
     ShowGpuChild,
     RenderStopped,
+    Accessibility { window: WindowId, request: Request },
+    AccessibilityFrame,
     Navigation,
     NavigationProbeResize,
     ContinueReflow,
@@ -35,6 +40,7 @@ struct Frame {
     reflow: bool,
     paint: bool,
     input: Vec<(WindowEvent, Instant)>,
+    accessibility: Vec<Request>,
 }
 
 struct Host {
@@ -52,6 +58,8 @@ struct Host {
     #[cfg(feature = "reader-d3d12")]
     gpu_child: Option<super::d3d12::window::Target>,
     proxy: EventLoopProxy<Wake>,
+    accessibility: Option<Provider>,
+    accessibility_pending: Arc<Mailbox>,
     window: Option<Arc<Window>>,
     rendering: Option<RenderExecutor<Reader>>,
     frame: Arc<Mutex<Frame>>,
@@ -152,6 +160,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(feature = "reader-d3d12")]
         gpu_child: None,
         proxy: loop_.create_proxy(),
+        accessibility: None,
+        accessibility_pending: Arc::default(),
         window: None,
         rendering: None,
         frame: Arc::default(),
@@ -214,12 +224,13 @@ impl Host {
         // Explicit trace-only probe window; never show it on the user's desktop.
         let trace_only = std::env::var_os("JADE_READER_TEST_WINDOW_HIDDEN").is_some()
             && perf::start().is_some();
+        let visible = !trace_only && !self.smoke && self.probe_window.is_none() && !self.probe_navigation;
         let window = Arc::new(
             el.create_window(
                 Window::default_attributes()
                     .with_title("Jade Markdown Reader · Loading…")
                     .with_inner_size(LogicalSize::new(self.inner_width, 680))
-                    .with_visible(!trace_only && !self.smoke && self.probe_window.is_none() && !self.probe_navigation),
+                    .with_visible(false),
             )?,
         );
         let RawWindowHandle::Win32(handle) = window.window_handle()?.as_raw() else {
@@ -230,6 +241,18 @@ impl Host {
         let size = window.inner_size();
         self.width = size.width;
         self.window = Some(window.clone());
+        if visible {
+            let proxy = self.proxy.clone();
+            let window_id = window.id();
+            // SAFETY: winit just created this hidden HWND on the main thread.
+            // Host::finish removes its provider before releasing this window.
+            self.accessibility = Some(unsafe {
+                Provider::install(handle.hwnd, move |request| {
+                    let _ = proxy.send_event(Wake::Accessibility { window: window_id, request });
+                })
+            });
+            window.set_visible(true);
+        }
         let display_target = self.display_target(hwnd, size);
         let repaint = self.proxy.clone();
         let smoke = self.smoke;
@@ -242,10 +265,11 @@ impl Host {
         let probe = (smoke && self.mode == RenderMode::Background)
             .then(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
         let replied = probe.clone();
+        let accessibility_pending = Arc::clone(&self.accessibility_pending);
         let mut rendering = RenderExecutor::with_state(self.mode, move || {
             let setup = perf::start();
             let events = Arc::new(Mutex::new(Vec::new()));
-            let state = reader(Arc::clone(&events));
+            let state = reader(Arc::clone(&events), accessibility_pending);
             let renderer = Renderer::default().with_event_handler(move |event| {
                 if matches!(event, Event::HighlightUpdated { .. }) {
                     let _ = repaint.send_event(Wake::Repaint);
@@ -357,11 +381,12 @@ impl Host {
         let wake = self.proxy.clone();
         let probe_window = self.probe_window.is_some();
         rendering.submit(move |renderer, state| {
-            let (input, reflow, paint) = {
+            let (input, accessibility, reflow, paint) = {
                 let mut frame = frame.lock().unwrap();
                 frame.queued = false;
                 (
                     std::mem::take(&mut frame.input),
+                    std::mem::take(&mut frame.accessibility),
                     std::mem::take(&mut frame.reflow),
                     std::mem::take(&mut frame.paint),
                 )
@@ -370,6 +395,9 @@ impl Host {
             let input_at = input.first().map(|(_, at)| *at);
             for (event, at) in input {
                 state.input(event, at);
+            }
+            for request in accessibility {
+                state.accessibility_event(request);
             }
             let must_restart = had_layout && state.layout.is_none() && state.reflow.is_none();
             let result = (|| -> Result<(), Box<dyn std::error::Error>> {
@@ -388,7 +416,10 @@ impl Host {
                 if (first && state.first_painted) || reflow || must_restart {
                     state.start_reflow(renderer);
                 }
-                let queued_input = !frame.lock().unwrap().input.is_empty();
+                let queued_input = {
+                    let queued = frame.lock().unwrap();
+                    !queued.input.is_empty() || !queued.accessibility.is_empty()
+                };
                 if state.first_painted && !queued_input {
                     let more = state.advance_reflow(renderer);
                     if state.fresh_layout || state.jump_ready_to_draw() || (more && state.should_paint_progress()) {
@@ -430,6 +461,7 @@ impl Host {
             return;
         }
         self.error = result.err();
+        drop(self.accessibility.take());
         if let Some(window) = &self.window {
             window.set_visible(false);
         }
@@ -500,6 +532,29 @@ impl ApplicationHandler<Wake> for Host {
                     if let Err(error) = self.schedule(None, false) {
                         self.finish(el, Err(error.to_string()));
                     }
+                }
+            }
+            Wake::Accessibility { window, request } => {
+                if self.window.as_ref().is_some_and(|current| current.id() == window) {
+                    {
+                        let mut frame = self.frame.lock().unwrap();
+                        if matches!(&request, Request::Initialize) {
+                            frame.accessibility.clear();
+                        }
+                        if frame.accessibility.len() < 32 {
+                            frame.accessibility.push(request);
+                        }
+                    }
+                    if let Err(error) = self.schedule(None, false) {
+                        self.finish(el, Err(error.to_string()));
+                    }
+                }
+            }
+            Wake::AccessibilityFrame => {
+                if let (Some(provider), Some(update)) =
+                    (&mut self.accessibility, self.accessibility_pending.take())
+                {
+                    provider.submit(update);
                 }
             }
             Wake::Finished(result) => self.finish(el, result),
@@ -578,7 +633,7 @@ impl ApplicationHandler<Wake> for Host {
                 self.queue_full_resize(el);
                 self.schedule(None, false)
             }
-            WindowEvent::Focused(false)
+            WindowEvent::Focused(_)
             | WindowEvent::ModifiersChanged(_)
             | WindowEvent::Ime(Ime::Commit(_))
             | WindowEvent::DroppedFile(_)
@@ -629,6 +684,11 @@ impl Reader {
                 }
                 if let Some(stage) = self.probe_stage.take() {
                     let _ = wake.send_event(Wake::Probe(self.observe(stage)));
+                }
+                if let Some(update) = self.accessibility_frame() {
+                    if self.accessibility.send(update) {
+                        let _ = wake.send_event(Wake::AccessibilityFrame);
+                    }
                 }
                 #[cfg(feature = "syntax")]
                 self.warm_nearby_highlights();

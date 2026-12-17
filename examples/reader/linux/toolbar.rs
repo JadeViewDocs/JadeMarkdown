@@ -45,16 +45,21 @@ impl Toolbar {
             .filter(|index| *index == pressed)
             .and_then(|index| page.code_source(index))
         {
-            let atoms = &self.clipboard.setter.atoms;
-            if let Err(error) = self.clipboard.store(
-                atoms.clipboard,
-                atoms.utf8_string,
-                text.into_owned().into_bytes(),
-            ) {
-                eprintln!("Could not copy code to the X11 clipboard: {error}");
-            }
+            self.copy(text.into_owned());
         }
         true
+    }
+
+    pub fn copy(&self, text: String) {
+        let atoms = &self.clipboard.setter.atoms;
+        if let Err(error) = self.clipboard.store(atoms.clipboard, atoms.utf8_string, text.into_bytes()) {
+            eprintln!("Could not copy code to the X11 clipboard: {error}");
+        }
+    }
+
+    #[cfg(feature = "linux-accessibility")]
+    pub fn copy_font(&self) -> &Font {
+        &self.font
     }
 
     pub fn paint(

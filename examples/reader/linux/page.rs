@@ -1,6 +1,8 @@
 //! A width-independent document with one growing index and an immediate resize view.
 use super::cache;
 use jade_markdown::navigation::NavigationIndex;
+#[cfg(feature = "linux-accessibility")]
+use jade_markdown::ViewportAnchor;
 use jade_markdown::{
     Layout, LayoutJob, ReaderDocument, Renderer, TextPosition, Theme, WindowLayout,
 };
@@ -29,10 +31,18 @@ pub struct Page {
     reuse: Option<(f32, Layout)>,
     reflow_at: Option<Instant>,
     temporary: Option<LocalView>,
+    #[cfg(feature = "linux-accessibility")]
+    reveal: Option<Reveal>,
     scroll: f32,
     colored_resize_frame: bool,
     #[cfg(feature = "syntax")]
     prefetch: jade_markdown::HighlightPrefetch,
+}
+
+#[cfg(feature = "linux-accessibility")]
+struct Reveal {
+    anchor: ViewportAnchor,
+    measured: Option<(f32, LocalView)>,
 }
 
 struct LocalView {
@@ -108,11 +118,18 @@ impl Page {
             reuse: None,
             reflow_at: None,
             temporary: None,
+            #[cfg(feature = "linux-accessibility")]
+            reveal: None,
             scroll: 0.0,
             colored_resize_frame: false,
             #[cfg(feature = "syntax")]
             prefetch: Default::default(),
         }
+    }
+
+    #[cfg(feature = "linux-accessibility")]
+    pub fn document(&self) -> &ReaderDocument {
+        &self.source
     }
 
     pub fn code_source(&self, block: usize) -> Option<Cow<'_, str>> {
@@ -362,6 +379,66 @@ impl Page {
         true
     }
 
+    /// Leave the old view in place until a bounded local layout can show the source target.
+    #[cfg(feature = "linux-accessibility")]
+    pub fn reveal(&mut self, anchor: ViewportAnchor) {
+        self.positioned_target = None;
+        self.reveal = Some(Reveal { anchor, measured: None });
+    }
+
+    #[cfg(feature = "linux-accessibility")]
+    pub fn cancel_reveal(&mut self) {
+        self.reveal = None;
+    }
+
+    #[cfg(feature = "linux-accessibility")]
+    fn advance_reveal(&mut self, renderer: &Renderer, theme: &Theme) -> Option<(bool, bool)> {
+        if self.width == 0.0 || self.height <= 0.0 {
+            return None;
+        }
+        let mut reveal = self.reveal.take()?;
+        let anchor = reveal.anchor;
+        if let Some(index) = self.index() {
+            if let Some(y) = index.measured_viewport_offset(anchor).filter(|y| {
+                self.indexed.is_some() || index.content_bottom() >= y + self.height
+            }) {
+                self.scroll = y.clamp(0.0, (index.size()[1] - self.height).max(0.0));
+                self.temporary = None;
+                return Some((self.indexing.is_some(), true));
+            }
+        }
+        let first = anchor.block();
+        let mut local = reveal.measured.take().filter(|(width, _)| *width == self.width)
+            .map_or_else(|| LocalView {
+                layout: LocalLayout::Resize(Box::new(renderer.start_window_layout(
+                    self.source.clone(), self.folder.clone(), self.width, theme.clone(), first,
+                ))),
+                first,
+                scroll: 0.0,
+            }, |(_, local)| local);
+        let LocalLayout::Resize(job) = &mut local.layout else {
+            unreachable!("a source reveal uses an incremental window");
+        };
+        let target = |layout: &Layout| layout.measured_viewport_offset_from(anchor, first);
+        let complete = renderer.advance_window(job, Duration::from_millis(3), |layout| {
+            target(layout).is_some_and(|y| layout.content_bottom() >= y + self.height + OVERSCAN)
+        });
+        let layout = job.measured();
+        if let Some(y) = target(layout).filter(|y| {
+            complete || layout.content_bottom() >= y + self.height + OVERSCAN
+        }) {
+            local.scroll = y.clamp(0.0, (layout.size()[1] - self.height).max(0.0));
+            self.temporary = Some(local);
+            return Some((self.indexing.is_some(), true));
+        }
+        if !complete {
+            reveal.measured = Some((self.width, local));
+            self.reveal = Some(reveal);
+            return Some((true, false));
+        }
+        Some((self.indexing.is_some(), false))
+    }
+
     fn start_index(&mut self, renderer: &Renderer, theme: &Theme) {
         self.reflow_at = None;
         self.indexing = Some(
@@ -401,6 +478,10 @@ impl Page {
     }
 
     fn advance_at(&mut self, renderer: &Renderer, theme: &Theme, now: Instant) -> (bool, bool) {
+        #[cfg(feature = "linux-accessibility")]
+        if let Some(progress) = self.advance_reveal(renderer, theme) {
+            return progress;
+        }
         if let Some(deadline) = self.reflow_at {
             if now < deadline {
                 return (false, false);

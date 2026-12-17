@@ -1,5 +1,10 @@
 use super::{cache, host::Input, page::Page, presenter::Presenter, toolbar::Toolbar};
 use jade_markdown::{Renderer, TextPosition, Theme};
+#[cfg(feature = "linux-accessibility")]
+use jade_markdown::{
+    accessibility::linux::{Command as AccessibilityCommand, DocumentAccess, Frame, Presented},
+    Event,
+};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -23,6 +28,10 @@ pub(super) struct Reader {
     pointer: PhysicalPosition<f64>,
     down: Option<PhysicalPosition<f64>>,
     selection: Option<(TextPosition, TextPosition)>,
+    #[cfg(feature = "linux-accessibility")]
+    accessibility: DocumentAccess,
+    #[cfg(feature = "linux-accessibility")]
+    accessibility_frame: Option<Frame>,
 }
 
 impl Reader {
@@ -65,6 +74,10 @@ impl Reader {
             pointer: PhysicalPosition::new(0.0, 0.0),
             down: None,
             selection: None,
+            #[cfg(feature = "linux-accessibility")]
+            accessibility: DocumentAccess::default(),
+            #[cfg(feature = "linux-accessibility")]
+            accessibility_frame: None,
         };
         state.update_title();
         Ok(state)
@@ -98,6 +111,8 @@ impl Reader {
                 Input::Open(path) => match Page::open(&path, self.cache.is_some()) {
                     Ok(page) => {
                         self.page = page;
+                        #[cfg(feature = "linux-accessibility")]
+                        self.accessibility.replace_document();
                         if let Some(cache) = &mut self.cache {
                             cache.reset();
                         }
@@ -139,12 +154,23 @@ impl Reader {
                         }
                     }
                 }
-                Input::Scroll(delta) => self.page.scroll(delta / self.zoom, renderer, &self.theme),
-                Input::Page(delta) => self.page.scroll(
-                    delta * size.height as f32 / self.factor,
-                    renderer,
-                    &self.theme,
-                ),
+                Input::Scroll(delta) => {
+                    #[cfg(feature = "linux-accessibility")]
+                    self.cancel_accessibility_jump();
+                    self.page.scroll(delta / self.zoom, renderer, &self.theme);
+                }
+                Input::Page(delta) => {
+                    #[cfg(feature = "linux-accessibility")]
+                    self.cancel_accessibility_jump();
+                    self.page.scroll(delta * size.height as f32 / self.factor, renderer, &self.theme);
+                }
+                #[cfg(feature = "linux-accessibility")]
+                Input::AccessibilityDemand(demand) => {
+                    self.page.cancel_reveal();
+                    self.accessibility.set_demand(demand);
+                }
+                #[cfg(feature = "linux-accessibility")]
+                Input::AccessibilityCommand(command) => self.accessibility_command(command),
                 Input::Zoom(step) => {
                     self.zoom = if step == 0.0 {
                         1.0
@@ -154,6 +180,8 @@ impl Reader {
                     self.update_title();
                 }
                 Input::Cancel => {
+                    #[cfg(feature = "linux-accessibility")]
+                    self.cancel_accessibility_jump();
                     self.selection = None;
                     self.down = None;
                     if let Some(toolbar) = &mut self.toolbar {
@@ -210,6 +238,20 @@ impl Reader {
                     .paint_selection(canvas, a, b, visible, self.theme.selection);
             }
         })?;
+        #[cfg(feature = "linux-accessibility")]
+        if self.accessibility.active() {
+            self.accessibility_frame = self.accessibility.presented(Presented {
+                source: self.page.document(),
+                layout: view.layout,
+                first_block: view.first,
+                scroll: view.scroll,
+                viewport,
+                factor: self.factor,
+                theme: &self.theme,
+                copy_font: self.toolbar.as_ref().map(Toolbar::copy_font),
+                allow_link,
+            });
+        }
         #[cfg(feature = "syntax")]
         self.page.prefetch_visible(&self.theme);
         if let Some(cache) = &mut self.cache {
@@ -220,6 +262,37 @@ impl Reader {
             }
         }
         Ok(())
+    }
+
+    #[cfg(feature = "linux-accessibility")]
+    pub(super) fn take_accessibility_frame(&mut self) -> Option<Frame> {
+        self.accessibility_frame.take()
+    }
+
+    #[cfg(feature = "linux-accessibility")]
+    fn cancel_accessibility_jump(&mut self) {
+        self.page.cancel_reveal();
+        self.accessibility.cancel_reveal();
+    }
+
+    #[cfg(feature = "linux-accessibility")]
+    fn accessibility_command(&mut self, command: AccessibilityCommand) {
+        if let AccessibilityCommand::Click(generation, id) = command {
+            match self.accessibility.click(self.page.document(), &self.theme, generation, id) {
+                Some(Event::LinkClick { url, .. }) => open_link(&url),
+                Some(Event::CodeCopy { text, .. }) => {
+                    if let Some(toolbar) = &self.toolbar {
+                        toolbar.copy(text);
+                    }
+                }
+                _ => {}
+            }
+        } else if let Some(target) = self.accessibility.reveal(self.page.document(), &self.theme, command) {
+            self.page.cancel_reveal();
+            if let Some(anchor) = target {
+                self.page.reveal(anchor);
+            }
+        }
     }
 
     fn toolbar_click(&mut self, down: bool) -> bool {
@@ -257,8 +330,12 @@ fn file_name(path: &Path) -> String {
         .into_owned()
 }
 
+fn allow_link(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://")
+}
+
 fn open_link(url: &str) {
-    if url.starts_with("https://") || url.starts_with("http://") {
+    if allow_link(url) {
         let url = url.to_owned();
         let _ = std::thread::Builder::new()
             .name("jade-open-link".into())

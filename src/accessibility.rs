@@ -2,6 +2,14 @@
 //! own focus, document generations, screen transforms, and platform actions.
 pub(crate) mod source;
 
+#[cfg(target_os = "windows")]
+#[path = "../platform/windows/accessibility/mod.rs"]
+pub mod windows;
+
+#[cfg(all(target_os = "linux", feature = "linux-accessibility"))]
+#[path = "../platform/linux/accessibility/mod.rs"]
+pub mod linux;
+
 /// Maximum nodes returned by one layout window, including its nearby margin.
 pub const ACCESSIBILITY_MAX_NODES: usize = 128;
 

@@ -1,6 +1,11 @@
 //! Keep native event delivery responsive and coalesce redraws on the renderer worker.
 use super::{cache, options, view::Reader};
 use jade_markdown::{Event, RenderExecutor, RenderMode, Renderer};
+#[cfg(feature = "linux-accessibility")]
+use jade_markdown::accessibility::linux::{
+    Bridge, Command as AccessibilityCommand, Demand, Dispatch, Frame as AccessibilityFrame,
+    NativeEvent, Navigation,
+};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -19,6 +24,10 @@ enum Wake {
     Continue,
     Draw,
     ReflowAt(Instant),
+    #[cfg(feature = "linux-accessibility")]
+    Accessibility(NativeEvent),
+    #[cfg(feature = "linux-accessibility")]
+    AccessibilityFrame(AccessibilityFrame),
     Failed(String),
     Stopped,
 }
@@ -30,6 +39,10 @@ pub(super) enum Input {
     Page(f32),
     Zoom(f32),
     Open(PathBuf),
+    #[cfg(feature = "linux-accessibility")]
+    AccessibilityDemand(Option<Demand>),
+    #[cfg(feature = "linux-accessibility")]
+    AccessibilityCommand(AccessibilityCommand),
     Cancel,
 }
 
@@ -50,6 +63,14 @@ struct Host {
     proxy: EventLoopProxy<Wake>,
     frame: Arc<Mutex<Frame>>,
     control: bool,
+    #[cfg(feature = "linux-accessibility")]
+    accessibility: Option<Bridge>,
+    #[cfg(feature = "linux-accessibility")]
+    accessibility_requested: bool,
+    #[cfg(feature = "linux-accessibility")]
+    alt: bool,
+    #[cfg(feature = "linux-accessibility")]
+    shift: bool,
     closing: bool,
     reflow_at: Option<Instant>,
     error: Option<String>,
@@ -75,6 +96,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         proxy: el.create_proxy(),
         frame: Arc::default(),
         control: false,
+        #[cfg(feature = "linux-accessibility")]
+        accessibility: None,
+        #[cfg(feature = "linux-accessibility")]
+        accessibility_requested: config.accessibility,
+        #[cfg(feature = "linux-accessibility")]
+        alt: false,
+        #[cfg(feature = "linux-accessibility")]
+        shift: false,
         closing: false,
         reflow_at: None,
         error: None,
@@ -89,6 +118,7 @@ impl Host {
             el.create_window(
                 Window::default_attributes()
                     .with_title("JadeMarkdown")
+                    .with_visible(!cfg!(feature = "linux-accessibility"))
                     .with_inner_size(LogicalSize::new(900, 680)),
             )?,
         );
@@ -109,6 +139,16 @@ impl Host {
             };
             (renderer, Reader::new(native, initial, cache, at_y, ready))
         })?);
+        #[cfg(feature = "linux-accessibility")]
+        {
+            let wake = self.proxy.clone();
+            let mut bridge = Bridge::new(self.accessibility_requested, move |event| {
+                let _ = wake.send_event(Wake::Accessibility(event));
+            });
+            update_accessibility_bounds(&window, &mut bridge);
+            self.accessibility = Some(bridge);
+            window.set_visible(true);
+        }
         self.window = Some(window);
         self.enqueue(None, true)?;
         Ok(())
@@ -149,6 +189,10 @@ impl Host {
                         window.scale_factor() as f32,
                         frame.input,
                     )?;
+                    #[cfg(feature = "linux-accessibility")]
+                    if let Some(snapshot) = state.take_accessibility_frame() {
+                        let _ = wake.send_event(Wake::AccessibilityFrame(snapshot));
+                    }
                 }
                 let (more, redraw) = state.advance(renderer);
                 if redraw {
@@ -172,6 +216,8 @@ impl Host {
             return;
         }
         self.error = error;
+        #[cfg(feature = "linux-accessibility")]
+        { self.accessibility = None; }
         if let Some(window) = &self.window {
             window.set_visible(false);
         }
@@ -218,6 +264,22 @@ impl ApplicationHandler<Wake> for Host {
             el.exit();
         } else if !self.closing {
             let result = match event {
+                #[cfg(feature = "linux-accessibility")]
+                Wake::Accessibility(event) => {
+                    let command = self.accessibility.as_mut().and_then(|bridge| bridge.handle_event(event));
+                    match command {
+                        Some(Dispatch::SetDemand(demand)) => self.enqueue(Some(Input::AccessibilityDemand(demand)), true),
+                        Some(Dispatch::Command(command)) => self.enqueue(Some(Input::AccessibilityCommand(command)), true),
+                        None => Ok(()),
+                    }
+                }
+                #[cfg(feature = "linux-accessibility")]
+                Wake::AccessibilityFrame(snapshot) => {
+                    if let Some(bridge) = &mut self.accessibility {
+                        bridge.publish(snapshot);
+                    }
+                    Ok(())
+                }
                 Wake::Failed(error) => {
                     self.close(el, Some(error));
                     return;
@@ -241,6 +303,16 @@ impl ApplicationHandler<Wake> for Host {
         if self.closing || self.window.as_ref().is_none_or(|window| window.id() != id) {
             return;
         }
+        #[cfg(feature = "linux-accessibility")]
+        if let (Some(window), Some(bridge)) = (&self.window, &mut self.accessibility) {
+            match &event {
+                WindowEvent::Focused(focused) => bridge.window_focused(*focused),
+                WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                    update_accessibility_bounds(window, bridge);
+                }
+                _ => {}
+            }
+        }
         let input = match event {
             WindowEvent::CloseRequested => {
                 self.close(el, None);
@@ -252,10 +324,20 @@ impl ApplicationHandler<Wake> for Host {
             | WindowEvent::Occluded(false) => None,
             WindowEvent::Focused(false) => {
                 self.control = false;
+                #[cfg(feature = "linux-accessibility")]
+                {
+                    self.alt = false;
+                    self.shift = false;
+                }
                 Some(Input::Cancel)
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.control = modifiers.state().control_key();
+                #[cfg(feature = "linux-accessibility")]
+                {
+                    self.alt = modifiers.state().alt_key();
+                    self.shift = modifiers.state().shift_key();
+                }
                 return;
             }
             WindowEvent::DroppedFile(path) => Some(Input::Open(path)),
@@ -271,6 +353,20 @@ impl ApplicationHandler<Wake> for Host {
             }),
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 Some(match event.logical_key.as_ref() {
+                    #[cfg(feature = "linux-accessibility")]
+                    Key::Named(NamedKey::ArrowDown | NamedKey::ArrowUp)
+                        if self.alt && !self.control
+                            && self.accessibility.as_ref().is_some_and(Bridge::content_enabled) =>
+                    {
+                        let forward = matches!(event.logical_key.as_ref(), Key::Named(NamedKey::ArrowDown));
+                        let direction = match (forward, self.shift) {
+                            (true, false) => Navigation::Next,
+                            (false, false) => Navigation::Previous,
+                            (true, true) => Navigation::NextHeading,
+                            (false, true) => Navigation::PreviousHeading,
+                        };
+                        Input::AccessibilityCommand(AccessibilityCommand::Navigate(direction))
+                    }
                     Key::Named(NamedKey::PageDown) => Input::Page(0.88),
                     Key::Named(NamedKey::PageUp) => Input::Page(-0.88),
                     Key::Named(NamedKey::ArrowDown) => Input::Scroll(44.0),
@@ -287,5 +383,17 @@ impl ApplicationHandler<Wake> for Host {
         if let Err(error) = self.enqueue(input, true) {
             self.close(el, Some(error.to_string()));
         }
+    }
+}
+
+#[cfg(feature = "linux-accessibility")]
+fn update_accessibility_bounds(window: &Window, bridge: &mut Bridge) {
+    use winit::dpi::PhysicalSize;
+    let rect = |position: PhysicalPosition<i32>, size: PhysicalSize<u32>| {
+        let (x, y) = (f64::from(position.x), f64::from(position.y));
+        [x, y, x + f64::from(size.width), y + f64::from(size.height)]
+    };
+    if let (Ok(outer), Ok(inner)) = (window.outer_position(), window.inner_position()) {
+        bridge.window_bounds(rect(outer, window.outer_size()), rect(inner, window.inner_size()));
     }
 }

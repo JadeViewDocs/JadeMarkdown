@@ -1,4 +1,5 @@
 //! Windows reference host. The library never creates a window or moves a scroll position.
+mod accessibility;
 mod cache;
 mod cache_worker;
 mod clipboard;
@@ -21,6 +22,7 @@ mod threaded;
 mod view;
 
 use jade_markdown::{
+    accessibility::windows::{Mailbox, State as AccessibilityState},
     Event, Layout, Match, NoticeStatus, ParseOptions, ReaderDocument, TextPosition,
     Theme,
 };
@@ -50,6 +52,7 @@ pub(super) struct Reader {
     native: Option<WindowState>,
     events: Arc<Mutex<Vec<Event>>>,
     doc: Option<Arc<ReaderDocument>>,
+    accessibility: AccessibilityState,
     revision: document::Revision,
     source: Arc<String>,
     cache: Option<cache::Session>,
@@ -93,11 +96,12 @@ pub(super) struct Reader {
 
 pub use threaded::run;
 
-fn reader(events: Arc<Mutex<Vec<Event>>>) -> Reader {
+fn reader(events: Arc<Mutex<Vec<Event>>>, accessibility: Arc<Mailbox>) -> Reader {
     Reader {
         native: None,
         events,
         doc: Some(Arc::new(ReaderDocument::parse(INTRO))),
+        accessibility: AccessibilityState::new(accessibility),
         revision: document::Revision::default(),
         source: Arc::new(INTRO.to_owned()),
         cache: None,
@@ -297,6 +301,7 @@ impl Reader {
 
     fn input(&mut self, event: WindowEvent, at: std::time::Instant) {
         match event {
+            WindowEvent::Focused(true) => self.accessibility.window_activated(),
             WindowEvent::Focused(false) => {
                 self.zoom_edit = None;
                 self.active_word = None;
@@ -308,7 +313,13 @@ impl Reader {
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::Ime(Ime::Commit(text)) => self.search_add(&text),
             WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
-                self.key(&event)
+                let was_editing = self.search.is_some() || self.zoom_edit.is_some();
+                self.key(&event);
+                if self.search.is_some() || self.zoom_edit.is_some() {
+                    self.accessibility.focus_chrome();
+                } else if was_editing {
+                    self.accessibility.focus_document();
+                }
             }
             WindowEvent::DroppedFile(path) => {
                 if let Err(error) = self.load(&path) {
@@ -321,7 +332,17 @@ impl Reader {
                 state,
                 button: winit::event::MouseButton::Left,
                 ..
-            } => self.left_click(state.is_pressed(), at),
+            } => {
+                let down = state.is_pressed();
+                let chrome = down && (self.on_toolbar() || self.on_sidebar());
+                let document = down && !chrome && self.presented_point().is_some();
+                self.left_click(down, at);
+                if down && (chrome || self.search.is_some() || self.zoom_edit.is_some()) {
+                    self.accessibility.focus_chrome();
+                } else if document && self.pressed.is_some_and(|press| !press.defer_document_focus) {
+                    self.accessibility.focus_text_at(self.pressed.and_then(|press| press.anchor));
+                }
+            }
             _ => {}
         }
     }
