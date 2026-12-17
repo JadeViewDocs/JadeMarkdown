@@ -25,6 +25,11 @@ sdkmanager --install 'emulator' "$image" >/dev/null
 emulator -accel-check
 echo no | avdmanager create avd -n jade_api35 -k "$image" --device pixel_6 --path "$avd" --force
 test -s "$avd/config.ini"
+# Pixel hardware profiles request 6 GiB of userdata by default. A fresh test
+# device only installs two small APKs and does not need a virtual SD card.
+sed -i -E '/^(disk\.dataPartition\.size|hw\.sdCard|sdcard\.size)[[:space:]]*=/d' "$avd/config.ini"
+printf 'disk.dataPartition.size=2048M\nhw.sdCard=no\n' >> "$avd/config.ini"
+df -h "$avd"
 # Some SDK command-line tools put the pointer under a different XDG home than
 # the emulator. Both tools must resolve this disposable AVD, not an existing one.
 printf 'avd.ini.encoding=UTF-8\npath=%s\ntarget=android-35\n' "$avd" > "$ANDROID_AVD_HOME/jade_api35.ini"
@@ -36,7 +41,7 @@ if adb devices | grep -q "^${ANDROID_SERIAL}[[:space:]]"; then
   exit 1
 fi
 emulator -avd jade_api35 -port 5584 -no-window -no-audio -no-boot-anim -no-snapshot \
-  -gpu swiftshader -accel on -memory 2048 -cores 2 -camera-front none -camera-back none \
+  -gpu swiftshader -accel on -memory 2560 -partition-size 2048 -cores 2 -camera-front none -camera-back none \
   >"$out/emulator.log" 2>&1 &
 pid=$!
 stop_emulator() {

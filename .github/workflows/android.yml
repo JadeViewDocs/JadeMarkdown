@@ -47,7 +47,10 @@ jobs:
           "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 android/demo/build/outputs/apk/debug/demo-debug.apk > android/build/evidence/zipalign.txt
           tail -1 android/build/evidence/zipalign.txt
       - name: Exercise the real x86_64 Android view and clipboard
-        run: bash android/ci/emulator.sh
+        run: |
+          # Only remove outputs in this disposable job, after native package checks.
+          cargo clean --target-dir "$GITHUB_WORKSPACE/target"
+          bash android/ci/emulator.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
