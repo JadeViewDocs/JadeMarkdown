@@ -44,6 +44,11 @@ try {
     const extra = Array.from({length:30}, (_,i) => `## 窗口测试 ${i}\n\n中文 English 视口切片。\n`).join('\n');
     await source.fill('# 改变后甲乙丙 🚀\n\n表格与中文 English。\n\n' + extra);
     await page.getByRole('status').filter({hasText:'31 个标题'}).waitFor();
+    // Browser fill leaves the caret at the end of the document. In split mode
+    // the preview now follows it, so explicitly return to the emoji fixture.
+    await page.locator('#viewport').evaluate(viewport => { viewport.scrollTop = 0; });
+    await page.waitForFunction(() => document.querySelector('#viewport').scrollTop === 0);
+    await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
     const after = await page.evaluate(raster);
     assert.ok(after.dark > 120);
     assert.ok(after.colored > 32, 'Color Emoji is visible in the otherwise greyscale updated preview');
