@@ -38,7 +38,7 @@ scheme="$(python3 - "$work/schemes.json" <<'PY'
 import json, sys
 m = json.load(open(sys.argv[1]))
 schemes = m.get('workspace', m.get('project', {})).get('schemes', [])
-for name in ('SDKSmoke-Package', 'SDKSmokeHarness'):
+for name in ('SDKSmoke', 'SDKSmoke-Package', 'SDKSmokeHarness'):
     if name in schemes:
         print(name)
         break
