@@ -62,7 +62,7 @@ for heading in view.reader().outline() {
 
 - **文档事件**：`Editor::state()` 读取修订号、选区、未保存与历史状态。成功操作只发一次事件，可同时包含修改字节和选区变化；无变化、被锁定或过期操作不发文档修改事件。首次安装监听器不发事件。保存成功后用 `mark_saved_at(revision)` 确认，避免误把后来输入的内容标记为已保存。
 - **视图事件**：可选的 `EditorViewUpdates` 由宿主在真实呈现后发布视图、独立只读状态、逻辑焦点及实际可见窗偏移；相同快照不重复通知。它不会改变正文、抢焦点或主动滚动。大纲 ID 属于当前解析文档，切换文档后应拒绝旧 ID。
-- **统一样式**：阅读、预览和可视化用同一 `Renderer`、`FontConfig`、`Theme` 与 `ParseOptions`，换配置后重建布局。源码默认使用代码字体和文字行距，可以特意指定独立配置。可视化预编辑用当前标题／段落字号及实际粗斜体；字重范围和阅读器一致（常规、粗体）。
+- **统一样式**：阅读、预览和可视化用同一 `Renderer`、`FontConfig`、`Theme` 与 `ParseOptions`，换配置后重建布局。源码默认使用代码字体和文字行距，可以特意指定独立配置。可视化预编辑用当前标题／段落字号及实际粗斜体。正文和编辑器跟随 `Theme::body_weight`（Windows 默认请求 500，其它平台 400；字体没有对应字重时由系统选可用字重）。此设置不改变标题、粗体、代码的字重或抗锯齿方式。
 - **工具栏**：`ToolbarConfig::default()` 选择默认图标布局；`ToolbarConfig::new` 接受按显示顺序排列的按钮和分组。自定义按钮使用稳定的 `CustomButtonId`，可指定可访问名称、说明、文字／图标及启用／勾选状态。宿主从 `layout_configured_toolbar` 拿到同一份测量结果来画、命中、导航、挂接无障碍，并处理返回的类型化 `ConfiguredToolbarAction`。`ToolbarConfig::new(vec![])` 高度是 0，不生成菜单、焦点或无障碍节点；不会关闭键盘快捷键或编辑能力。
 - **编辑器滚动条**：每个窗格可使用自己的 `EditorScrollbarStyle`，设置滑块宽度、手柄命中宽度、圆角、颜色和可选轨道。用 `style.measure(pane_bounds, scroll_y, max_scroll)` 取得同一份绘制／命中几何；宿主仍掌管滚动。默认外观不变；`EditorScrollbarStyle::hidden()` 不绘制、不拦截指针，也不占布局宽度。滚轮、键盘、大纲、双栏同步仍工作。只适用于编辑器的叠加式滚动条，不改变 Reader／Windows SDK 的系统滚动条。
 - **接口范围**：编辑、工具栏配置和观察 API 是 Rust，Windows 示例已连接 Win32 原生菜单、系统光标、剪贴板、输入法和 UI Automation。Android、HarmonyOS、Apple 的编辑宿主和其它语言的编辑桥接还未交付。共享大纲另由现有 Rust Reader API 和 Windows Reader C SDK 提供。

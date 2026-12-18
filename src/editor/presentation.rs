@@ -86,6 +86,7 @@ mod tests {
         let mut theme = Theme::dark();
         theme.body.size = 18.;
         theme.body.line = 27.;
+        theme.body_weight = 525;
         theme.heading[0].size = 31.;
         theme.wrap = false;
         theme.link.underline = false;
@@ -126,6 +127,7 @@ mod tests {
         appearance.source_theme_override = Some(explicit_source);
         assert_eq!(appearance.source_theme().body.size, 23.);
         assert_eq!(appearance.rendered_theme.body.size, 18.);
+        assert_eq!(appearance.rendered_theme.body_weight, 525);
         assert_ne!(appearance.rendered_theme.ink, Color::GREEN);
     }
 
