@@ -41,11 +41,10 @@ cargo run --locked --release --example reader -- examples/markdown-preview.md
 
 [预览文档](examples/markdown-preview.md)包含中英文、Emoji、表格、图片和代码块。Linux 示例需要 X11 或 XWayland；构建选项和平台限制见[使用与集成指南](docs/reader-guide.md)。
 
-如需嵌入 Rust 应用，在宿主的 `Cargo.toml` 中引用本地源码：
+在 Rust 应用中接入 [JadeMarkdown](https://crates.io/crates/jade-markdown)：
 
-```toml
-[dependencies]
-jade-markdown = { path = "../JadeMarkdown" }
+```sh
+cargo add jade-markdown
 ```
 
 ```rust
@@ -58,7 +57,7 @@ let layout = renderer.layout_reader(&document, None, 680.0, &theme);
 // 把 layout 绘制到宿主画布，并将输入交给渲染器处理。
 ```
 
-目前从源码集成，尚未发布到 crates.io。Windows C/C++、Android、HarmonyOS 和 Apple 的接入方法见[开发者 SDK 指南](docs/developer-sdk.md)。HarmonyOS 示例可在 DevEco Studio 中打开 [examples/harmony](examples/harmony/README.md)。
+Windows C/C++、Android、HarmonyOS 和 Apple 的接入方法见[开发者 SDK 指南](docs/developer-sdk.md)。HarmonyOS 示例可在 DevEco Studio 中打开 [examples/harmony](examples/harmony/README.md)。
 
 ## 平台验证
 

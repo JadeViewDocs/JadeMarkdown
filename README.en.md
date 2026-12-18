@@ -40,11 +40,10 @@ cargo run --locked --release --example reader -- examples/markdown-preview.md
 
 The [preview document](examples/markdown-preview.md) includes Chinese and English text, emoji, tables, images, and code blocks. The Linux example requires X11 or XWayland. See the [Reader & Integration Guide](docs/reader-guide.md) for build options and platform limitations.
 
-To embed the library in a Rust app, add a local source dependency to the host's `Cargo.toml`:
+Add [JadeMarkdown](https://crates.io/crates/jade-markdown) to your Rust app:
 
-```toml
-[dependencies]
-jade-markdown = { path = "../JadeMarkdown" }
+```sh
+cargo add jade-markdown
 ```
 
 ```rust
@@ -57,7 +56,7 @@ let layout = renderer.layout_reader(&document, None, 680.0, &theme);
 // Draw the layout on the host canvas and pass input to the renderer.
 ```
 
-JadeMarkdown is currently integrated from source and is not published on crates.io. For Windows C/C++, Android, HarmonyOS, and Apple integration, see the [Developer SDK Guide](docs/developer-sdk.md). To try the HarmonyOS demo, open [examples/harmony](examples/harmony/README.md) in DevEco Studio.
+For Windows C/C++, Android, HarmonyOS, and Apple integration, see the [Developer SDK Guide](docs/developer-sdk.md). To try the HarmonyOS demo, open [examples/harmony](examples/harmony/README.md) in DevEco Studio.
 
 ## Platform Verification
 
