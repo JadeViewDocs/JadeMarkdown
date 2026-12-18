@@ -103,6 +103,7 @@ struct App {
     proxy: EventLoopProxy<Wake>,
     hwnd: isize,
     file: Option<PathBuf>,
+    file_snapshot: Option<files::FileVersion>,
     editor: Editor,
     renderer: Renderer,
     page: Option<Page<VisualDocument>>,
@@ -145,8 +146,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     if editor.source().contains('\0') {
         return Err("The editor cannot open files containing NUL.".into());
     }
+    let file_snapshot = file
+        .as_ref()
+        .map(|_| files::FileVersion::from_bytes(editor.source().as_bytes()))
+        .transpose()?;
     let event_loop = EventLoop::<Wake>::with_user_event().build()?;
     let mut app = App::new(editor, file, event_loop.create_proxy());
+    app.file_snapshot = file_snapshot;
     event_loop.run_app(&mut app)?;
     if let Some(error) = app.error {
         return Err(error.into());
@@ -186,6 +192,7 @@ impl App {
             proxy,
             hwnd: 0,
             file,
+            file_snapshot: None,
             editor,
             renderer: Renderer::default(),
             page: None,
@@ -414,12 +421,15 @@ impl App {
         let Some(path) = files::open_dialog() else {
             return;
         };
-        let loaded = fs::read(&path)
-            .map_err(|e| e.to_string())
-            .and_then(|bytes| Editor::from_utf8(bytes).map_err(|e| e.to_string()));
+        let loaded = fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| {
+            let version = files::FileVersion::from_bytes(&bytes).map_err(|e| e.to_string())?;
+            let editor = Editor::from_utf8(bytes).map_err(|e| e.to_string())?;
+            Ok((editor, version))
+        });
         match loaded {
-            Ok(editor) if !editor.source().contains('\0') => {
+            Ok((editor, version)) if !editor.source().contains('\0') => {
                 self.file = Some(path);
+                self.file_snapshot = Some(version);
                 self.editor = editor;
                 #[cfg(feature = "editor-toolbar")]
                 self.format_buttons.set(None);
@@ -441,19 +451,34 @@ impl App {
         if self.mode == Mode::ReadOnly || self.preedit.is_some() {
             return;
         }
+        if !choose && self.file.is_some() && !self.editor.is_dirty() {
+            return;
+        }
         let selected = if choose || self.file.is_none() {
             files::save_dialog(self.file.as_deref())
         } else {
             self.file.clone()
         };
         if let Some(path) = selected {
-            match files::save(&path, self.editor.source()) {
-                Ok(()) => {
-                    if self.file.as_deref() != Some(path.as_path()) {
+            let same_file = self.file.as_deref() == Some(path.as_path());
+            let expected = if same_file {
+                let Some(version) = self.file_snapshot else {
+                    self.notice = "无法确认原文件版本。请另存为其他文件。".into();
+                    self.redraw();
+                    return;
+                };
+                Some(version)
+            } else {
+                None
+            };
+            match files::save_checked(&path, self.editor.source(), expected) {
+                Ok(version) => {
+                    if !same_file {
                         self.page = None;
                         self.displayed = None;
                         self.file = Some(path);
                     }
+                    self.file_snapshot = Some(version);
                     self.editor.mark_saved();
                     self.notice = "Saved.".into();
                     self.update_title();
