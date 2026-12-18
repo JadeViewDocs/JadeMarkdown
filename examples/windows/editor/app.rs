@@ -5,10 +5,10 @@ use super::{
 };
 use jade_markdown::{
     accessibility::windows::Request,
-    editor::{Editor, Selection, SourceDocument, VisualDocument},
+    editor::{Editor, EditorPresentation, Selection, SourceDocument, VisualDocument},
     platform::windows::caret::NativeCaret,
     skia::{Font, FontMgr, FontStyle},
-    Renderer, TextPosition,
+    ParseOptions, Renderer, TextPosition, Theme,
 };
 use std::{error::Error, fs, path::PathBuf, sync::Arc};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -30,6 +30,8 @@ mod accessibility;
 mod frame;
 #[path = "input.rs"]
 mod input;
+#[path = "render_actions.rs"]
+mod render_actions;
 #[path = "split_scroll.rs"]
 mod split_scroll;
 #[path = "view_menu.rs"]
@@ -79,6 +81,7 @@ struct App {
     file_snapshot: Option<files::FileVersion>,
     editor: Editor,
     renderer: Renderer,
+    presentation: EditorPresentation,
     page: Option<Page<VisualDocument>>,
     source_page: Option<Page<SourceDocument>>,
     displayed: Option<Presented>,
@@ -109,6 +112,10 @@ struct App {
     preview_selection: Option<(TextPosition, TextPosition)>,
     blocked: Option<usize>,
     preedit: Option<String>,
+    render_press: Option<render_actions::PressedRenderAction>,
+    copy_hover: Option<usize>,
+    #[cfg(test)]
+    render_evidence: Vec<jade_markdown::Event>,
     font: Font,
     notice: String,
     error: Option<String>,
@@ -161,6 +168,26 @@ pub fn fatal(message: &str) {
 
 impl App {
     fn new(editor: Editor, file: Option<PathBuf>, proxy: EventLoopProxy<Wake>) -> Self {
+        // The host can supply the very same configured Renderer and reader Theme.
+        let mut theme = Theme::light();
+        theme.code_title.enabled = true;
+        theme.code_copy.enabled = true;
+        Self::with_rendering(
+            editor,
+            file,
+            proxy,
+            Renderer::default(),
+            EditorPresentation::new(theme, ParseOptions::default()),
+        )
+    }
+
+    fn with_rendering(
+        editor: Editor,
+        file: Option<PathBuf>,
+        proxy: EventLoopProxy<Wake>,
+        renderer: Renderer,
+        presentation: EditorPresentation,
+    ) -> Self {
         Self {
             accessibility: None,
             native_caret: None,
@@ -171,7 +198,8 @@ impl App {
             file,
             file_snapshot: None,
             editor,
-            renderer: Renderer::default(),
+            renderer,
+            presentation,
             page: None,
             source_page: None,
             displayed: None,
@@ -201,6 +229,10 @@ impl App {
             preview_selection: None,
             blocked: None,
             preedit: None,
+            render_press: None,
+            copy_hover: None,
+            #[cfg(test)]
+            render_evidence: Vec::new(),
             font: ui_font(),
             notice: String::new(),
             error: None,
@@ -343,7 +375,7 @@ impl App {
             {
                 &page.projection
             } else {
-                fresh = VisualDocument::new(&self.editor, Default::default());
+                fresh = self.presentation.visual_document(&self.editor);
                 &fresh
             };
             let resolve = |at| {
@@ -378,6 +410,7 @@ impl App {
         }
         self.displayed = None;
         self.drag = None;
+        self.render_press = None;
         self.drag_after_scroll = false;
         self.divider_drag = None;
         self.scroll_drag = None;

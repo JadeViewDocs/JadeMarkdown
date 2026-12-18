@@ -644,9 +644,11 @@ pub fn text_style(theme: &Theme, size: Type, face: Face) -> TextStyle {
     } else {
         skia_safe::font_style::Slant::Upright
     };
+    if !families.is_empty() {
+        style.set_font_families(families);
+    }
     style
         .set_color(theme.ink)
-        .set_font_families(families)
         .set_font_style(FontStyle::new(
             weight,
             skia_safe::font_style::Width::NORMAL,

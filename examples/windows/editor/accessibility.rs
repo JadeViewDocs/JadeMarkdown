@@ -202,7 +202,7 @@ impl App {
                     document,
                     theme: &page.theme,
                     first_block: 0,
-                    copy_font: None,
+                    copy_font: Some(&self.font),
                     projection: project(viewport.area, self.rich_scroll, layout.content_bottom()),
                 },
                 document,
@@ -421,7 +421,10 @@ impl App {
                 }
                 self.redraw();
             }
-            Effect::Execute(_, _) => {} // no link open or Copy event without a real host control
+            Effect::Execute(id, action) if pane != Pane::Source => {
+                self.activate_render_semantics(id, action)
+            }
+            Effect::Execute(_, _) => {}
         }
     }
 }

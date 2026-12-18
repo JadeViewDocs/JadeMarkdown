@@ -16,6 +16,7 @@ use winit::{
 fn native_entry_uses_one_renderer_for_source_preview_and_visual() {
     let original = "\u{feff}# 本机验证\r\n\r\n普通😀 **粗体**。\n\n|a|b|\n|-|-|\n|1|2|  \n\n"
         .to_owned()
+        + "[测试链接](https://example.com/jade-editor)\n\n```rust\nlet value = 42;\n```\n\n"
         + &"前置内容，用来把同步夹具放到下一屏。\n\n".repeat(28)
         + "## 滚动同步标题\n\n"
         + &"长行在左右不同宽度时独立折行，仍用原始文本定位。".repeat(50)
@@ -146,6 +147,35 @@ fn wheel(root: &mut App, el: &ActiveEventLoop, pane: Target, wanted: f32) {
 
 fn source_line(root: &App, raw: usize) -> Rect {
     App::source_caret(root.source_page.as_ref().unwrap(), raw).unwrap()
+}
+
+fn preview_commands(root: &mut App, el: &ActiveEventLoop) {
+    use jade_markdown::Event;
+    let v = root.viewport().unwrap();
+    let page = root.page.as_ref().unwrap();
+    let layout = page.layout().unwrap();
+    let code = layout.code_blocks(0. ..v.area.height()).next().unwrap();
+    let button = page
+        .theme
+        .code_copy
+        .bounds(code.bounds, &root.font)
+        .unwrap()
+        .with_offset((v.area.left, v.area.top - root.rich_scroll));
+    let matched = &layout.find("测试链接")[0];
+    let link =
+        layout.match_rects(matched)[0].with_offset((v.area.left, v.area.top - root.rich_scroll));
+    let baseline = root.editor.source().to_owned();
+    let previous = root.active;
+    click(root, el, button.center_x(), button.center_y());
+    assert!(
+        matches!(root.render_evidence.last(), Some(Event::CodeCopy { text, .. }) if text == "let value = 42;\n")
+    );
+    click(root, el, link.center_x(), link.center_y());
+    assert!(
+        matches!(root.render_evidence.last(), Some(Event::LinkClick { url, .. }) if url == "https://example.com/jade-editor")
+    );
+    assert_eq!(root.editor.source(), baseline);
+    root.set_active(previous);
 }
 
 fn synchronized_scroll(root: &mut App, el: &ActiveEventLoop) {
@@ -484,6 +514,7 @@ impl ApplicationHandler<Wake> for Test {
         assert!(root.rich_scroll > 50. && root.source_scroll > 50.);
         assert!(root.scroll_sync.is_none());
         synchronized_scroll(root, el);
+        preview_commands(root, el);
 
         // Source and preview selection copy different projections, while the preview cannot mutate.
         let s = Selection {

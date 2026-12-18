@@ -325,14 +325,21 @@ impl<'a> RunWriter<'a> {
                     Candidate::System => {}
                 }
             }
-            if options.is_empty() && run.choice.emoji {
-                if let Some(name) = self.system_family(base, &run) {
+            if families.is_empty() && (run.choice.emoji
+                || options.iter().any(|option| matches!(option, Candidate::System)))
+            {
+                if let Some(name) = self.system_family(base, &run).filter(|name| !name.is_empty()) {
                     families.push(name);
                 }
             }
-            style.set_font_families(&families);
+            // A lone SystemDefault or unavailable Emoji fallback can produce
+            // zero named families. Skia's ABI must not receive that empty
+            // vector; retaining the base style still uses the font manager.
+            if !families.is_empty() {
+                style.set_font_families(&families);
+            }
         } else if run.choice.body_in_code {
-            if let Some(body) = self.body {
+            if let Some(body) = self.body.filter(|body| !body.is_empty()) {
                 style.set_font_families(body);
             }
         }

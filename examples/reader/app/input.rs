@@ -545,43 +545,7 @@ fn click_settings() -> (std::time::Duration, f64, f64) {
     )
 }
 
-pub(super) fn open_http(url: &str) -> Result<(), &'static str> {
-    let url = url.trim();
-    if !(url.starts_with("https://") || url.starts_with("http://"))
-        || url.chars().any(|c| c.is_control())
-    {
-        return Err("Only HTTP and HTTPS links are opened");
-    }
-    let verb: Vec<_> = "open".encode_utf16().chain([0]).collect();
-    let url: Vec<_> = url.encode_utf16().chain([0]).collect();
-    #[link(name = "shell32")]
-    unsafe extern "system" {
-        fn ShellExecuteW(
-            hwnd: isize,
-            verb: *const u16,
-            file: *const u16,
-            params: *const u16,
-            dir: *const u16,
-            show: i32,
-        ) -> isize;
-    }
-    // SAFETY: NUL terminated, HTTP(S) only, no shell command or arguments; called on intentional click.
-    let ok = unsafe {
-        ShellExecuteW(
-            0,
-            verb.as_ptr(),
-            url.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            1,
-        )
-    };
-    if ok > 32 {
-        Ok(())
-    } else {
-        Err("The browser could not open this link")
-    }
-}
+pub(super) use jade_markdown::platform::windows::shell::open_http;
 
 #[cfg(test)]
 mod tests {

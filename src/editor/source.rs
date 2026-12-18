@@ -19,7 +19,22 @@ pub struct SourceDocument {
 
 impl SourceDocument {
     pub fn new(editor: &Editor) -> Self {
-        let source = editor.source();
+        Self::literal(
+            editor.source(),
+            editor.editable_start(),
+            editor.revision(),
+            Face::default(),
+            false,
+        )
+    }
+
+    pub(super) fn literal(
+        source: &str,
+        base: usize,
+        revision: u64,
+        face: Face,
+        strike: bool,
+    ) -> Self {
         let mut lines = Vec::new();
         let mut nodes = Vec::new();
         let mut push = |range: Range<usize>| {
@@ -34,10 +49,10 @@ impl SourceDocument {
                 Block {
                     runs: vec![Run {
                         text: text.to_owned(),
-                        face: Face::default(),
+                        face,
                         link: None,
                         link_start: false,
-                        strike: false,
+                        strike,
                     }],
                     ..Block::default()
                 }
@@ -45,7 +60,6 @@ impl SourceDocument {
             ));
             lines.push(range);
         };
-        let base = editor.editable_start();
         let mut start = base;
         for (i, ending) in source[base..].match_indices(['\r', '\n']) {
             let i = base + i;
@@ -61,7 +75,7 @@ impl SourceDocument {
         }
         push(start..source.len());
         Self {
-            revision: editor.revision(),
+            revision,
             reader: Arc::new(ReaderDocument {
                 nodes,
                 options: ParseOptions { html: false },

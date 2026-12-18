@@ -2,6 +2,7 @@
 mod commands;
 mod events;
 mod offsets;
+mod presentation;
 mod projection;
 mod scroll;
 mod source;
@@ -15,6 +16,7 @@ pub use offsets::{
     byte_to_utf16, normalized_diff, normalized_source, source_to_view, utf16_to_byte,
     view_to_source,
 };
+pub use presentation::EditorPresentation;
 pub use projection::{Format, VisualDocument, VisualPosition};
 pub use scroll::{synchronized_edge, ScrollAnchor, ScrollSpan};
 pub use source::SourceDocument;

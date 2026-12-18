@@ -4,7 +4,7 @@ use super::{
     utf16_to_byte, EditError, Editor, Selection,
 };
 use crate::{
-    core::{blocks::ReaderBlock, Kind},
+    core::{blocks::ReaderBlock, Face, Kind},
     ParseOptions, ReaderDocument, TextPosition,
 };
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
@@ -246,6 +246,33 @@ impl VisualDocument {
                 .iter()
                 .find_map(|b| b.map.as_ref()?.pieces.first().map(|p| p.raw.start))
         }
+    }
+
+    pub(super) fn composition_style(&self, source: usize) -> Option<(Face, bool, Option<u8>)> {
+        let block = self.block_at_source(source)?;
+        let info = self.blocks.get(block)?;
+        let map = info.map.as_ref()?;
+        let display = map.display_at(source)?;
+        let ReaderBlock::Basic(parsed) = self.doc.nodes.get(block)? else {
+            return None;
+        };
+        let neighbor = display.min(map.text.len().saturating_sub(1));
+        let (_, style) = parsed.styled_spans(neighbor).next()?;
+        let mut face = style.face;
+        let heading = match &parsed.kind {
+            Kind::Heading(heading) => Some(heading.level),
+            _ => None,
+        };
+        // A caret just before a closing delimiter inherits the inner style
+        // even if the next displayed run begins at the same shaped position.
+        face.bold = heading.is_some()
+            || map.marks.iter().any(|mark| {
+                mark.kind == Format::Bold && (mark.inner.start..=mark.inner.end).contains(&source)
+            });
+        face.italic = map.marks.iter().any(|mark| {
+            mark.kind == Format::Italic && (mark.inner.start..=mark.inner.end).contains(&source)
+        });
+        Some((face, style.strike, heading))
     }
 
     /// A display caret on a formatting edge can use either adjacent source boundary.

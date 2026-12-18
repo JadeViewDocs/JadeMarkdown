@@ -131,6 +131,11 @@ impl App {
         } else {
             self.update_drag();
         }
+        let copy_hover = self.code_copy_hit().map(|code| code.index);
+        if self.copy_hover != copy_hover {
+            self.copy_hover = copy_hover;
+            self.redraw();
+        }
         self.update_cursor();
     }
 
@@ -149,6 +154,8 @@ impl App {
                 })
             {
                 CursorIcon::Default
+            } else if self.code_copy_hit().is_some() || self.preview_link_hover() {
+                CursorIcon::Pointer
             } else if self.viewport().and_then(|v| self.area_at(v)).is_some() {
                 CursorIcon::Text
             } else {
@@ -163,13 +170,18 @@ impl App {
         self.drag_after_scroll = false;
         self.divider_drag = None;
         self.scroll_drag = None;
+        self.render_press = None;
         self.pressed_button = None;
         self.update_cursor();
     }
 
     pub(super) fn release(&mut self) {
         let pressed = self.pressed_button.take();
+        let render_handled = self.finish_render_action();
         self.end_drag();
+        if render_handled {
+            return;
+        }
         if pressed.is_some() {
             self.redraw();
         }
@@ -213,6 +225,9 @@ impl App {
         self.set_active(target);
         self.focus_accessible_document();
         self.reveal = None;
+        if target == Target::Rich && self.press_render_action() {
+            return;
+        }
         if let Some(hit) = self.hit(target) {
             if self.mode.rich_read_only() && target == Target::Rich {
                 self.preview_selection = Some((hit, hit));
@@ -394,7 +409,7 @@ impl App {
         {
             &current.projection
         } else {
-            fresh = VisualDocument::new(&self.editor, Default::default());
+            fresh = self.presentation.visual_document(&self.editor);
             &fresh
         };
         let result = action(p, &mut self.editor);

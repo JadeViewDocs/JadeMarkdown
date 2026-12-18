@@ -275,6 +275,7 @@ pub struct Pane<'a> {
     pub theme: &'a Theme,
     pub scroll: f32,
     pub scrollbar: Option<Scrollbar>,
+    pub code_toolbar: Option<(&'a Font, [f32; 2], Option<usize>)>,
     pub selection: Option<(TextPosition, TextPosition)>,
     pub preedit: Option<([f32; 2], &'a Layout, f32)>,
 }
@@ -288,16 +289,6 @@ pub struct PaintFrame<'a> {
     pub status: &'a str,
     pub toolbar: ToolbarState,
     pub font: &'a Font,
-}
-
-pub fn source_theme() -> Theme {
-    let mut theme = Theme::light();
-    theme.margin = 14.;
-    theme.paragraph_gap = 0.;
-    theme.fonts.body = theme.fonts.code.clone();
-    theme.body.line = 22.;
-    theme.code_toolbar_enabled = false;
-    theme
 }
 
 pub fn solid(color: Color) -> Paint {
@@ -427,10 +418,14 @@ fn paint_pane(c: &Canvas, pane: &Pane<'_>, blue: Color) {
     let view = pane.area;
     c.save();
     c.clip_rect(view, None, false);
+    c.draw_rect(view, &solid(pane.theme.background));
     c.translate((view.left, view.top - pane.scroll));
     let visible = pane.scroll..pane.scroll + view.height();
     if let Some(layout) = pane.layout {
         layout.paint_overlays(c, visible.clone(), pane.theme, &[]);
+        if let Some((font, pointer, pressed)) = pane.code_toolbar {
+            layout.paint_code_copy(c, visible.clone(), pointer, pressed, pane.theme, font);
+        }
         if let Some((a, b)) = pane.selection.filter(|(a, b)| a != b) {
             layout.paint_selection(c, a, b, visible, pane.theme.selection);
         }

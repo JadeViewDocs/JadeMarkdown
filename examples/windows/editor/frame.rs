@@ -4,9 +4,9 @@ use super::{
     App, Mode, Presented, Target,
 };
 use jade_markdown::{
-    editor::{Editor, Selection, SourceDocument, VisualDocument, VisualPosition},
+    editor::{Selection, SourceDocument, VisualPosition},
     skia::Rect,
-    Layout, Renderer, TextPosition, Theme,
+    Layout, Renderer, TextPosition,
 };
 use winit::dpi::{LogicalPosition, LogicalSize};
 pub(super) fn positions(
@@ -56,7 +56,7 @@ impl App {
                 .take()
                 .filter(|p| p.projection.revision() == revision)
                 .map(|p| p.projection)
-                .unwrap_or_else(|| VisualDocument::new(&self.editor, Default::default()));
+                .unwrap_or_else(|| self.presentation.visual_document(&self.editor));
             let document = projection.reader().clone();
             self.page = Some(Page::new(
                 projection,
@@ -65,7 +65,7 @@ impl App {
                 root,
                 viewport.area.width(),
                 self.generation,
-                Theme::light(),
+                self.presentation.rendered_theme.clone(),
             ));
         }
         if let Some(area) = viewport.source {
@@ -89,7 +89,7 @@ impl App {
                     None,
                     area.width(),
                     self.generation,
-                    view::source_theme(),
+                    self.presentation.source_theme(),
                 ));
             }
         } else {
@@ -128,7 +128,12 @@ impl App {
                 .then(|| {
                     let bottom = (page.layout().map_or(0., Layout::content_bottom) + 18.)
                         .max(page.theme.body.line + 4.);
-                    Rect::from_ltrb(16., bottom - page.theme.body.line, 16., bottom)
+                    Rect::from_ltrb(
+                        page.theme.margin,
+                        bottom - page.theme.body.line,
+                        page.theme.margin,
+                        bottom,
+                    )
                 })
             })
     }
@@ -223,9 +228,10 @@ impl App {
                 (v.area, caret_rich?)
             };
             let x = line.left;
-            let composition = SourceDocument::new(&Editor::new(text.clone()));
-            let mut theme = view::source_theme();
-            theme.margin = 0.;
+            let visual = (!source_active)
+                .then(|| page.map(|p| (&p.projection, selection.focus)))
+                .flatten();
+            let (composition, theme) = self.presentation.preedit(text, visual, source_active);
             let layout = self.renderer.layout_reader(
                 composition.reader(),
                 None,
@@ -260,12 +266,18 @@ impl App {
                 Mode::Visual => "可视化    Ctrl+B 加粗   Ctrl+I 斜体",
             }
         };
+        let pressed_copy = self.render_copy_pressed();
         let rich = page.map(|page| Pane {
             area: v.area,
             layout: page.layout(),
             theme: &page.theme,
             scroll: self.rich_scroll,
             scrollbar: rich_bar,
+            code_toolbar: Some((
+                &self.font,
+                view::document_point(v.area, self.pointer, self.rich_scroll).unwrap_or([-1., -1.]),
+                pressed_copy,
+            )),
             selection: selected_rich,
             preedit: (!source_active)
                 .then_some(marked.as_ref())
@@ -278,6 +290,7 @@ impl App {
             theme: &p.theme,
             scroll: self.source_scroll,
             scrollbar: source_bar,
+            code_toolbar: None,
             selection: positions(selection, |at| p.projection.position_at(at)),
             preedit: source_active
                 .then_some(marked.as_ref())
