@@ -349,7 +349,8 @@ impl VisualDocument {
 
     pub fn accepts_text(&self, editor: &Editor) -> bool {
         let range = editor.selection().range();
-        self.check(editor).is_ok()
+        !editor.is_read_only()
+            && self.check(editor).is_ok()
             && (self.safe_span(&range).is_some() || self.blank_tail(editor.source(), &range))
     }
 
@@ -373,6 +374,9 @@ impl VisualDocument {
     }
 
     pub fn insert(&self, editor: &mut Editor, input: &str) -> Result<bool, EditError> {
+        if editor.is_read_only() {
+            return Err(EditError::ReadOnly);
+        }
         self.check(editor)?;
         let range = editor.selection().range();
         if !self.accepts_text(editor) || input.contains('\0') {
@@ -404,6 +408,9 @@ impl VisualDocument {
     }
 
     pub fn delete(&self, editor: &mut Editor, forward: bool) -> Result<bool, EditError> {
+        if editor.is_read_only() {
+            return Err(EditError::ReadOnly);
+        }
         self.check(editor)?;
         let select = editor.selection();
         let mut range = select.range();

@@ -5,7 +5,9 @@ use super::{
 };
 use jade_markdown::{
     accessibility::windows::Request,
-    editor::{Editor, EditorPresentation, Selection, SourceDocument, VisualDocument},
+    editor::{
+        Editor, EditorPresentation, EditorViewUpdates, Selection, SourceDocument, VisualDocument,
+    },
     platform::windows::caret::NativeCaret,
     skia::{Font, FontMgr, FontStyle},
     ParseOptions, Renderer, TextPosition, Theme,
@@ -30,6 +32,8 @@ mod accessibility;
 mod frame;
 #[path = "input.rs"]
 mod input;
+#[path = "outline.rs"]
+mod outline;
 #[path = "render_actions.rs"]
 mod render_actions;
 #[path = "split_scroll.rs"]
@@ -82,11 +86,15 @@ struct App {
     editor: Editor,
     renderer: Renderer,
     presentation: EditorPresentation,
-    page: Option<Page<VisualDocument>>,
+    page: Option<Page<Arc<VisualDocument>>>,
+    outline: Option<outline::OutlineSnapshot>,
+    outline_jump: Option<outline::HeadingJump>,
+    document_serial: u64,
     source_page: Option<Page<SourceDocument>>,
     displayed: Option<Presented>,
     generation: u64,
     mode: Mode,
+    view_updates: EditorViewUpdates,
     active: Target,
     // Restore a caret inside source-only syntax if a mode round trip did not edit or move it.
     mode_anchor: Option<(u64, Selection, Selection)>,
@@ -96,10 +104,16 @@ struct App {
     pointer: [f32; 2],
     mods: ModifiersState,
     drag: Option<Drag>,
-    pressed_button: Option<view::Button>,
-    toolbar_hover: Option<view::Button>,
-    toolbar_focus: Option<view::Button>,
-    open_menu: Option<view::Button>,
+    pressed_button: Option<view::ControlId>,
+    toolbar_hover: Option<view::ControlId>,
+    toolbar_focus: Option<view::ControlId>,
+    open_menu: Option<view::ControlId>,
+    #[cfg(feature = "editor-toolbar")]
+    toolbar_config: jade_markdown::editor::toolbar::ToolbarConfig,
+    #[cfg(not(feature = "editor-toolbar"))]
+    shell_toolbar: bool,
+    #[cfg(all(test, feature = "editor-toolbar"))]
+    custom_dispatch: Vec<jade_markdown::editor::toolbar::CustomButtonId>,
     #[cfg(feature = "editor-toolbar")]
     format_buttons: std::cell::Cell<Option<(input::FormatStamp, input::FormatButtons)>>,
     drag_after_scroll: bool,
@@ -122,7 +136,21 @@ struct App {
 }
 
 pub fn run() -> Result<(), Box<dyn Error>> {
-    let file = std::env::args_os().nth(1).map(PathBuf::from);
+    let mut hide_toolbar = false;
+    let file = std::env::args_os()
+        .skip(1)
+        .filter(|arg| {
+            if arg == "--no-toolbar" {
+                hide_toolbar = true;
+                false
+            } else {
+                true
+            }
+        })
+        .map(PathBuf::from)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .next();
     let editor = match &file {
         Some(path) => Editor::from_utf8(fs::read(path)?)?,
         None => Editor::new(SAMPLE.into()),
@@ -137,6 +165,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let event_loop = EventLoop::<Wake>::with_user_event().build()?;
     let mut app = App::new(editor, file, event_loop.create_proxy());
     app.file_snapshot = file_snapshot;
+    if hide_toolbar {
+        #[cfg(feature = "editor-toolbar")]
+        app.set_toolbar_config(jade_markdown::editor::toolbar::ToolbarConfig::new(
+            Vec::new(),
+        )?);
+        #[cfg(not(feature = "editor-toolbar"))]
+        {
+            app.shell_toolbar = false;
+        }
+    }
     event_loop.run_app(&mut app)?;
     if let Some(error) = app.error {
         return Err(error.into());
@@ -201,10 +239,14 @@ impl App {
             renderer,
             presentation,
             page: None,
+            outline: None,
+            outline_jump: None,
+            document_serial: 0,
             source_page: None,
             displayed: None,
             generation: 0,
             mode: Mode::Split,
+            view_updates: EditorViewUpdates::default(),
             active: Target::Source,
             mode_anchor: None,
             rich_scroll: 0.,
@@ -217,6 +259,12 @@ impl App {
             toolbar_hover: None,
             toolbar_focus: None,
             open_menu: None,
+            #[cfg(feature = "editor-toolbar")]
+            toolbar_config: Default::default(),
+            #[cfg(not(feature = "editor-toolbar"))]
+            shell_toolbar: true,
+            #[cfg(all(test, feature = "editor-toolbar"))]
+            custom_dispatch: Vec::new(),
             #[cfg(feature = "editor-toolbar")]
             format_buttons: std::cell::Cell::new(None),
             drag_after_scroll: false,
@@ -276,6 +324,7 @@ impl App {
             s.height,
             window.scale_factor() as f32,
             self.split_ratio,
+            self.toolbar_height(),
         ))
     }
 
@@ -317,17 +366,72 @@ impl App {
         }
     }
 
-    fn editing_source(&self) -> bool {
+    fn source_focused(&self) -> bool {
         self.mode.has_source() && self.active == Target::Source
     }
 
+    fn editing_source(&self) -> bool {
+        !self.editor.is_read_only() && self.source_focused()
+    }
+
+    fn rendered_read_only(&self) -> bool {
+        self.editor.is_read_only() || self.mode.rich_read_only()
+    }
+
     fn editable(&self) -> bool {
-        self.editing_source() || (self.mode == Mode::Visual && self.blocked.is_none())
+        !self.editor.is_read_only()
+            && (self.source_focused() || (self.mode == Mode::Visual && self.blocked.is_none()))
+    }
+
+    fn set_read_only(&mut self, value: bool) {
+        if self.editor.is_read_only() == value {
+            return;
+        }
+        self.editor.set_read_only(value);
+        // Uncommitted composition is not part of the saved document.
+        self.preedit = None;
+        self.clear_caret();
+        if let Some(w) = &self.window {
+            w.set_ime_allowed(self.editable() && self.toolbar_focus.is_none());
+        }
+        self.update_title();
+        self.redraw();
+    }
+
+    fn toolbar_height(&self) -> f32 {
+        #[cfg(feature = "editor-toolbar")]
+        return self.toolbar_config.height();
+        #[cfg(not(feature = "editor-toolbar"))]
+        if self.shell_toolbar {
+            46.
+        } else {
+            0.
+        }
+    }
+
+    #[cfg(feature = "editor-toolbar")]
+    pub(super) fn set_toolbar_config(
+        &mut self,
+        config: jade_markdown::editor::toolbar::ToolbarConfig,
+    ) {
+        self.prepare_scroll_reflow();
+        self.set_toolbar_focus(None);
+        self.toolbar_hover = None;
+        self.pressed_button = None;
+        self.open_menu = None;
+        self.toolbar_config = config;
+        if let Some(bridge) = &mut self.accessibility {
+            bridge.invalidate_toolbar();
+        }
+        self.displayed = None;
+        self.redraw();
     }
 
     fn changed(&mut self) {
         self.reveal = self.editable().then_some(self.editor.selection().focus);
         self.preview_selection = None;
+        self.outline = None;
+        self.outline_jump = None;
         self.displayed = None;
         self.blocked = None;
         self.notice.clear();
@@ -367,17 +471,7 @@ impl App {
             self.set_active(Target::Source);
         } else if mode == Mode::Visual {
             let original = self.editor.selection();
-            let fresh;
-            let projection = if let Some(page) = self
-                .page
-                .as_ref()
-                .filter(|p| p.projection.revision() == self.editor.revision())
-            {
-                &page.projection
-            } else {
-                fresh = self.presentation.visual_document(&self.editor);
-                &fresh
-            };
+            let projection = self.ensure_visual_projection();
             let resolve = |at| {
                 projection
                     .position_at(at)
@@ -415,6 +509,7 @@ impl App {
         self.divider_drag = None;
         self.scroll_drag = None;
         self.scroll_to_end = None;
+        self.outline_jump = None;
         self.scroll_sync = viewport_anchor.map(|point| split_scroll::ScrollSync::Reflow {
             revision: self.editor.revision(),
             point,
@@ -463,10 +558,14 @@ impl App {
                 Ok((editor, version))
             });
         match loaded {
-            Ok((editor, version)) if !editor.source().contains('\0') => {
+            Ok((mut editor, version)) if !editor.source().contains('\0') => {
+                editor.set_read_only(self.editor.is_read_only());
                 self.file = Some(path);
                 self.file_snapshot = Some(version);
                 self.editor = editor;
+                self.document_serial = self.document_serial.wrapping_add(1);
+                self.outline = None;
+                self.outline_jump = None;
                 #[cfg(feature = "editor-toolbar")]
                 self.format_buttons.set(None);
                 self.mode_anchor = None;
@@ -484,7 +583,7 @@ impl App {
     }
 
     fn save(&mut self, choose: bool) {
-        if self.mode == Mode::ReadOnly || self.preedit.is_some() {
+        if self.editor.is_read_only() || self.preedit.is_some() {
             return;
         }
         if !choose && self.file.is_some() && !self.editor.is_dirty() {

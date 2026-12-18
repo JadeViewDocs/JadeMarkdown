@@ -1,6 +1,6 @@
 //! Mount the platform menu for the shared editor controls.
 use super::{
-    view::{self, Button},
+    view::{self, Button, ControlId},
     App, Mode, UI_LANGUAGE,
 };
 use jade_markdown::platform::windows::editor_toolbar::{popup_menu, MenuItem};
@@ -9,7 +9,7 @@ use std::num::NonZeroIsize;
 impl App {
     fn popup_command(
         &mut self,
-        button: Button,
+        button: ControlId,
         bounds: jade_markdown::skia::Rect,
         items: &[MenuItem<'_>],
         radio: Option<usize>,
@@ -41,8 +41,17 @@ impl App {
     }
 
     pub(super) fn show_view_menu(&mut self) {
-        let state = self.toolbar_state();
+        if self.toolbar_height() == 0. {
+            return;
+        }
         let width = self.viewport().map_or(530., |v| v.width);
+        #[cfg(feature = "editor-toolbar")]
+        let Some(anchor) = self.configured_toolbar(width).view_anchor
+        else {
+            return;
+        };
+        #[cfg(not(feature = "editor-toolbar"))]
+        let anchor = view::view_menu_bounds(width, self.toolbar_state());
         let names =
             Mode::CHOICES.map(|mode| format!("{}\t{}", mode.label(UI_LANGUAGE), mode.shortcut()));
         let items = names.each_ref().map(|label| MenuItem {
@@ -50,12 +59,9 @@ impl App {
             enabled: true,
         });
         let checked = Mode::CHOICES.iter().position(|&mode| mode == self.mode);
-        if let Some(index) = self.popup_command(
-            Button::View,
-            view::view_menu_bounds(width, state),
-            &items,
-            checked,
-        ) {
+        if let Some(index) =
+            self.popup_command(view::builtin(Button::View), anchor, &items, checked)
+        {
             self.switch(Mode::CHOICES[index]);
         }
     }
@@ -65,36 +71,42 @@ impl App {
         let Some(v) = self.viewport() else {
             return;
         };
-        let state = self.toolbar_state();
-        let layout = jade_markdown::editor::toolbar::layout_toolbar(v.width, state);
+        let layout = self.configured_toolbar(v.width);
         let names: Vec<_> = layout
             .overflow
             .iter()
-            .map(|button| {
-                let (label, shortcut) = (button.label(UI_LANGUAGE), button.shortcut());
-                if shortcut.is_empty() {
-                    label.to_owned()
+            .map(|item| {
+                if item.shortcut.is_empty() {
+                    item.label.to_owned()
                 } else {
-                    format!("{label}\t{shortcut}")
+                    format!("{}\t{}", item.label, item.shortcut)
                 }
             })
             .collect();
+        let ids: Vec<_> = layout
+            .overflow
+            .iter()
+            .map(|item| (item.id, item.enabled))
+            .collect();
         let items: Vec<_> = names
             .iter()
-            .zip(&layout.overflow)
-            .map(|(label, &button)| MenuItem {
+            .zip(&ids)
+            .map(|(label, (_, enabled))| MenuItem {
                 label,
-                enabled: state.enabled(button),
+                enabled: *enabled,
             })
             .collect();
-        if !items.iter().any(|item| item.enabled) {
+        let overflow = view::builtin(Button::Overflow);
+        let Some(bounds) = layout
+            .items
+            .iter()
+            .find(|item| item.id == overflow && item.enabled)
+            .map(|item| item.bounds)
+        else {
             return;
-        }
-        let bounds = layout
-            .item(Button::Overflow)
-            .map_or(layout.view_anchor, |item| item.bounds);
-        if let Some(index) = self.popup_command(Button::Overflow, bounds, &items, None) {
-            self.button(layout.overflow[index]);
+        };
+        if let Some(index) = self.popup_command(overflow, bounds, &items, None) {
+            self.activate_control(ids[index].0);
         }
     }
 }

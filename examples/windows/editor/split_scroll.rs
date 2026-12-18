@@ -9,7 +9,7 @@ use jade_markdown::{
     },
     Layout,
 };
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 const GUIDE: f32 = 12.;
 
@@ -79,7 +79,7 @@ fn point_in_source(page: &Page<SourceDocument>, y: f32, text: &str) -> Option<Wa
     Some(Waypoint::Byte { at, inset: None })
 }
 
-fn point_in_rich(page: &Page<VisualDocument>, y: f32, text: &str) -> Option<Waypoint> {
+fn point_in_rich(page: &Page<Arc<VisualDocument>>, y: f32, text: &str) -> Option<Waypoint> {
     let layout = page.layout()?;
     let anchor = layout.viewport_anchor(y)?;
     let block = anchor.block();
@@ -114,7 +114,7 @@ fn source_y(page: &Page<SourceDocument>, at: usize, inset: Option<f32>) -> Optio
     Some(within(line.top..line.bottom, inset))
 }
 
-fn rich_y(page: &Page<VisualDocument>, at: usize, inset: Option<f32>) -> Option<f32> {
+fn rich_y(page: &Page<Arc<VisualDocument>>, at: usize, inset: Option<f32>) -> Option<f32> {
     let layout = page.layout()?;
     let block = page.projection.block_at_source(at)?;
     let origin = page.projection.source_range(block)?;

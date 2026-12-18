@@ -25,7 +25,8 @@ impl NativeMenu {
         let menu = Self(handle);
         for (index, item) in items.iter().enumerate() {
             let flags = MF_STRING | if item.enabled { 0 } else { MF_GRAYED };
-            let text = item.label.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+            let escaped = item.label.replace('&', "&&");
+            let text = escaped.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
             if unsafe { AppendMenuW(menu.0, flags, index + 1, text.as_ptr()) } == 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -90,27 +91,37 @@ pub unsafe fn popup_menu(
 #[cfg(feature = "editor-toolbar")]
 pub mod automation {
     use crate::editor::{
-        toolbar::{Button, Group, ToolbarLayout},
+        toolbar::{
+            Button, ConfiguredToolbarAction, ConfiguredToolbarLayout, ToolbarAction, ToolbarItemId,
+        },
         EditorLanguage, EditorView,
     };
-    use accesskit::{Action, HasPopup, Node, NodeId, Rect, Role, TreeUpdate};
+    use accesskit::{Action, HasPopup, Node, NodeId, Rect, Role, Toggled, TreeUpdate};
 
     const COMMANDS: NodeId = NodeId(u64::MAX - 64);
-    const VIEWS: NodeId = NodeId(u64::MAX - 63);
+    const VIEWS: u64 = u64::MAX - 128;
+    const CUSTOM: u64 = u64::MAX - (1u64 << 33);
 
-    pub fn button_id(button: Button) -> NodeId {
-        NodeId(COMMANDS.0 + 2 + button as u64)
+    pub fn item_id(item: ToolbarItemId) -> NodeId {
+        match item {
+            ToolbarItemId::Builtin(button) => NodeId(COMMANDS.0 + 1 + button as u64),
+            ToolbarItemId::Custom(id) => NodeId(CUSTOM + u64::from(id.0)),
+        }
     }
 
-    /// Append the exact painted controls to the host editor's committed tree.
+    /// Append precisely the painted configured controls. Empty and inaccessible
+    /// overflow items never create fake toolbar nodes.
     pub fn attach_toolbar(
         update: &mut TreeUpdate,
-        layout: &ToolbarLayout,
+        layout: &ConfiguredToolbarLayout<'_>,
         language: EditorLanguage,
         mode: EditorView,
         scale: f32,
-        expanded: Option<Button>,
+        expanded: Option<ToolbarItemId>,
     ) {
+        if layout.height() == 0. || layout.items.is_empty() {
+            return;
+        }
         let Some(root_id) = update.tree.as_ref().map(|tree| tree.root) else {
             return;
         };
@@ -126,26 +137,38 @@ pub mod automation {
             EditorLanguage::SimplifiedChinese => "编辑器工具栏",
         });
         let mut children = Vec::new();
-        let mut view_children = Vec::new();
+        let mut view_groups: Vec<(NodeId, Vec<NodeId>)> = Vec::new();
+        let mut last_view = false;
         let px = |n: f32| f64::from(n * scale);
         for item in &layout.items {
-            let id = button_id(item.button);
-            let mut node = Node::new(if item.selected.is_some() {
-                Role::Tab
-            } else {
-                Role::Button
-            });
-            if item.button == Button::View {
+            let id = item_id(item.id);
+            let view_tab = matches!(
+                item.action,
+                ConfiguredToolbarAction::Builtin(ToolbarAction::SetView(_))
+            );
+            let mut node = Node::new(if view_tab { Role::Tab } else { Role::Button });
+            if item.id == ToolbarItemId::Builtin(Button::View) {
                 node.set_label(format!("{}: {}", item.label, mode.label(language)));
             } else {
                 node.set_label(item.label);
             }
+            if let Some(text) = item.tooltip {
+                node.set_description(text);
+            }
             if let Some(selected) = item.selected {
-                node.set_selected(selected);
+                if view_tab {
+                    node.set_selected(selected);
+                } else {
+                    node.set_toggled(if selected {
+                        Toggled::True
+                    } else {
+                        Toggled::False
+                    });
+                }
             }
             if item.popup {
                 node.set_has_popup(HasPopup::Menu);
-                node.set_expanded(expanded == Some(item.button));
+                node.set_expanded(expanded == Some(item.id));
             }
             if item.enabled {
                 node.add_action(Action::Focus);
@@ -162,22 +185,27 @@ pub mod automation {
             }
             let r = item.bounds;
             node.set_bounds(Rect::new(px(r.left), px(r.top), px(r.right), px(r.bottom)));
-            if item.group == Group::Views && item.selected.is_some() {
-                view_children.push(id);
+            if view_tab {
+                if !last_view {
+                    let group_id = NodeId(VIEWS + view_groups.len() as u64);
+                    view_groups.push((group_id, Vec::new()));
+                    children.push(group_id);
+                }
+                view_groups.last_mut().unwrap().1.push(id);
             } else {
                 children.push(id);
             }
+            last_view = view_tab;
             update.nodes.push((id, node));
         }
-        if !view_children.is_empty() {
+        for (id, children) in view_groups {
             let mut views = Node::new(Role::TabList);
             views.set_label(match language {
                 EditorLanguage::English => "Views",
                 EditorLanguage::SimplifiedChinese => "视图",
             });
-            views.set_children(view_children);
-            children.push(VIEWS);
-            update.nodes.push((VIEWS, views));
+            views.set_children(children);
+            update.nodes.push((id, views));
         }
         bar.set_children(children);
         update.nodes.push((COMMANDS, bar));

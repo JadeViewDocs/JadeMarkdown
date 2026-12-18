@@ -1,5 +1,7 @@
+#[cfg(any(test, not(feature = "editor-toolbar")))]
+use super::view::Button;
 use super::{
-    view::{self, Button, ToolbarState, Viewport},
+    view::{self, ControlId, ToolbarState, Viewport},
     App, Drag, Mode, Target,
 };
 #[cfg(feature = "editor-toolbar")]
@@ -113,7 +115,7 @@ impl App {
             return;
         };
         self.pointer = [x as f32 / view.scale, y as f32 / view.scale];
-        let hovered = view::button_at(self.pointer, view.width, self.toolbar_state());
+        let hovered = self.toolbar_control_at(view);
         if self.toolbar_hover != hovered {
             self.toolbar_hover = hovered;
             self.redraw();
@@ -186,10 +188,11 @@ impl App {
             self.redraw();
         }
         if let Some(button) = pressed {
-            if self.viewport().is_some_and(|v| {
-                view::button_at(self.pointer, v.width, self.toolbar_state()) == Some(button)
-            }) {
-                self.button(button);
+            if self
+                .viewport()
+                .is_some_and(|v| self.toolbar_control_at(v) == Some(button))
+            {
+                self.activate_control(button);
             }
         }
     }
@@ -201,8 +204,8 @@ impl App {
         let Some(v) = self.viewport() else {
             return;
         };
-        if let Some(button) = view::button_at(self.pointer, v.width, self.toolbar_state()) {
-            if self.toolbar_state().enabled(button) {
+        if let Some(button) = self.toolbar_control_at(v) {
+            if self.toolbar_control_enabled(button) {
                 self.pressed_button = Some(button);
                 self.redraw();
             }
@@ -229,9 +232,23 @@ impl App {
             return;
         }
         if let Some(hit) = self.hit(target) {
-            if self.mode.rich_read_only() && target == Target::Rich {
-                self.preview_selection = Some((hit, hit));
-                self.drag = Some(Drag::Preview(hit));
+            if self.rendered_read_only() && target == Target::Rich {
+                if self.mode == Mode::Visual {
+                    if let Some(at) = self.text_at(target, hit, false) {
+                        self.point_source(target, at);
+                    } else {
+                        self.preview_selection = Some((hit, hit));
+                        self.drag = Some(Drag::Preview(hit));
+                        self.blocked = self
+                            .page
+                            .as_ref()
+                            .and_then(|p| p.projection.source_range(hit.block()))
+                            .map(|r| r.start);
+                    }
+                } else {
+                    self.preview_selection = Some((hit, hit));
+                    self.drag = Some(Drag::Preview(hit));
+                }
             } else if let Some(source) = self.text_at(target, hit, false) {
                 self.point_source(target, source);
             } else if self.mode == Mode::Visual {
@@ -273,6 +290,9 @@ impl App {
         let _ = self.editor.set_selection(Selection { anchor, focus: at });
         self.drag = Some(Drag::Edit(target, anchor));
         self.blocked = None;
+        if self.mode == Mode::Visual {
+            self.preview_selection = None;
+        }
         self.notice.clear();
     }
 
@@ -314,10 +334,11 @@ impl App {
             mode: self.mode,
             #[cfg(feature = "editor-toolbar")]
             language: super::UI_LANGUAGE,
+            read_only: self.editor.is_read_only(),
             blocked: self.blocked.is_some(),
-            hovered: self.toolbar_hover,
-            pressed: self.pressed_button,
-            focused: self.toolbar_focus,
+            hovered: self.toolbar_hover.and_then(view::as_builtin),
+            pressed: self.pressed_button.and_then(view::as_builtin),
+            focused: self.toolbar_focus.and_then(view::as_builtin),
             #[cfg(feature = "editor-toolbar")]
             undo: self.history_available() && self.editor.can_undo(),
             #[cfg(feature = "editor-toolbar")]
@@ -327,36 +348,97 @@ impl App {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn button(&mut self, button: Button) {
-        if !self.toolbar_state().enabled(button) {
-            return;
+        // Tests enter through the same configured command dispatch as mouse or UIA.
+        self.activate_control(view::builtin(button));
+    }
+
+    #[cfg(feature = "editor-toolbar")]
+    pub(super) fn configured_toolbar(
+        &self,
+        width: f32,
+    ) -> jade_markdown::editor::toolbar::ConfiguredToolbarLayout<'_> {
+        jade_markdown::editor::toolbar::layout_configured_toolbar(
+            width,
+            self.toolbar_state(),
+            &self.toolbar_config,
+        )
+    }
+
+    fn toolbar_control_at(&self, viewport: Viewport) -> Option<ControlId> {
+        if viewport.toolbar_height == 0. {
+            return None;
         }
+        #[cfg(feature = "editor-toolbar")]
+        return self.configured_toolbar(viewport.width).hit(self.pointer);
         #[cfg(not(feature = "editor-toolbar"))]
-        match button {
-            Button::View => self.show_view_menu(),
-            Button::SourceAt => self.switch(Mode::Source),
-            Button::Open => self.open(),
-            Button::Save => self.save(false),
+        view::button_at(self.pointer, viewport.width, self.toolbar_state())
+    }
+
+    fn toolbar_control_enabled(&self, item: ControlId) -> bool {
+        if self.toolbar_height() == 0. {
+            return false;
+        }
+        #[cfg(feature = "editor-toolbar")]
+        return self
+            .configured_toolbar(self.viewport().map_or(530., |v| v.width))
+            .action(item)
+            .is_some();
+        #[cfg(not(feature = "editor-toolbar"))]
+        self.toolbar_state().enabled(item)
+    }
+
+    pub(super) fn activate_control(&mut self, item: ControlId) {
+        #[cfg(not(feature = "editor-toolbar"))]
+        if self.toolbar_control_enabled(item) {
+            match item {
+                Button::View => self.show_view_menu(),
+                Button::SourceAt => self.switch(Mode::Source),
+                Button::Open => self.open(),
+                Button::Save => self.save(false),
+                Button::ReadOnly => self.set_read_only(!self.editor.is_read_only()),
+            }
         }
         #[cfg(feature = "editor-toolbar")]
         {
-            use jade_markdown::editor::toolbar::ToolbarAction;
-            match button.action() {
-                ToolbarAction::ViewMenu => self.show_view_menu(),
-                ToolbarAction::SetView(view) => self.switch(view),
-                ToolbarAction::LocateSource => self.switch(Mode::Source),
-                ToolbarAction::OpenFile => self.open(),
-                ToolbarAction::SaveFile => self.save(false),
-                ToolbarAction::Undo => self.history(false),
-                ToolbarAction::Redo => self.history(true),
-                ToolbarAction::Format(command) => self.format(command),
-                ToolbarAction::OverflowMenu => self.show_overflow_menu(),
+            use jade_markdown::editor::toolbar::{
+                ConfiguredToolbarAction as Action, ToolbarAction as Tool,
+            };
+            let action = self
+                .configured_toolbar(self.viewport().map_or(530., |v| v.width))
+                .action(item);
+            match action {
+                Some(Action::Builtin(Tool::ViewMenu)) => self.show_view_menu(),
+                Some(Action::Builtin(Tool::OpenOutline)) => self.show_outline(),
+                Some(Action::Builtin(Tool::SetView(view))) => self.switch(view),
+                Some(Action::Builtin(Tool::LocateSource)) => self.switch(Mode::Source),
+                Some(Action::Builtin(Tool::OpenFile)) => self.open(),
+                Some(Action::Builtin(Tool::SaveFile)) => self.save(false),
+                Some(Action::Builtin(Tool::Undo)) => self.history(false),
+                Some(Action::Builtin(Tool::Redo)) => self.history(true),
+                Some(Action::Builtin(Tool::Format(command))) => self.format(command),
+                Some(Action::Builtin(Tool::OverflowMenu)) => self.show_overflow_menu(),
+                Some(Action::Builtin(Tool::ToggleReadOnly)) => {
+                    self.set_read_only(!self.editor.is_read_only())
+                }
+                Some(Action::Custom(id)) => {
+                    // This example reports the typed host action; applications
+                    // can route the same identity to their own business code.
+                    self.notice = format!("应用工具栏命令 {}", id.0);
+                    #[cfg(test)]
+                    self.custom_dispatch.push(id);
+                    self.redraw();
+                }
+                None => {}
             }
         }
     }
 
     fn history_available(&self) -> bool {
-        self.preedit.is_none() && (self.mode == Mode::Visual || self.editing_source())
+        !self.editor.is_read_only()
+            && self.preedit.is_none()
+            && (self.mode == Mode::Visual || self.source_focused())
     }
 
     pub(super) fn history(&mut self, redo: bool) {
@@ -401,18 +483,8 @@ impl App {
         if self.mode != Mode::Visual || !self.editable() {
             return;
         }
-        let fresh;
-        let p = if let Some(current) = self
-            .page
-            .as_ref()
-            .filter(|p| p.projection.revision() == self.editor.revision())
-        {
-            &current.projection
-        } else {
-            fresh = self.presentation.visual_document(&self.editor);
-            &fresh
-        };
-        let result = action(p, &mut self.editor);
+        let projection = self.ensure_visual_projection();
+        let result = action(&projection, &mut self.editor);
         self.result(result);
     }
 
@@ -469,7 +541,7 @@ impl App {
 
     pub(super) fn copy_value(&self) -> Option<String> {
         let s = self.editor.selection();
-        if self.editing_source() {
+        if self.source_focused() {
             return (!s.range().is_empty()).then(|| self.editor.source()[s.range()].to_owned());
         }
         let page = self
@@ -498,14 +570,17 @@ impl App {
     }
 
     pub(super) fn select_everything(&mut self) {
-        if self.editing_source() || self.mode == Mode::Visual {
+        if self.source_focused() || self.mode == Mode::Visual {
             let s = Selection {
                 anchor: self.editor.editable_start(),
                 focus: self.editor.source().len(),
             };
             let _ = self.editor.set_selection(s);
             self.blocked = None;
-        } else if self.mode.rich_read_only() {
+            if self.mode == Mode::Visual {
+                self.preview_selection = None;
+            }
+        } else if self.rendered_read_only() {
             self.preview_selection = self
                 .page
                 .as_ref()
@@ -671,19 +746,29 @@ impl App {
     }
 
     pub(super) fn read_navigation(&mut self, key: NamedKey) -> bool {
-        if self.active != Target::Rich || !self.mode.rich_read_only() {
+        if !self.editor.is_read_only()
+            && !(self.active == Target::Rich && self.mode.rich_read_only())
+        {
             return false;
         }
-        let step = self.viewport().map_or(320., |v| v.area.height() * 0.9);
+        let pane = self.active;
+        let step = self.viewport().map_or(320., |v| {
+            let area = if pane == Target::Source {
+                v.source.unwrap_or(v.area)
+            } else {
+                v.area
+            };
+            area.height() * 0.9
+        });
         match key {
-            NamedKey::ArrowUp => self.scroll_by(Target::Rich, -32.),
-            NamedKey::ArrowDown => self.scroll_by(Target::Rich, 32.),
-            NamedKey::PageUp => self.scroll_by(Target::Rich, -step),
-            NamedKey::PageDown => self.scroll_by(Target::Rich, step),
-            NamedKey::Home => self.scroll_by(Target::Rich, -self.rich_scroll),
+            NamedKey::ArrowUp => self.scroll_by(pane, -32.),
+            NamedKey::ArrowDown => self.scroll_by(pane, 32.),
+            NamedKey::PageUp => self.scroll_by(pane, -step),
+            NamedKey::PageDown => self.scroll_by(pane, step),
+            NamedKey::Home => self.scroll_by(pane, -self.pane_scroll(pane)),
             NamedKey::End => {
                 self.reveal = None;
-                self.scroll_to_end = Some(Target::Rich);
+                self.scroll_to_end = Some(pane);
                 self.redraw();
             }
             _ => return false,
@@ -694,6 +779,7 @@ impl App {
     pub(super) fn scroll_by(&mut self, target: Target, dy: f32) {
         self.reveal = None;
         self.scroll_to_end = None;
+        self.outline_jump = None;
         let wanted = match target {
             Target::Source => &mut self.source_scroll,
             Target::Rich => &mut self.rich_scroll,
@@ -709,7 +795,7 @@ impl App {
         self.redraw();
     }
 
-    pub(super) fn set_toolbar_focus(&mut self, button: Option<Button>) {
+    pub(super) fn set_toolbar_focus(&mut self, button: Option<ControlId>) {
         if self.toolbar_focus != button {
             self.toolbar_focus = button;
             self.clear_caret();
@@ -734,12 +820,12 @@ impl App {
             .collect()
     }
 
-    fn toolbar_target(&self, current: Option<Button>, key: NamedKey) -> Option<Button> {
+    fn toolbar_target(&self, current: Option<ControlId>, key: NamedKey) -> Option<ControlId> {
         #[cfg(feature = "editor-toolbar")]
         {
-            use jade_markdown::editor::toolbar::{layout_toolbar, FocusMove};
+            use jade_markdown::editor::toolbar::FocusMove;
             let width = self.viewport().map_or(530., |v| v.width);
-            return layout_toolbar(width, self.toolbar_state()).focus_target(
+            return self.configured_toolbar(width).focus_target(
                 current,
                 match key {
                     NamedKey::ArrowLeft => FocusMove::Previous,
@@ -770,7 +856,7 @@ impl App {
     }
 
     pub(super) fn toolbar_key(&mut self, key: NamedKey) -> bool {
-        if self.preedit.is_some() {
+        if self.preedit.is_some() || self.toolbar_height() == 0. {
             return false;
         }
         if key == NamedKey::F10 {
@@ -790,7 +876,7 @@ impl App {
                 self.set_toolbar_focus(self.toolbar_target(Some(current), key));
             }
             NamedKey::Enter | NamedKey::Space | NamedKey::ArrowDown => {
-                self.button(current);
+                self.activate_control(current);
             }
             NamedKey::Tab | NamedKey::Escape => self.set_toolbar_focus(None),
             _ => return false,
@@ -837,11 +923,12 @@ impl App {
         if ctrl {
             if let Key::Character(ch) = &key.logical_key {
                 match ch.to_ascii_lowercase().as_str() {
-                    "1" => self.switch(Mode::Source),
-                    "2" => self.switch(Mode::ReadOnly),
+                    "1" => self.switch(Mode::Visual),
+                    "2" => self.switch(Mode::Source),
                     "3" => self.switch(Mode::Split),
-                    "4" => self.switch(Mode::Visual),
+                    "l" if shift => self.set_read_only(!self.editor.is_read_only()),
                     "s" => self.save(shift),
+                    "o" if shift => self.show_outline(),
                     "o" => self.open(),
                     "z" => self.history(shift),
                     "y" => self.history(true),

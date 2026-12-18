@@ -21,7 +21,9 @@ fn native_entry_uses_one_renderer_for_source_preview_and_visual() {
         + "## 滚动同步标题\n\n"
         + &"长行在左右不同宽度时独立折行，仍用原始文本定位。".repeat(50)
         + "\n\n| 标题 | 值 |\n|---|---|\n| 首行值 | a |\n| 目标行 | b |\n| 尾行值 | c |\n\n"
-        + &"另外一段 Markdown。\n\n".repeat(90)
+        + &"另外一段 Markdown。\n\n".repeat(58)
+        + "### 仅源码大纲跳转目标\n\n"
+        + &"尾部段落和保持滚动空间。\n\n".repeat(32)
         + "\t缩进和尾空格  \r\n\r\n";
     let el = EventLoop::<Wake>::with_user_event()
         .with_any_thread(true)
@@ -117,6 +119,7 @@ fn settle(root: &mut App) {
             && root.source_page.as_ref().is_none_or(|p| p.ready())
             && root.scroll_sync.is_none()
             && root.scroll_to_end.is_none()
+            && root.outline_jump.is_none()
         {
             return;
         }
@@ -147,6 +150,170 @@ fn wheel(root: &mut App, el: &ActiveEventLoop, pane: Target, wanted: f32) {
 
 fn source_line(root: &App, raw: usize) -> Rect {
     App::source_caret(root.source_page.as_ref().unwrap(), raw).unwrap()
+}
+
+#[cfg(feature = "editor-toolbar")]
+fn configured_toolbar_host(root: &mut App, el: &ActiveEventLoop) {
+    use jade_markdown::editor::toolbar::{
+        CustomButton, CustomButtonId, ToolbarConfig, ToolbarEntry, ToolbarItemId,
+    };
+    use winit::keyboard::NamedKey;
+    let mut custom = CustomButton::new(CustomButtonId(7), "应用统计");
+    custom.tooltip = Some("由宿主处理此命令".into());
+    let mut checked = CustomButton::new(CustomButtonId(9), "示例标记");
+    checked.enabled = false;
+    checked.checked = Some(true);
+    root.set_read_only(false);
+    root.set_toolbar_config(
+        ToolbarConfig::new(vec![
+            ToolbarEntry::Builtin(Button::ViewVisual),
+            ToolbarEntry::Group(vec![
+                ToolbarEntry::Custom(custom),
+                ToolbarEntry::Custom(checked),
+            ]),
+            ToolbarEntry::Builtin(Button::ViewSource),
+            ToolbarEntry::Builtin(Button::ReadOnly),
+        ])
+        .unwrap(),
+    );
+    root.draw().unwrap();
+    let id = ToolbarItemId::Custom(CustomButtonId(7));
+    let v = root.viewport().unwrap();
+    let bounds = root.configured_toolbar(v.width).item(id).unwrap().bounds;
+    click(root, el, bounds.center_x(), bounds.center_y());
+    assert_eq!(root.custom_dispatch, [CustomButtonId(7)]);
+    assert!(root.toolbar_key(NamedKey::F10));
+    assert!(root.toolbar_key(NamedKey::ArrowRight));
+    assert_eq!(root.toolbar_focus, Some(id));
+    assert!(root.toolbar_key(NamedKey::Enter));
+    assert_eq!(root.custom_dispatch, [CustomButtonId(7); 2]);
+    assert!(root.toolbar_key(NamedKey::Escape));
+}
+
+fn outline_navigation(root: &mut App) {
+    let before = root.editor.selection();
+    root.switch(Mode::Source);
+    root.draw().unwrap();
+    // Exercise the cold source-only path, not the earlier split preview cache.
+    root.outline = None;
+    assert!(root.page.is_none());
+    let (key, doc) = root.outline_snapshot();
+    assert!(
+        root.page.is_none(),
+        "source outline must not create a rich layout"
+    );
+    let heading = doc
+        .outline()
+        .find(|heading| heading.text == "仅源码大纲跳转目标")
+        .unwrap();
+    assert_eq!(heading.level, 3);
+    let byte = root.editor.source().find("### 仅源码大纲跳转目标").unwrap();
+    let expected_line = root.editor.source()[..byte].lines().count() + 1;
+    assert_eq!(root.outline_line(&doc, heading.id), Some(expected_line));
+    assert!(root.request_heading(key, heading.id));
+    settle(root);
+    // The native host advances until the far raw line is actually known.
+    assert!(root.page.is_none() && root.source_scroll > 2_000.);
+    assert!((root.source_scroll + 12. - source_line(root, byte).top).abs() < 15.);
+    assert_eq!(root.editor.selection(), before);
+
+    root.document_serial += 1;
+    assert!(
+        !root.request_heading(key, heading.id),
+        "same revision, stale document"
+    );
+    root.document_serial -= 1;
+    root.switch(Mode::Visual);
+    root.set_read_only(true);
+    settle(root);
+    let page = root.page.as_ref().unwrap();
+    assert!(
+        Arc::ptr_eq(page.projection.reader(), &doc),
+        "reused Source outline parse"
+    );
+    let rich_before = root.editor.selection();
+    assert!(root.request_heading(key, heading.id));
+    settle(root);
+    assert!(root.rich_scroll > 1_700. && root.source_page.is_none());
+    assert_eq!(root.editor.selection(), rich_before);
+
+    root.set_read_only(false);
+    root.switch(Mode::Split);
+    settle(root);
+    assert!(root.request_heading(key, heading.id));
+    settle(root);
+    assert!(root.rich_scroll > 1_700. && root.source_scroll > 2_000.);
+    assert_eq!(root.editor.selection(), before);
+    root.scroll_by(Target::Source, -root.source_scroll);
+    settle(root);
+}
+
+fn read_only_is_orthogonal(root: &mut App, el: &ActiveEventLoop) {
+    let bytes = root.editor.source().to_owned();
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = events.clone();
+    root.view_updates.set_observer(Some(Box::new(move |event| {
+        sink.lock().unwrap().push(event)
+    })));
+    for mode in Mode::CHOICES {
+        root.switch(mode);
+        settle(root);
+        let before = (
+            root.mode,
+            root.source_scroll,
+            root.rich_scroll,
+            root.editor.selection(),
+        );
+        root.button(Button::ReadOnly);
+        root.draw().unwrap();
+        assert!(root.editor.is_read_only() && !root.editable());
+        assert_eq!(
+            (
+                root.mode,
+                root.source_scroll,
+                root.rich_scroll,
+                root.editor.selection()
+            ),
+            before
+        );
+        root.insert("no");
+        root.delete(false);
+        root.history(false);
+        root.format(MarkdownCommand::Heading(1));
+        event(root, el, WindowEvent::Ime(Ime::Commit("不会写入".into())));
+        assert_eq!(root.editor.source(), bytes);
+        assert!(!root.toolbar_state().enabled(Button::Save));
+        assert_eq!(root.editor.selection(), before.3);
+        root.select_everything();
+        let copied = root.copy_value().unwrap();
+        assert!(copied.contains("本机验证"));
+        assert_eq!(copied.contains("# 本机验证"), mode.has_source());
+        root.editor.set_selection(before.3).unwrap();
+        root.button(Button::ReadOnly);
+        root.draw().unwrap();
+        assert!(!root.editor.is_read_only());
+        assert_eq!(
+            (
+                root.mode,
+                root.source_scroll,
+                root.rich_scroll,
+                root.editor.selection()
+            ),
+            before
+        );
+    }
+    assert_eq!(root.mode, Mode::Split);
+    root.view_updates.set_observer(None);
+    let events = events.lock().unwrap();
+    for mode in Mode::CHOICES {
+        assert!(events.iter().any(|event| event.previous.is_some_and(
+            |previous| !previous.read_only
+                && previous.mode == mode
+                && event.current.mode == mode
+                && previous.source_scroll_y == event.current.source_scroll_y
+                && previous.rendered_scroll_y == event.current.rendered_scroll_y
+        ) && event.current.read_only));
+    }
 }
 
 fn preview_commands(root: &mut App, el: &ActiveEventLoop) {
@@ -266,12 +433,11 @@ fn synchronized_scroll(root: &mut App, el: &ActiveEventLoop) {
 
     // Mode switches restore the committed document location rather than
     // jumping back to the previous editing caret, which is still at the top.
-    for mode in [Mode::Source, Mode::Visual, Mode::ReadOnly, Mode::Split] {
+    for mode in [Mode::Source, Mode::Visual, Mode::Split] {
         #[cfg(feature = "editor-toolbar")]
         root.button(match mode {
             Mode::Source => Button::ViewSource,
             Mode::Visual => Button::ViewVisual,
-            Mode::ReadOnly => Button::ViewReadOnly,
             Mode::Split => Button::ViewSplit,
         });
         #[cfg(not(feature = "editor-toolbar"))]
@@ -296,7 +462,7 @@ fn synchronized_scroll(root: &mut App, el: &ActiveEventLoop) {
 
 #[cfg(feature = "editor-toolbar")]
 fn capture_test_frame(root: &mut App) {
-    use jade_markdown::skia::{surfaces, AlphaType, ColorType, EncodedImageFormat, ImageInfo};
+    use jade_markdown::skia::{AlphaType, ColorType, EncodedImageFormat, ImageInfo, surfaces};
     let Some(path) = std::env::var_os("JADE_EDITOR_EVIDENCE_PNG") else {
         return;
     };
@@ -308,10 +474,25 @@ fn capture_test_frame(root: &mut App) {
     })
     .unwrap();
     let original = std::mem::replace(&mut root.editor, demo);
+    root.document_serial = root.document_serial.wrapping_add(1);
+    root.outline = None;
+    root.outline_jump = None;
     root.page = None;
     root.source_page = None;
     root.format_buttons.set(None);
     root.draw().unwrap();
+    assert_eq!(
+        root.page
+            .as_ref()
+            .unwrap()
+            .projection
+            .reader()
+            .outline()
+            .next()
+            .unwrap()
+            .text,
+        "JadeMarkdown 编辑器",
+    );
     let size = root.window.as_ref().unwrap().inner_size();
     let image = ImageInfo::new(
         (size.width as i32, size.height as i32),
@@ -328,6 +509,9 @@ fn capture_test_frame(root: &mut App) {
     fs::write(path, png.as_bytes()).unwrap();
     drop(surface);
     root.editor = original;
+    root.document_serial = root.document_serial.wrapping_add(1);
+    root.outline = None;
+    root.outline_jump = None;
     root.page = None;
     root.source_page = None;
     root.format_buttons.set(None);
@@ -399,11 +583,11 @@ impl ApplicationHandler<Wake> for Test {
         {
             assert!(root.toolbar_state().enabled(Button::Bold));
             assert!(root.toolbar_state().enabled(Button::Italic));
-            let (_, bounds) =
-                crate::view::buttons(root.viewport().unwrap().width, root.toolbar_state())
-                    .into_iter()
-                    .find(|(b, _)| *b == Button::Bold)
-                    .unwrap();
+            let bounds = root
+                .configured_toolbar(root.viewport().unwrap().width)
+                .item(view::builtin(Button::Bold))
+                .unwrap()
+                .bounds;
             click(root, el, bounds.center_x(), bounds.center_y());
         }
         #[cfg(not(feature = "editor-toolbar"))]
@@ -442,15 +626,17 @@ impl ApplicationHandler<Wake> for Test {
             .unwrap();
         root.draw().unwrap();
         let cls: Vec<u16> = "RICHEDIT50W".encode_utf16().chain(Some(0)).collect();
-        assert!(unsafe {
-            windows_sys::Win32::UI::WindowsAndMessaging::FindWindowExW(
-                root.hwnd as _,
-                std::ptr::null_mut(),
-                cls.as_ptr(),
-                std::ptr::null(),
-            )
-        }
-        .is_null());
+        assert!(
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::FindWindowExW(
+                    root.hwnd as _,
+                    std::ptr::null_mut(),
+                    cls.as_ptr(),
+                    std::ptr::null(),
+                )
+            }
+            .is_null()
+        );
 
         // Both independently shaped panes use color font pixels for the same grapheme.
         let emoji = self.original.find('😀').unwrap();
@@ -514,7 +700,9 @@ impl ApplicationHandler<Wake> for Test {
         assert!(root.rich_scroll > 50. && root.source_scroll > 50.);
         assert!(root.scroll_sync.is_none());
         synchronized_scroll(root, el);
+        outline_navigation(root);
         preview_commands(root, el);
+        read_only_is_orthogonal(root, el);
 
         // Source and preview selection copy different projections, while the preview cannot mutate.
         let s = Selection {
@@ -655,13 +843,15 @@ impl ApplicationHandler<Wake> for Test {
             root.editor.source().as_bytes()
         );
         fs::remove_file(&path).unwrap();
-        assert!(root
-            .editor
-            .source()
-            .starts_with("\u{feff}# 本机验证\r\n\r\n"));
+        assert!(
+            root.editor
+                .source()
+                .starts_with("\u{feff}# 本机验证\r\n\r\n")
+        );
         assert!(root.editor.source().ends_with("\t缩进和尾空格  \r\n\r\n"));
         let saved = root.editor.source().to_owned();
-        root.switch(Mode::ReadOnly);
+        root.switch(Mode::Visual);
+        root.set_read_only(true);
         root.draw().unwrap();
         assert!(root.source_page.is_none());
         assert!(root.page.is_some());
@@ -696,6 +886,7 @@ impl ApplicationHandler<Wake> for Test {
         root.select_everything();
         assert!(root.copy_value().unwrap().contains("本机验证"));
         assert_eq!(root.editor.source(), saved);
+        root.set_read_only(false);
         root.switch(Mode::Split);
         root.draw().unwrap();
         assert!(root.page.is_some() && root.source_page.is_some());
@@ -705,14 +896,14 @@ impl ApplicationHandler<Wake> for Test {
         // adapter still dormant and a known selected grapheme under Skia.
         assert!(root.toolbar_key(winit::keyboard::NamedKey::F10));
         #[cfg(feature = "editor-toolbar")]
-        assert_eq!(root.toolbar_focus, Some(Button::Open));
+        assert_eq!(root.toolbar_focus, Some(view::builtin(Button::Open)));
         #[cfg(not(feature = "editor-toolbar"))]
-        assert_eq!(root.toolbar_focus, Some(Button::View));
+        assert_eq!(root.toolbar_focus, Some(view::builtin(Button::View)));
         assert!(root.toolbar_key(winit::keyboard::NamedKey::ArrowRight));
         #[cfg(feature = "editor-toolbar")]
-        assert_eq!(root.toolbar_focus, Some(Button::Save));
+        assert_eq!(root.toolbar_focus, Some(view::builtin(Button::Save)));
         #[cfg(not(feature = "editor-toolbar"))]
-        assert_eq!(root.toolbar_focus, Some(Button::Open));
+        assert_eq!(root.toolbar_focus, Some(view::builtin(Button::Open)));
         assert!(root.toolbar_key(winit::keyboard::NamedKey::Escape));
         assert!(root.toolbar_focus.is_none());
         root.source_scroll = 0.;
@@ -743,10 +934,30 @@ impl ApplicationHandler<Wake> for Test {
                 self.app.editor.set_selection(Selection::caret(at)).unwrap();
                 self.app.draw().unwrap();
             }
-            #[cfg(not(feature = "editor-toolbar"))]
-            Wake::Probe(Probe::ReadOnly) => {
-                self.app.switch(Mode::ReadOnly);
+            #[cfg(feature = "editor-toolbar")]
+            Wake::Probe(Probe::Configured) => configured_toolbar_host(&mut self.app, el),
+            #[cfg(feature = "editor-toolbar")]
+            Wake::Probe(Probe::Empty) => {
+                use jade_markdown::editor::toolbar::{
+                    CustomButtonId, ToolbarConfig, ToolbarItemId,
+                };
+                // COM may signal the control before its posted action reaches
+                // winit, so activate the empty layout only after dispatch.
+                if self.app.custom_dispatch.len() < 3 {
+                    let _ = self.app.proxy.send_event(Wake::Probe(Probe::Empty));
+                    return;
+                }
+                assert_eq!(self.app.custom_dispatch, [CustomButtonId(7); 3]);
+                self.app
+                    .set_toolbar_config(ToolbarConfig::new(vec![]).unwrap());
                 self.app.draw().unwrap();
+                let v = self.app.viewport().unwrap();
+                assert_eq!((v.toolbar_height, v.area.top), (0., 0.));
+                assert!(!self.app.toolbar_key(winit::keyboard::NamedKey::F10));
+                assert!(self.app.toolbar_focus.is_none());
+                self.app
+                    .activate_control(ToolbarItemId::Custom(CustomButtonId(7)));
+                assert_eq!(self.app.custom_dispatch.len(), 3);
             }
             Wake::Probe(Probe::Finish) => {
                 self.uia.take().unwrap().join().unwrap();

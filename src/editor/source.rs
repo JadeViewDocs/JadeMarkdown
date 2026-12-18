@@ -135,6 +135,9 @@ impl Editor {
     /// Insert literal source, preserving existing bytes and adopting the local line ending
     /// for inserted line breaks (including paste and IME commits).
     pub fn insert_source(&mut self, text: &str) -> Result<bool, EditError> {
+        if self.is_read_only() {
+            return Err(EditError::ReadOnly);
+        }
         if text.contains('\0') {
             return Err(EditError::Unsupported);
         }
@@ -154,6 +157,9 @@ impl Editor {
 
     /// Delete a selection or one complete extended grapheme (also treating CRLF as a unit).
     pub fn delete_source(&mut self, forward: bool) -> Result<bool, EditError> {
+        if self.is_read_only() {
+            return Err(EditError::ReadOnly);
+        }
         let mut range = self.selection().range();
         let start = self.editable_start();
         if range.is_empty() {

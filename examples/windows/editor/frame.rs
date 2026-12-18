@@ -4,7 +4,7 @@ use super::{
     App, Mode, Presented, Target,
 };
 use jade_markdown::{
-    editor::{Selection, SourceDocument, VisualPosition},
+    editor::{EditorViewFocus, EditorViewState, Selection, SourceDocument, VisualPosition},
     skia::Rect,
     Layout, Renderer, TextPosition,
 };
@@ -56,7 +56,7 @@ impl App {
                 .take()
                 .filter(|p| p.projection.revision() == revision)
                 .map(|p| p.projection)
-                .unwrap_or_else(|| self.presentation.visual_document(&self.editor));
+                .unwrap_or_else(|| self.ensure_visual_projection());
             let document = projection.reader().clone();
             self.page = Some(Page::new(
                 projection,
@@ -139,7 +139,7 @@ impl App {
     }
 
     pub(super) fn rich_selection(&self) -> Option<(TextPosition, TextPosition)> {
-        if self.mode.rich_read_only() {
+        if self.mode == Mode::Split || self.preview_selection.is_some() && self.blocked.is_some() {
             return self.preview_selection;
         }
         let page = self
@@ -207,18 +207,19 @@ impl App {
         }
 
         self.apply_scroll_sync(v);
+        self.apply_outline_jump(v);
         let rich_bar = self.pane_scrollbar(v, Target::Rich);
         let source_bar = self.pane_scrollbar(v, Target::Source);
         let page = self.page.as_ref();
         let source = self.source_page.as_ref();
         let selection = self.editor.selection();
-        let source_active = self.editing_source();
+        let source_active = self.source_focused();
         let selected_rich = self.rich_selection();
         let caret_rich = (self.mode == Mode::Visual && self.editable())
             .then(|| self.rich_caret(selection.focus))
             .flatten();
         let caret_source = source
-            .filter(|_| source_active)
+            .filter(|_| source_active && self.editable())
             .and_then(|p| Self::source_caret(p, selection.focus));
         // Inline composition is shaped by the same font fallback, never inserted until the IME commits.
         let marked = self.preedit.as_ref().and_then(|text| {
@@ -229,7 +230,7 @@ impl App {
             };
             let x = line.left;
             let visual = (!source_active)
-                .then(|| page.map(|p| (&p.projection, selection.focus)))
+                .then(|| page.map(|p| (p.projection.as_ref(), selection.focus)))
                 .flatten();
             let (composition, theme) = self.presentation.preedit(text, visual, source_active);
             let layout = self.renderer.layout_reader(
@@ -246,6 +247,18 @@ impl App {
                 .fold(12_f32, f32::max);
             Some(([x, line.top], layout, width))
         });
+        #[cfg(feature = "editor-toolbar")]
+        let hover_hint = self.toolbar_hover.and_then(|id| {
+            let layout = self.configured_toolbar(v.width);
+            let item = layout.item(id)?;
+            let hint = item.tooltip.unwrap_or(item.label);
+            Some(if item.shortcut.is_empty() {
+                hint.to_owned()
+            } else {
+                format!("{hint}  ({})", item.shortcut)
+            })
+        });
+        #[cfg(not(feature = "editor-toolbar"))]
         let hover_hint = self.toolbar_hover.map(|b| {
             let shortcut = b.shortcut();
             if shortcut.is_empty() {
@@ -258,10 +271,11 @@ impl App {
             self.notice.as_str()
         } else if let Some(hint) = &hover_hint {
             hint.as_str()
+        } else if self.editor.is_read_only() {
+            "只读    可选择、复制和滚动"
         } else {
             match self.mode {
                 Mode::Source => "源码    Ctrl+Z / Ctrl+Y 撤销与重做",
-                Mode::ReadOnly => "只读    可选择和复制文本",
                 Mode::Split => "双栏    Ctrl+Tab 切换焦点，可拖动中间分隔线",
                 Mode::Visual => "可视化    Ctrl+B 加粗   Ctrl+I 斜体",
             }
@@ -331,6 +345,14 @@ impl App {
                     editing_source: source_active,
                     status,
                     toolbar,
+                    #[cfg(feature = "editor-toolbar")]
+                    toolbar_config: &self.toolbar_config,
+                    #[cfg(feature = "editor-toolbar")]
+                    toolbar_interaction: jade_markdown::editor::toolbar::ToolbarInteraction {
+                        hovered: self.toolbar_hover,
+                        pressed: self.pressed_button,
+                        focused: self.toolbar_focus,
+                    },
                     font: &self.font,
                 },
             )
@@ -359,6 +381,21 @@ impl App {
             w.request_redraw();
         }
         self.present_accessibility(v);
+        if self.view_updates.is_observed() {
+            self.view_updates.publish(EditorViewState {
+                mode: self.mode,
+                read_only: self.editor.is_read_only(),
+                focus: if self.toolbar_focus.is_some() {
+                    EditorViewFocus::Toolbar
+                } else if self.active == Target::Source {
+                    EditorViewFocus::Source
+                } else {
+                    EditorViewFocus::Rendered
+                },
+                source_scroll_y: v.source.map(|_| self.source_scroll),
+                rendered_scroll_y: self.mode.has_rich().then_some(self.rich_scroll),
+            });
+        }
         Ok(())
     }
 }

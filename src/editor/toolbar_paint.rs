@@ -1,5 +1,5 @@
 //! Backend-independent Skia toolbar drawing from the same layout used for input.
-use super::{Button, ToolbarLayout, ToolbarState};
+use super::{Button, ConfiguredToolbarLayout, ToolbarInteraction, ToolbarLayout, ToolbarState};
 use crate::skia::{Canvas, Color, Font, Paint, PaintStyle, Rect};
 
 #[derive(Clone, Copy)]
@@ -41,7 +41,7 @@ fn stroke(color: Color, width: f32) -> Paint {
     paint
 }
 
-/// Paint the optional component in logical pixels using the host's UI font.
+/// Paint the default toolbar in logical pixels using the host's UI font.
 pub fn paint_toolbar(
     canvas: &Canvas,
     width: f32,
@@ -50,58 +50,142 @@ pub fn paint_toolbar(
     font: &Font,
     palette: ToolbarPalette,
 ) {
-    canvas.draw_rect(Rect::from_wh(width, 45.), &fill(palette.surface));
-    canvas.draw_rect(Rect::from_xywh(0., 45., width, 1.), &fill(palette.outline));
-    let view_group = layout.view_anchor;
-    if view_group.width() > 0. {
-        canvas.draw_round_rect(
-            view_group.with_outset((2., 2.)),
-            5.,
-            5.,
-            &fill(palette.hover),
-        );
-        canvas.draw_round_rect(
-            view_group.with_outset((2., 2.)),
-            5.,
-            5.,
-            &stroke(palette.outline, 1.),
-        );
-    }
+    paint_bar(
+        canvas,
+        width,
+        super::TOOLBAR_HEIGHT,
+        Some(layout.view_anchor),
+        palette,
+    );
     for item in &layout.items {
-        let rect = item.bounds.with_inset((1., 1.));
-        let selected = item.selected == Some(true);
-        let pressed = item.enabled && state.pressed == Some(item.button);
-        let hovered = item.enabled && state.hovered == Some(item.button);
-        if pressed || selected || hovered {
-            let color = if pressed || selected {
-                palette.selected
-            } else {
-                palette.hover
-            };
-            canvas.draw_round_rect(rect, 4., 4., &fill(color));
-        }
-        if item.enabled && state.focused == Some(item.button) {
-            canvas.draw_round_rect(rect, 4., 4., &stroke(palette.accent, 1.2));
-        }
-        let color = if !item.enabled {
-            palette.muted
-        } else if selected {
-            palette.accent
-        } else {
-            palette.ink
-        };
-        icon(
+        paint_item(
             canvas,
-            item.button,
-            rect.center_x(),
-            rect.center_y(),
+            item.bounds,
+            item.enabled,
+            item.selected == Some(true),
+            (
+                state.hovered == Some(item.button),
+                state.pressed == Some(item.button),
+                state.focused == Some(item.button),
+            ),
+            Some(item.button),
+            "",
             font,
-            color,
+            palette,
         );
     }
 }
 
-fn icon(canvas: &Canvas, button: Button, x: f32, y: f32, font: &Font, color: Color) {
+/// Paint the same descriptors provided to keyboard and accessibility adapters.
+pub fn paint_configured_toolbar(
+    canvas: &Canvas,
+    width: f32,
+    layout: &ConfiguredToolbarLayout<'_>,
+    interaction: ToolbarInteraction,
+    font: &Font,
+    palette: ToolbarPalette,
+) {
+    if layout.height() == 0. {
+        return;
+    }
+    paint_bar(canvas, width, layout.height(), layout.view_anchor, palette);
+    for item in &layout.items {
+        paint_item(
+            canvas,
+            item.bounds,
+            item.enabled,
+            item.selected == Some(true),
+            (
+                interaction.hovered == Some(item.id),
+                interaction.pressed == Some(item.id),
+                interaction.focused == Some(item.id),
+            ),
+            item.icon,
+            item.label,
+            font,
+            palette,
+        );
+    }
+}
+
+fn paint_bar(
+    canvas: &Canvas,
+    width: f32,
+    height: f32,
+    view: Option<Rect>,
+    palette: ToolbarPalette,
+) {
+    canvas.draw_rect(Rect::from_wh(width, height - 1.), &fill(palette.surface));
+    canvas.draw_rect(
+        Rect::from_xywh(0., height - 1., width, 1.),
+        &fill(palette.outline),
+    );
+    if let Some(rect) = view.filter(|rect| rect.width() > 0.) {
+        let rect = rect.with_outset((2., 2.));
+        canvas.draw_round_rect(rect, 5., 5., &fill(palette.hover));
+        canvas.draw_round_rect(rect, 5., 5., &stroke(palette.outline, 1.));
+    }
+}
+
+fn paint_item(
+    canvas: &Canvas,
+    bounds: Rect,
+    enabled: bool,
+    selected: bool,
+    (hovered, pressed, focused): (bool, bool, bool),
+    glyph: Option<Button>,
+    label: &str,
+    font: &Font,
+    palette: ToolbarPalette,
+) {
+    let rect = bounds.with_inset((1., 1.));
+    if selected || (enabled && (pressed || hovered)) {
+        let color = if (enabled && pressed) || selected {
+            palette.selected
+        } else {
+            palette.hover
+        };
+        canvas.draw_round_rect(rect, 4., 4., &fill(color));
+    }
+    if enabled && focused {
+        canvas.draw_round_rect(rect, 4., 4., &stroke(palette.accent, 1.2));
+    }
+    let color = if !enabled {
+        palette.muted
+    } else if selected {
+        palette.accent
+    } else {
+        palette.ink
+    };
+    match glyph {
+        Some(button) => icon(
+            canvas,
+            button,
+            rect.center_x(),
+            rect.center_y(),
+            font,
+            color,
+            selected,
+        ),
+        None => {
+            let width = font.measure_str(label, None).0;
+            canvas.save();
+            canvas.clip_rect(rect.with_inset((2., 0.)), None, true);
+            canvas.draw_str(
+                label,
+                (
+                    (rect.center_x() - width * 0.5).max(rect.left + 3.),
+                    rect.center_y() + 4.5,
+                ),
+                font,
+                &fill(color),
+            );
+            canvas.restore();
+        }
+    }
+}
+
+fn icon(canvas: &Canvas, button: Button, x: f32, y: f32, font: &Font, color: Color, locked: bool) {
     let pen = stroke(color, 1.45);
     let line = |x1: f32, y1: f32, x2: f32, y2: f32| {
         canvas.draw_line((x + x1, y + y1), (x + x2, y + y2), &pen);
@@ -201,11 +285,29 @@ fn icon(canvas: &Canvas, button: Button, x: f32, y: f32, font: &Font, color: Col
             line(7., 0., 3.5, 4.8);
             line(0., -4., 0., 4.);
         }
+        Button::Outline => {
+            for (start, end, y) in [(-4., 6., -5.), (-1., 6., 0.), (-4., 6., 5.)] {
+                line(start, y, end, y);
+                dot(start - 3., y, 0.9);
+            }
+        }
         Button::Overflow | Button::View => {
             line(-4.5, -2., 0., 2.);
             line(0., 2., 4.5, -2.);
         }
-        Button::ViewSource | Button::ViewReadOnly | Button::ViewSplit | Button::ViewVisual => {
+        Button::ReadOnly => {
+            rect(-6., -1., 12., 8., 1.5);
+            if locked {
+                rect(-3.5, -6.5, 7., 5.5, 2.);
+            } else {
+                line(-3.5, -1., -3.5, -4.5);
+                line(-3.5, -4.5, -1.5, -6.5);
+                line(-1.5, -6.5, 1.5, -6.5);
+                line(1.5, -6.5, 3.5, -4.5);
+            }
+            dot(0., 3., 0.85);
+        }
+        Button::ViewSource | Button::ViewSplit | Button::ViewVisual => {
             rect(-7., -6., 14., 12., 1.8);
             match button {
                 Button::ViewSource => {
@@ -213,10 +315,6 @@ fn icon(canvas: &Canvas, button: Button, x: f32, y: f32, font: &Font, color: Col
                     line(-4., 0., -2., 2.);
                     line(2., -2., 4., 0.);
                     line(4., 0., 2., 2.);
-                }
-                Button::ViewReadOnly => {
-                    line(-4., -2., 4., -2.);
-                    line(-4., 1.5, 4., 1.5);
                 }
                 Button::ViewSplit => line(0., -5.5, 0., 5.5),
                 _ => {

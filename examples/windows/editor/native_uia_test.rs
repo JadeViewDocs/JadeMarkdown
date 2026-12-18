@@ -22,8 +22,10 @@ pub(super) const EDITED: &str = "## 新标题\n\n新的正文😀。\n";
 
 pub enum Probe {
     Visual,
-    #[cfg(not(feature = "editor-toolbar"))]
-    ReadOnly,
+    #[cfg(feature = "editor-toolbar")]
+    Configured,
+    #[cfg(feature = "editor-toolbar")]
+    Empty,
     Finish,
 }
 
@@ -117,6 +119,29 @@ unsafe fn probe(uia: &IUIAutomation, hwnd: HWND, proxy: &EventLoopProxy<Wake>, e
         unsafe { value.CurrentValue() }.unwrap().to_string(),
         expected
     );
+    let lock: IUIAutomationTogglePattern = unsafe {
+        find(uia, hwnd, "只读")
+            .unwrap()
+            .GetCurrentPatternAs(UIA_TogglePatternId)
+            .unwrap()
+    };
+    assert_eq!(
+        unsafe { lock.CurrentToggleState() }.unwrap(),
+        ToggleState_Off
+    );
+    unsafe { lock.Toggle() }.unwrap();
+    let _ = wait("Source continues to exist as readonly", || unsafe {
+        value.CurrentIsReadOnly().ok().filter(|v| v.as_bool())
+    });
+    let _ = unsafe { value.SetValue(&BSTR::from("read-only write must not succeed")) };
+    unsafe { lock.Toggle() }.unwrap();
+    let _ = wait("source unlocked without change", || unsafe {
+        value.CurrentIsReadOnly().ok().filter(|v| !v.as_bool())
+    });
+    assert_eq!(
+        unsafe { value.CurrentValue() }.unwrap().to_string(),
+        expected
+    );
     let source_text = unsafe { text(&source) };
     let selected = unsafe { selection(&source_text) };
     assert_eq!(
@@ -133,7 +158,7 @@ unsafe fn probe(uia: &IUIAutomation, hwnd: HWND, proxy: &EventLoopProxy<Wake>, e
         .as_bool()));
     #[cfg(feature = "editor-toolbar")]
     {
-        for label in ["仅源码", "只读", "双栏", "可视化"] {
+        for label in ["仅源码", "双栏", "可视化"] {
             let element = unsafe { find(uia, hwnd, label) }.unwrap();
             assert_eq!(
                 unsafe { element.CurrentControlType() }.unwrap(),
@@ -220,23 +245,18 @@ unsafe fn probe(uia: &IUIAutomation, hwnd: HWND, proxy: &EventLoopProxy<Wake>, e
             .is_err()
     );
 
-    #[cfg(feature = "editor-toolbar")]
-    let read_only_tab: IUIAutomationSelectionItemPattern = unsafe {
-        find(uia, hwnd, "只读")
-            .unwrap()
-            .GetCurrentPatternAs(UIA_SelectionItemPatternId)
-            .unwrap()
-    };
-    #[cfg(feature = "editor-toolbar")]
-    unsafe { read_only_tab.Select() }.unwrap();
-    #[cfg(not(feature = "editor-toolbar"))]
-    proxy.send_event(Wake::Probe(Probe::ReadOnly)).ok().unwrap();
-    let preview = wait("standalone ReadOnly view", || unsafe {
-        find(uia, hwnd, "只读预览")
-    });
+    unsafe { lock.Toggle() }.unwrap();
+    let preview = wait(
+        "locked Visual content without changing the view",
+        || unsafe { find(uia, hwnd, "可视化（只读）") },
+    );
     assert_eq!(
         unsafe { preview.CurrentControlType() }.unwrap(),
         UIA_DocumentControlTypeId
+    );
+    assert_eq!(
+        unsafe { lock.CurrentToggleState() }.unwrap(),
+        ToggleState_On
     );
     assert!(unsafe { find(uia, hwnd, "可视化编辑") }.is_none());
     assert!(unsafe {
@@ -245,15 +265,64 @@ unsafe fn probe(uia: &IUIAutomation, hwnd: HWND, proxy: &EventLoopProxy<Wake>, e
     .map_or(true, |pattern| unsafe { pattern.CurrentIsReadOnly() }
         .unwrap()
         .as_bool()));
-    #[cfg(not(feature = "editor-toolbar"))]
-    assert!(unsafe { find(uia, hwnd, "视图，当前只读") }.is_some());
     #[cfg(feature = "editor-toolbar")]
-    assert!(unsafe { read_only_tab.CurrentIsSelected() }
-        .unwrap()
-        .as_bool());
+    {
+        let view: IUIAutomationSelectionItemPattern = unsafe {
+            find(uia, hwnd, "可视化")
+                .unwrap()
+                .GetCurrentPatternAs(UIA_SelectionItemPatternId)
+                .unwrap()
+        };
+        assert!(unsafe { view.CurrentIsSelected() }.unwrap().as_bool());
+    }
+    #[cfg(not(feature = "editor-toolbar"))]
+    assert!(unsafe { find(uia, hwnd, "视图，当前可视化") }.is_some());
     #[cfg(feature = "editor-toolbar")]
     {
         let bold = unsafe { find(uia, hwnd, "加粗") }.unwrap();
         assert!(!unsafe { bold.CurrentIsEnabled() }.unwrap().as_bool());
+        proxy
+            .send_event(Wake::Probe(Probe::Configured))
+            .ok()
+            .unwrap();
+        let custom = wait("host-custom toolbar command", || unsafe {
+            find(uia, hwnd, "应用统计")
+        });
+        let source_tab = unsafe { find(uia, hwnd, "仅源码") }.unwrap();
+        assert!(
+            unsafe { custom.CurrentBoundingRectangle() }.unwrap().left
+                < unsafe { source_tab.CurrentBoundingRectangle() }
+                    .unwrap()
+                    .left
+        );
+        use windows_uia::core::Interface;
+        let described: IUIAutomationElement6 = custom.cast().unwrap();
+        assert_eq!(
+            unsafe { described.CurrentFullDescription() }
+                .unwrap()
+                .to_string(),
+            "由宿主处理此命令"
+        );
+        let checked = unsafe { find(uia, hwnd, "示例标记") }.unwrap();
+        let toggle: IUIAutomationTogglePattern =
+            unsafe { checked.GetCurrentPatternAs(UIA_TogglePatternId) }.unwrap();
+        assert_eq!(
+            unsafe { toggle.CurrentToggleState() }.unwrap(),
+            ToggleState_On
+        );
+        assert!(!unsafe { checked.CurrentIsEnabled() }.unwrap().as_bool());
+        let action: IUIAutomationInvokePattern =
+            unsafe { custom.GetCurrentPatternAs(UIA_InvokePatternId) }.unwrap();
+        unsafe { action.Invoke() }.unwrap();
+        proxy.send_event(Wake::Probe(Probe::Empty)).ok().unwrap();
+        wait(
+            "the runtime-empty toolbar publishes no UIA nodes",
+            || unsafe {
+                (find(uia, hwnd, "编辑器工具栏").is_none()
+                    && find(uia, hwnd, "应用统计").is_none()
+                    && find(uia, hwnd, "可视化编辑").is_some())
+                .then_some(())
+            },
+        );
     }
 }

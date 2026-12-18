@@ -377,3 +377,45 @@ fn visual_planner_formats_safe_headings_and_rejects_ambiguous_ranges() {
         Err(EditError::InvalidBoundary)
     );
 }
+
+#[test]
+fn readonly_is_a_core_lock_and_does_not_consume_history_or_positions() {
+    let mut editor = Editor::new(String::new());
+    editor.insert_source("正文😀").unwrap();
+    editor
+        .set_selection(Selection {
+            anchor: 0,
+            focus: editor.source().len(),
+        })
+        .unwrap();
+    let state = editor.state();
+    let visual = VisualDocument::new(&editor, Default::default());
+    editor.set_read_only(true);
+    assert!(editor.is_read_only());
+    assert_eq!(
+        editor.state(),
+        EditorState {
+            can_undo: false,
+            can_redo: false,
+            ..state
+        }
+    );
+    assert_eq!(editor.insert_source("不能写入"), Err(EditError::ReadOnly));
+    assert_eq!(editor.delete_source(false), Err(EditError::ReadOnly));
+    assert_eq!(
+        editor.replace(editor.revision(), 0..0, "x", Selection::caret(1)),
+        Err(EditError::ReadOnly)
+    );
+    assert!(!editor.can_format(FormatSurface::Source, MarkdownCommand::Bold));
+    assert_eq!(
+        editor.format(FormatSurface::Source, MarkdownCommand::Bold),
+        Err(EditError::ReadOnly)
+    );
+    assert_eq!(visual.insert(&mut editor, "x"), Err(EditError::ReadOnly));
+    assert!(!editor.undo() && !editor.redo());
+    assert_eq!(editor.source(), "正文😀");
+    editor.set_read_only(false);
+    assert_eq!(editor.state(), state);
+    assert!(editor.undo());
+    assert!(editor.source().is_empty());
+}

@@ -6,9 +6,9 @@ mod presentation;
 mod projection;
 mod scroll;
 mod source;
-mod views;
 #[cfg(feature = "editor-toolbar")]
 pub mod toolbar;
+mod views;
 
 pub use commands::{FormatSurface, MarkdownCommand};
 pub use events::{EditorEdit, EditorEditKind, EditorEvent, EditorObserver, EditorState};
@@ -20,7 +20,10 @@ pub use presentation::EditorPresentation;
 pub use projection::{Format, VisualDocument, VisualPosition};
 pub use scroll::{synchronized_edge, ScrollAnchor, ScrollSpan};
 pub use source::SourceDocument;
-pub use views::{EditorLanguage, EditorView};
+pub use views::{
+    EditorLanguage, EditorView, EditorViewEvent, EditorViewFocus, EditorViewObserver,
+    EditorViewState, EditorViewUpdates,
+};
 
 use std::{fmt, ops::Range, sync::Arc};
 
@@ -49,6 +52,7 @@ impl Selection {
 pub enum EditError {
     Stale,
     InvalidBoundary,
+    ReadOnly,
     Unsupported,
 }
 
@@ -57,6 +61,7 @@ impl fmt::Display for EditError {
         f.write_str(match self {
             Self::Stale => "The source has changed since this edit was prepared.",
             Self::InvalidBoundary => "The edit splits a UTF-8 character, CRLF, or byte-order mark.",
+            Self::ReadOnly => "The editor is read-only.",
             Self::Unsupported => "Edit this Markdown construct in the Source / Preview view.",
         })
     }
@@ -87,6 +92,7 @@ pub struct Editor {
     version: u64,
     saved_version: u64,
     selection: Selection,
+    read_only: bool,
     undo: Vec<History>,
     redo: Vec<History>,
     history_bytes: usize,
@@ -103,6 +109,7 @@ impl Editor {
             version: 0,
             saved_version: 0,
             selection: Selection::caret(start),
+            read_only: false,
             undo: Vec::new(),
             redo: Vec::new(),
             history_bytes: 0,
@@ -129,11 +136,23 @@ impl Editor {
     pub fn is_dirty(&self) -> bool {
         self.version != self.saved_version
     }
+    /// Read-only is per editor session, independent of its mounted view.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Preserve the document, revision, selection and history. Report the
+    /// mode/lock change through the host's view observer, not a document edit.
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
+    }
+
+    /// History is retained when read-only, but cannot be executed until unlocked.
     pub fn can_undo(&self) -> bool {
-        !self.undo.is_empty()
+        !self.read_only && !self.undo.is_empty()
     }
     pub fn can_redo(&self) -> bool {
-        !self.redo.is_empty()
+        !self.read_only && !self.redo.is_empty()
     }
     /// Current API-visible state; the host can read it before subscribing.
     pub fn state(&self) -> EditorState {
@@ -228,6 +247,9 @@ impl Editor {
         text: &str,
         selection: Selection,
     ) -> Result<bool, EditError> {
+        if self.read_only {
+            return Err(EditError::ReadOnly);
+        }
         if self.revision != expected {
             return Err(EditError::Stale);
         }
@@ -290,6 +312,9 @@ impl Editor {
     }
 
     fn travel(&mut self, redo: bool) -> bool {
+        if self.read_only {
+            return false;
+        }
         let observed = self.observed_state();
         let entry = if redo {
             self.redo.pop()
@@ -344,6 +369,9 @@ impl Editor {
         new: &str,
         view_selection: Selection,
     ) -> Result<bool, EditError> {
+        if self.read_only {
+            return Err(EditError::ReadOnly);
+        }
         if expected != self.revision || normalized_source(self.source()).as_ref() != old {
             return Err(EditError::Stale);
         }

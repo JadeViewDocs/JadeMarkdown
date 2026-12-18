@@ -17,11 +17,19 @@ pub struct Viewport {
     pub scale: f32,
     pub width: f32,
     pub height: f32,
+    pub toolbar_height: f32,
     pub area: Rect,
     pub source: Option<Rect>,
 }
 impl Viewport {
-    pub fn new(mode: Mode, width: u32, height: u32, scale: f32, split: f32) -> Self {
+    pub fn new(
+        mode: Mode,
+        width: u32,
+        height: u32,
+        scale: f32,
+        split: f32,
+        toolbar_height: f32,
+    ) -> Self {
         let width = width as f32 / scale;
         let height = height as f32 / scale;
         let left = if mode == Mode::Split {
@@ -29,7 +37,7 @@ impl Viewport {
         } else {
             0.
         };
-        let top = if mode == Mode::Split { 72. } else { 46. };
+        let top = toolbar_height + if mode == Mode::Split { 26. } else { 0. };
         let area = Rect::from_ltrb(
             left,
             top,
@@ -40,6 +48,7 @@ impl Viewport {
             scale,
             width,
             height,
+            toolbar_height,
             area,
             source: match mode {
                 Mode::Source => Some(area),
@@ -58,7 +67,7 @@ impl Viewport {
 
     pub fn divider_hit(self, [x, y]: [f32; 2]) -> bool {
         self.source.is_some_and(|r| r.right < self.area.left)
-            && y >= 46.
+            && y >= self.toolbar_height
             && y < self.area.bottom
             && (x - self.area.left).abs() <= DIVIDER_HIT_SLOP
     }
@@ -74,7 +83,27 @@ pub fn document_point(area: Rect, [x, y]: [f32; 2], scroll: f32) -> Option<[f32;
 }
 
 #[cfg(feature = "editor-toolbar")]
-pub use jade_markdown::editor::toolbar::{Button, ToolbarState};
+pub use jade_markdown::editor::toolbar::{Button, ToolbarItemId as ControlId, ToolbarState};
+
+#[cfg(not(feature = "editor-toolbar"))]
+pub type ControlId = Button;
+
+pub fn builtin(button: Button) -> ControlId {
+    #[cfg(feature = "editor-toolbar")]
+    return ControlId::Builtin(button);
+    #[cfg(not(feature = "editor-toolbar"))]
+    button
+}
+
+pub fn as_builtin(control: ControlId) -> Option<Button> {
+    #[cfg(feature = "editor-toolbar")]
+    return match control {
+        ControlId::Builtin(button) => Some(button),
+        ControlId::Custom(_) => None,
+    };
+    #[cfg(not(feature = "editor-toolbar"))]
+    Some(control)
+}
 
 #[cfg(not(feature = "editor-toolbar"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +113,7 @@ pub enum Button {
     Open,
     Save,
     SourceAt,
+    ReadOnly,
 }
 
 #[cfg(not(feature = "editor-toolbar"))]
@@ -94,6 +124,7 @@ impl Button {
             Self::Open => "打开",
             Self::Save => "保存",
             Self::SourceAt => "编辑源码",
+            Self::ReadOnly => "只读",
         }
     }
 
@@ -103,6 +134,7 @@ impl Button {
             Self::Open => "Ctrl+O",
             Self::Save => "Ctrl+S",
             Self::SourceAt => "",
+            Self::ReadOnly => "Ctrl+Shift+L",
         }
     }
 }
@@ -111,6 +143,7 @@ impl Button {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ToolbarState {
     pub mode: Mode,
+    pub read_only: bool,
     pub blocked: bool,
     pub hovered: Option<Button>,
     pub pressed: Option<Button>,
@@ -121,20 +154,11 @@ pub struct ToolbarState {
 impl ToolbarState {
     pub fn enabled(self, button: Button) -> bool {
         match button {
-            Button::View | Button::Open => true,
-            Button::Save => self.mode != Mode::ReadOnly,
+            Button::View | Button::Open | Button::ReadOnly => true,
+            Button::Save => !self.read_only,
             Button::SourceAt => self.blocked,
         }
     }
-}
-
-#[cfg(feature = "editor-toolbar")]
-pub fn buttons(width: f32, state: ToolbarState) -> Vec<(Button, Rect)> {
-    jade_markdown::editor::toolbar::layout_toolbar(width, state)
-        .items
-        .into_iter()
-        .map(|item| (item.button, item.bounds))
-        .collect()
 }
 
 #[cfg(not(feature = "editor-toolbar"))]
@@ -144,27 +168,24 @@ pub fn buttons(_: f32, state: ToolbarState) -> Vec<(Button, Rect)> {
         (Button::View, Rect::from_xywh(14., 8., 126., 30.)),
         (Button::Open, Rect::from_xywh(156., 8., 60., 30.)),
         (Button::Save, Rect::from_xywh(218., 8., 59., 30.)),
+        (Button::ReadOnly, Rect::from_xywh(281., 8., 60., 30.)),
     ];
     if state.blocked {
-        items.push((Button::SourceAt, Rect::from_xywh(292., 8., 74., 30.)));
+        items.push((Button::SourceAt, Rect::from_xywh(345., 8., 74., 30.)));
     }
     items
 }
 
+#[cfg(not(feature = "editor-toolbar"))]
 pub fn button_at(at: [f32; 2], width: f32, state: ToolbarState) -> Option<Button> {
-    #[cfg(feature = "editor-toolbar")]
-    return jade_markdown::editor::toolbar::layout_toolbar(width, state).hit(at);
-    #[cfg(not(feature = "editor-toolbar"))]
     buttons(width, state)
         .into_iter()
         .find(|(_, r)| r.contains(Point::new(at[0], at[1])))
         .map(|(b, _)| b)
 }
 
+#[cfg(not(feature = "editor-toolbar"))]
 pub fn view_menu_bounds(width: f32, state: ToolbarState) -> Rect {
-    #[cfg(feature = "editor-toolbar")]
-    return jade_markdown::editor::toolbar::layout_toolbar(width, state).view_anchor;
-    #[cfg(not(feature = "editor-toolbar"))]
     buttons(width, state)[0].1
 }
 
@@ -288,6 +309,10 @@ pub struct PaintFrame<'a> {
     pub editing_source: bool,
     pub status: &'a str,
     pub toolbar: ToolbarState,
+    #[cfg(feature = "editor-toolbar")]
+    pub toolbar_config: &'a jade_markdown::editor::toolbar::ToolbarConfig,
+    #[cfg(feature = "editor-toolbar")]
+    pub toolbar_interaction: jade_markdown::editor::toolbar::ToolbarInteraction,
     pub font: &'a Font,
 }
 
@@ -304,13 +329,16 @@ fn label(canvas: &Canvas, font: &Font, text: &str, p: (f32, f32), color: Color) 
 fn paint_toolbar(canvas: &Canvas, frame: &PaintFrame<'_>) {
     #[cfg(feature = "editor-toolbar")]
     {
-        let state = frame.toolbar;
-        let layout = jade_markdown::editor::toolbar::layout_toolbar(frame.viewport.width, state);
-        jade_markdown::editor::toolbar::paint_toolbar(
+        let layout = jade_markdown::editor::toolbar::layout_configured_toolbar(
+            frame.viewport.width,
+            frame.toolbar,
+            frame.toolbar_config,
+        );
+        jade_markdown::editor::toolbar::paint_configured_toolbar(
             canvas,
             frame.viewport.width,
             &layout,
-            state,
+            frame.toolbar_interaction,
             frame.font,
             Default::default(),
         );
@@ -328,7 +356,10 @@ fn paint_toolbar(canvas: &Canvas, frame: &PaintFrame<'_>) {
                 button.label(UI_LANGUAGE).to_owned()
             };
             let enabled = state.enabled(button);
-            if enabled && [state.hovered, state.pressed, state.focused].contains(&Some(button)) {
+            if enabled
+                && (button == Button::ReadOnly && state.read_only
+                    || [state.hovered, state.pressed, state.focused].contains(&Some(button)))
+            {
                 canvas.draw_round_rect(rect, 5., 5., &solid(Color::from_rgb(227, 237, 248)));
             }
             label(
@@ -368,33 +399,43 @@ pub fn paint(
         let line = solid(Color::from_rgb(218, 224, 231));
         c.clear(Color::WHITE);
         c.scale((v.scale, v.scale));
-        c.draw_rect(
-            Rect::from_wh(v.width, 46.),
-            &solid(Color::from_rgb(247, 249, 252)),
-        );
-        c.draw_rect(Rect::from_xywh(0., 45., v.width, 1.), &line);
-        paint_toolbar(c, &frame);
+        if v.toolbar_height > 0. {
+            c.draw_rect(
+                Rect::from_wh(v.width, v.toolbar_height),
+                &solid(Color::from_rgb(247, 249, 252)),
+            );
+            c.draw_rect(
+                Rect::from_xywh(0., v.toolbar_height - 1., v.width, 1.),
+                &line,
+            );
+            paint_toolbar(c, &frame);
+        }
         if frame.mode == Mode::Split {
             c.draw_rect(
-                Rect::from_xywh(0., 46., v.width, 26.),
+                Rect::from_xywh(0., v.toolbar_height, v.width, 26.),
                 &solid(Color::from_rgb(249, 251, 253)),
             );
             c.draw_rect(
-                Rect::from_xywh(v.area.left - 1., 46., 1., (v.height - 73.).max(1.)),
+                Rect::from_xywh(
+                    v.area.left - 1.,
+                    v.toolbar_height,
+                    1.,
+                    (v.height - v.toolbar_height - 27.).max(1.),
+                ),
                 &line,
             );
             label(
                 c,
                 frame.font,
                 "Markdown 源码",
-                (12., 64.),
+                (12., v.toolbar_height + 18.),
                 if frame.editing_source { blue } else { hint },
             );
             label(
                 c,
                 frame.font,
                 "只读预览",
-                (v.area.left + 12., 64.),
+                (v.area.left + 12., v.toolbar_height + 18.),
                 if frame.editing_source { hint } else { blue },
             );
         }
@@ -460,24 +501,25 @@ mod toolbar_tests {
     fn divider_respects_both_minimums_and_logical_width() {
         for scale in [1., 1.25, 2.] {
             let width = (532. * scale) as u32;
-            let left = Viewport::new(Mode::Split, width, 600, scale, 0.);
-            let right = Viewport::new(Mode::Split, width, 600, scale, 1.);
+            let left = Viewport::new(Mode::Split, width, 600, scale, 0., 46.);
+            let right = Viewport::new(Mode::Split, width, 600, scale, 1., 46.);
             assert_eq!(left.source.unwrap().width(), MIN_PANE_WIDTH);
             assert_eq!(right.area.width(), MIN_PANE_WIDTH);
             assert!(left.divider_hit([left.area.left - 4., 70.]));
             assert!(!left.divider_hit([left.area.left + 6., 70.]));
             assert!(!left.divider_hit([left.area.left, 20.]));
         }
-        let changed = Viewport::new(Mode::Split, 1120, 760, 1., 0.60);
+        let changed = Viewport::new(Mode::Split, 1120, 760, 1., 0.60, 46.);
         let resized = Viewport::new(
             Mode::Split,
             1000,
             760,
             1.,
             changed.divider_ratio(changed.area.left),
+            46.,
         );
         assert_eq!(resized.area.left, 600.);
-        assert!(!Viewport::new(Mode::Visual, 1120, 760, 1., 0.60).divider_hit([672., 80.]));
+        assert!(!Viewport::new(Mode::Visual, 1120, 760, 1., 0.60, 46.).divider_hit([672., 80.]));
     }
 
     #[cfg(not(feature = "editor-toolbar"))]
@@ -485,6 +527,7 @@ mod toolbar_tests {
     fn only_shell_controls_exist_without_the_toolbar_feature() {
         let state = ToolbarState {
             mode: Mode::Split,
+            read_only: false,
             blocked: false,
             hovered: None,
             pressed: None,
@@ -493,7 +536,7 @@ mod toolbar_tests {
         let items = buttons(530., state);
         assert_eq!(
             items.iter().map(|item| item.0).collect::<Vec<_>>(),
-            [Button::View, Button::Open, Button::Save]
+            [Button::View, Button::Open, Button::Save, Button::ReadOnly]
         );
         for (button, bounds) in items {
             assert_eq!(

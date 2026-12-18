@@ -10,7 +10,12 @@ pub(super) struct PressedRenderAction {
 }
 
 impl App {
-    fn shown_rich(&self) -> Option<(&view::Page<jade_markdown::editor::VisualDocument>, [f32; 2])> {
+    fn shown_rich(
+        &self,
+    ) -> Option<(
+        &view::Page<std::sync::Arc<jade_markdown::editor::VisualDocument>>,
+        [f32; 2],
+    )> {
         let shown = self
             .displayed
             .filter(|v| v.revision == self.editor.revision())?;
@@ -31,7 +36,7 @@ impl App {
     }
 
     pub(super) fn preview_link_hover(&self) -> bool {
-        self.mode.rich_read_only()
+        self.rendered_read_only()
             && self.shown_rich().is_some_and(|(page, point)| {
                 page.layout()
                     .is_some_and(|layout| layout.link_at(point).is_some())
@@ -43,7 +48,7 @@ impl App {
             return false;
         };
         let copy = self.code_copy_hit().map(|code| code.index);
-        if self.mode.rich_read_only() || copy.is_some() {
+        if self.rendered_read_only() || copy.is_some() {
             self.render_press = Some(PressedRenderAction {
                 generation: page.generation,
                 pointer: self.pointer,

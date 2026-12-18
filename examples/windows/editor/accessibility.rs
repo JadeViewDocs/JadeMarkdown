@@ -1,15 +1,17 @@
 //! Bind committed editor views and the host's command bar to Windows UIA.
+#[cfg(not(feature = "editor-toolbar"))]
+use super::view::{self, Button};
 use super::{
     positions,
-    view::{self, Button, ToolbarState},
+    view::{ControlId, ToolbarState},
     App, Target, Viewport, Wake,
 };
 use accesskit::{Action, TreeId};
 #[cfg(not(feature = "editor-toolbar"))]
-use accesskit::{HasPopup, Node, NodeId, Rect, Role, TreeUpdate};
+use accesskit::{HasPopup, Node, NodeId, Rect, Role, Toggled, TreeUpdate};
 #[cfg(feature = "editor-toolbar")]
 use jade_markdown::platform::windows::editor_toolbar::automation::{
-    attach_toolbar, button_id as command_id,
+    attach_toolbar, item_id as command_id,
 };
 use jade_markdown::{
     accessibility::windows::{
@@ -29,14 +31,9 @@ fn command_id(button: Button) -> NodeId {
     NodeId(COMMANDS.0 + button as u64)
 }
 
+#[cfg(not(feature = "editor-toolbar"))]
 fn popup_button(button: Button) -> bool {
-    if button == Button::View {
-        return true;
-    }
-    #[cfg(feature = "editor-toolbar")]
-    return button == Button::Overflow;
-    #[cfg(not(feature = "editor-toolbar"))]
-    false
+    button == Button::View
 }
 
 #[cfg(not(feature = "editor-toolbar"))]
@@ -71,6 +68,13 @@ fn attach_commands(
         } else {
             node.set_label(button.label(super::UI_LANGUAGE));
         }
+        if button == Button::ReadOnly {
+            node.set_toggled(if toolbar.read_only {
+                Toggled::True
+            } else {
+                Toggled::False
+            });
+        }
         if popup_button(button) {
             node.set_has_popup(HasPopup::Menu);
             node.set_expanded(popup == Some(button));
@@ -104,10 +108,15 @@ fn attach_commands(
 pub(super) struct Bridge {
     provider: Provider,
     state: EditorAccessibility,
-    chrome: Option<(ToolbarState, f32, f32, Option<Button>)>,
+    chrome: Option<(ToolbarState, f32, f32, f32, Option<ControlId>)>,
 }
 
 impl Bridge {
+    #[cfg(feature = "editor-toolbar")]
+    pub(super) fn invalidate_toolbar(&mut self) {
+        self.chrome = None;
+    }
+
     pub(super) fn new(hwnd: NonZeroIsize, proxy: EventLoopProxy<Wake>) -> Self {
         let provider = unsafe {
             Provider::install(hwnd, move |request| {
@@ -126,7 +135,7 @@ impl App {
     fn active_uia_pane(&self) -> Pane {
         match self.active {
             Target::Source => Pane::Source,
-            Target::Rich if self.mode.rich_read_only() => Pane::Preview,
+            Target::Rich if self.rendered_read_only() => Pane::Preview,
             Target::Rich => Pane::Visual,
         }
     }
@@ -153,12 +162,30 @@ impl App {
             pressed: None,
             ..self.toolbar_state()
         };
+        #[cfg(feature = "editor-toolbar")]
+        let configured = jade_markdown::editor::toolbar::layout_configured_toolbar(
+            viewport.width,
+            toolbar,
+            &self.toolbar_config,
+        );
         let focused_button = self
             .toolbar_focus
-            .filter(|&b| toolbar.enabled(b))
+            .filter(|&id| {
+                if viewport.toolbar_height == 0. {
+                    return false;
+                }
+                #[cfg(feature = "editor-toolbar")]
+                return configured
+                    .items
+                    .iter()
+                    .any(|item| item.id == id && item.enabled);
+                #[cfg(not(feature = "editor-toolbar"))]
+                toolbar.enabled(id)
+            })
             .map(command_id);
         let is_editable = self.editable();
         let rich_selection = self.rich_selection();
+        let rich_read_only = self.rendered_read_only();
         let bridge = self.accessibility.as_mut().unwrap();
         let project =
             |area: jade_markdown::skia::Rect, scroll: f32, content_bottom: f32| Projection {
@@ -192,7 +219,6 @@ impl App {
                 source_value: Some(&self.editor.source()[self.editor.editable_start()..]),
             })
         });
-        let rich_read_only = self.mode.rich_read_only();
         let rich = self.page.as_ref().and_then(|page| {
             let layout = page.layout()?;
             let document = page.projection.reader();
@@ -206,8 +232,10 @@ impl App {
                     projection: project(viewport.area, self.rich_scroll, layout.content_bottom()),
                 },
                 document,
-                label: if rich_read_only {
+                label: if self.mode.rich_read_only() {
                     "只读预览"
+                } else if self.editor.is_read_only() {
+                    "可视化（只读）"
                 } else {
                     "可视化编辑"
                 },
@@ -222,7 +250,13 @@ impl App {
         } else {
             (None, rich)
         };
-        let chrome = (toolbar, viewport.scale, viewport.width, self.open_menu);
+        let chrome = (
+            toolbar,
+            viewport.scale,
+            viewport.width,
+            viewport.toolbar_height,
+            self.open_menu,
+        );
         let changed = bridge.chrome != Some(chrome);
         if let Some(frame) = bridge.state.present(
             [source, preview, visual],
@@ -233,20 +267,22 @@ impl App {
                 #[cfg(feature = "editor-toolbar")]
                 attach_toolbar(
                     tree,
-                    &jade_markdown::editor::toolbar::layout_toolbar(viewport.width, toolbar),
+                    &configured,
                     super::UI_LANGUAGE,
                     toolbar.mode,
                     viewport.scale,
                     self.open_menu,
                 );
                 #[cfg(not(feature = "editor-toolbar"))]
-                attach_commands(
-                    tree,
-                    toolbar,
-                    viewport.width,
-                    viewport.scale,
-                    self.open_menu,
-                );
+                if viewport.toolbar_height > 0. {
+                    attach_commands(
+                        tree,
+                        toolbar,
+                        viewport.width,
+                        viewport.scale,
+                        self.open_menu,
+                    );
+                }
             },
         ) {
             bridge.chrome = Some(chrome);
@@ -263,18 +299,37 @@ impl App {
                     .is_some_and(|b| b.state.needed())
             {
                 let width = self.viewport().map_or(530., |v| v.width);
-                if let Some((button, _)) = view::buttons(width, self.toolbar_state())
+                #[cfg(feature = "editor-toolbar")]
+                let item = self
+                    .configured_toolbar(width)
+                    .items
                     .into_iter()
+                    .find(|item| action.target_node == command_id(item.id))
+                    .map(|item| (item.id, item.popup, item.enabled));
+                #[cfg(not(feature = "editor-toolbar"))]
+                let item = (self.toolbar_height() > 0.)
+                    .then(|| view::buttons(width, self.toolbar_state()))
+                    .into_iter()
+                    .flatten()
                     .find(|(button, _)| action.target_node == command_id(*button))
-                {
-                    match action.action {
-                        Action::Click if !popup_button(button) => self.button(button),
-                        Action::Expand if popup_button(button) => self.button(button),
-                        Action::Focus if self.toolbar_state().enabled(button) => {
-                            self.set_toolbar_focus(Some(button));
-                            self.focus_window_for_accessibility();
+                    .map(|(button, _)| {
+                        (
+                            button,
+                            popup_button(button),
+                            self.toolbar_state().enabled(button),
+                        )
+                    });
+                if let Some((id, popup, enabled)) = item {
+                    if enabled {
+                        match action.action {
+                            Action::Click if !popup => self.activate_control(id),
+                            Action::Expand if popup => self.activate_control(id),
+                            Action::Focus => {
+                                self.set_toolbar_focus(Some(id));
+                                self.focus_window_for_accessibility();
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                     return;
                 }

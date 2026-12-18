@@ -45,7 +45,7 @@ impl CommandPatch {
 impl Editor {
     /// Availability is checked by the same planner used to execute a command.
     pub fn can_format(&self, surface: FormatSurface<'_>, command: MarkdownCommand) -> bool {
-        prepare(self, surface, command).is_ok()
+        !self.is_read_only() && prepare(self, surface, command).is_ok()
     }
 
     pub fn format(
@@ -53,6 +53,9 @@ impl Editor {
         surface: FormatSurface<'_>,
         command: MarkdownCommand,
     ) -> Result<bool, EditError> {
+        if self.is_read_only() {
+            return Err(EditError::ReadOnly);
+        }
         prepare(self, surface, command)?.apply(self)
     }
 }

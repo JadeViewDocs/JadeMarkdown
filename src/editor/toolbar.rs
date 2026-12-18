@@ -4,7 +4,11 @@
 
 #[path = "toolbar_paint.rs"]
 mod paint;
-pub use paint::{paint_toolbar, ToolbarPalette};
+pub use paint::{paint_configured_toolbar, paint_toolbar, ToolbarPalette};
+
+#[path = "toolbar_config.rs"]
+mod config;
+pub use config::*;
 
 use super::{Editor, EditorLanguage, EditorView, FormatSurface, MarkdownCommand};
 use crate::skia::{Point, Rect};
@@ -35,13 +39,15 @@ impl Command {
             Self::Undo => editor.can_undo(),
             Self::Redo => editor.can_redo(),
             Self::Bold | Self::Italic => {
-                editable_visual_selection && !editor.selection().range().is_empty()
+                !editor.is_read_only()
+                    && editable_visual_selection
+                    && !editor.selection().range().is_empty()
             }
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[repr(u8)]
 pub enum Button {
     Open = 1,
@@ -59,12 +65,13 @@ pub enum Button {
     SourceAt,
     Overflow,
     ViewSource,
-    ViewReadOnly,
+    ReadOnly,
     ViewSplit,
     ViewVisual,
     View,
     HeadingTwo,
     HeadingThree,
+    Outline,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -78,6 +85,8 @@ pub enum ToolbarAction {
     LocateSource,
     ViewMenu,
     OverflowMenu,
+    OpenOutline,
+    ToggleReadOnly,
 }
 
 const FORMATS: [Button; 10] = [
@@ -106,12 +115,7 @@ const DIRECT: [Button; 12] = [
     Button::OrderedList,
     Button::InlineCode,
 ];
-const VIEWS: [Button; 4] = [
-    Button::ViewSource,
-    Button::ViewReadOnly,
-    Button::ViewSplit,
-    Button::ViewVisual,
-];
+const VIEWS: [Button; 3] = [Button::ViewVisual, Button::ViewSource, Button::ViewSplit];
 
 impl Button {
     pub fn action(self) -> ToolbarAction {
@@ -133,9 +137,10 @@ impl Button {
             Self::InlineCode => A::Format(MarkdownCommand::InlineCode),
             Self::SourceAt => A::LocateSource,
             Self::Overflow => A::OverflowMenu,
+            Self::Outline => A::OpenOutline,
             Self::View => A::ViewMenu,
             Self::ViewSource => A::SetView(EditorView::Source),
-            Self::ViewReadOnly => A::SetView(EditorView::ReadOnly),
+            Self::ReadOnly => A::ToggleReadOnly,
             Self::ViewSplit => A::SetView(EditorView::Split),
             Self::ViewVisual => A::SetView(EditorView::Visual),
         }
@@ -179,6 +184,10 @@ impl Button {
             (Self::SourceAt, SimplifiedChinese) => "编辑源码",
             (Self::Overflow, English) => "More commands",
             (Self::Overflow, SimplifiedChinese) => "更多命令",
+            (Self::ReadOnly, English) => "Read only",
+            (Self::ReadOnly, SimplifiedChinese) => "只读",
+            (Self::Outline, English) => "Outline",
+            (Self::Outline, SimplifiedChinese) => "文档大纲",
             (Self::View, English) => "View",
             (Self::View, SimplifiedChinese) => "视图",
             _ => unreachable!(),
@@ -196,6 +205,8 @@ impl Button {
             Self::Link => "Ctrl+K",
             Self::Overflow => "Alt+M",
             Self::View => "Alt+V",
+            Self::Outline => "Ctrl+Shift+O",
+            Self::ReadOnly => "Ctrl+Shift+L",
             button => match button.action() {
                 ToolbarAction::SetView(mode) => mode.shortcut(),
                 _ => "",
@@ -234,6 +245,7 @@ pub struct ToolbarState {
     pub mode: EditorView,
     pub language: EditorLanguage,
     pub blocked: bool,
+    pub read_only: bool,
     pub undo: bool,
     pub redo: bool,
     pub formats: FormatAvailability,
@@ -248,6 +260,7 @@ impl ToolbarState {
             mode,
             language,
             blocked: false,
+            read_only: false,
             undo: false,
             redo: false,
             formats: FormatAvailability::default(),
@@ -260,18 +273,21 @@ impl ToolbarState {
     pub fn enabled(self, button: Button) -> bool {
         match button.action() {
             ToolbarAction::OpenFile | ToolbarAction::SetView(_) | ToolbarAction::ViewMenu => true,
-            ToolbarAction::SaveFile => self.mode != EditorView::ReadOnly,
+            ToolbarAction::SaveFile => !self.read_only,
             ToolbarAction::LocateSource => self.blocked,
-            ToolbarAction::Undo => self.undo,
-            ToolbarAction::Redo => self.redo,
-            ToolbarAction::Format(_) => self.formats.contains(button),
-            ToolbarAction::OverflowMenu => true,
+            ToolbarAction::Undo => !self.read_only && self.undo,
+            ToolbarAction::Redo => !self.read_only && self.redo,
+            ToolbarAction::Format(_) => !self.read_only && self.formats.contains(button),
+            ToolbarAction::OverflowMenu
+            | ToolbarAction::OpenOutline
+            | ToolbarAction::ToggleReadOnly => true,
         }
     }
 
     pub fn selected(self, button: Button) -> Option<bool> {
         match button.action() {
             ToolbarAction::SetView(view) => Some(self.mode == view),
+            ToolbarAction::ToggleReadOnly => Some(self.read_only),
             _ => None,
         }
     }
@@ -354,11 +370,13 @@ pub fn layout_toolbar(width: f32, state: ToolbarState) -> ToolbarLayout {
     let raw_width = right - PAD;
     let segmented = raw_width >= CELL * 12.;
     let mode_width = if segmented {
-        CELL * 4.
+        CELL * 3.
     } else {
         CELL.min(raw_width)
     };
-    let mode_left = right - mode_width;
+    let lock_width = if raw_width >= CELL * 3. { CELL } else { 0. };
+    let outline_width = if raw_width >= CELL * 4. { CELL } else { 0. };
+    let mode_left = right - mode_width - lock_width - outline_width;
     let mut layout = ToolbarLayout {
         items: Vec::with_capacity(18),
         overflow: Vec::new(),
@@ -368,7 +386,7 @@ pub fn layout_toolbar(width: f32, state: ToolbarState) -> ToolbarLayout {
     if state.blocked {
         buttons.insert(4, Button::SourceAt);
     }
-    let spacing = 8.;
+    let spacing = if outline_width > 0. { 2. } else { 8. };
     let slots = ((mode_left - PAD - spacing).max(0.) / CELL).floor() as usize;
     // Heading levels 2/3 are available through overflow, not separate primary tools.
     let direct = buttons.len().min(slots.saturating_sub(1));
@@ -376,6 +394,12 @@ pub fn layout_toolbar(width: f32, state: ToolbarState) -> ToolbarLayout {
     layout
         .overflow
         .extend([Button::HeadingTwo, Button::HeadingThree]);
+    if lock_width == 0. {
+        layout.overflow.push(Button::ReadOnly);
+    }
+    if outline_width == 0. {
+        layout.overflow.push(Button::Outline);
+    }
     let overflow_enabled = layout.overflow.iter().any(|&button| state.enabled(button));
     let mut item = |button: Button, group, bounds| {
         layout.items.push(ToolbarItem {
@@ -390,7 +414,7 @@ pub fn layout_toolbar(width: f32, state: ToolbarState) -> ToolbarLayout {
             selected: state.selected(button),
             label: button.label(state.language),
             shortcut: button.shortcut(),
-            popup: matches!(button, Button::View | Button::Overflow),
+            popup: matches!(button, Button::View | Button::Overflow | Button::Outline),
         });
     };
     for (index, &button) in buttons[..direct].iter().enumerate() {
@@ -423,6 +447,20 @@ pub fn layout_toolbar(width: f32, state: ToolbarState) -> ToolbarLayout {
     } else if mode_width > 0. {
         item(Button::View, Group::Views, layout.view_anchor);
     }
+    if lock_width > 0. {
+        item(
+            Button::ReadOnly,
+            Group::Editing,
+            Rect::from_xywh(right - outline_width - lock_width, 8., lock_width, 28.),
+        );
+    }
+    if outline_width > 0. {
+        item(
+            Button::Outline,
+            Group::Editing,
+            Rect::from_xywh(right - outline_width, 8., outline_width, 28.),
+        );
+    }
     layout
 }
 
@@ -430,6 +468,62 @@ pub fn layout_toolbar(width: f32, state: ToolbarState) -> ToolbarLayout {
 mod tests {
     use super::*;
     use crate::editor::Selection;
+
+    #[test]
+    fn read_only_is_a_checked_action_not_a_content_view() {
+        let editor = Editor::new("text".into());
+        let mut state = ToolbarState::new(EditorView::Visual, EditorLanguage::English);
+        state.undo = true;
+        state.redo = true;
+        state.formats = FormatAvailability::for_selection(&editor, FormatSurface::Source);
+        state.read_only = true;
+        let layout = layout_toolbar(550., state);
+        assert_eq!(
+            EditorView::CHOICES,
+            [EditorView::Visual, EditorView::Source, EditorView::Split]
+        );
+        assert_eq!(
+            EditorView::CHOICES.map(EditorView::shortcut),
+            ["Ctrl+1", "Ctrl+2", "Ctrl+3"]
+        );
+        let views: Vec<_> = layout
+            .items
+            .iter()
+            .filter(|item| item.group == Group::Views)
+            .collect();
+        assert_eq!(
+            views.iter().map(|item| item.button).collect::<Vec<_>>(),
+            VIEWS
+        );
+        assert_eq!(
+            views
+                .iter()
+                .filter(|item| item.selected == Some(true))
+                .count(),
+            1
+        );
+        let lock = layout.item(Button::ReadOnly).unwrap();
+        assert!(lock.enabled && !lock.popup && lock.group != Group::Views);
+        assert_eq!(lock.selected, Some(true));
+        assert!(lock.bounds.left >= layout.view_anchor.right);
+        assert_eq!(lock.button.action(), ToolbarAction::ToggleReadOnly);
+        for button in [
+            Button::Save,
+            Button::Undo,
+            Button::Redo,
+            Button::Heading,
+            Button::Bold,
+        ] {
+            assert!(!layout.item(button).unwrap().enabled);
+        }
+        state.read_only = false;
+        assert_eq!(state.selected(Button::ReadOnly), Some(false));
+        assert!(
+            state.enabled(Button::Save)
+                && state.enabled(Button::Undo)
+                && state.enabled(Button::Redo)
+        );
+    }
 
     #[test]
     fn wide_primary_commands_and_narrow_overflow_are_real_and_nonoverlapping() {
