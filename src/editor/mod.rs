@@ -12,7 +12,7 @@ mod source;
 pub mod toolbar;
 mod views;
 
-pub use commands::{FormatSurface, MarkdownCommand};
+pub use commands::{FormatSurface, MarkdownCommand, VisualTyping};
 pub use events::{EditorEdit, EditorEditKind, EditorEvent, EditorObserver, EditorState};
 pub use find::{
     MAX_SOURCE_FIND_MATCHES, MAX_SOURCE_FIND_QUERY_BYTES, SourceFindCase, SourceFindError,
@@ -100,6 +100,7 @@ pub struct Editor {
     saved_version: u64,
     selection: Selection,
     read_only: bool,
+    visual_typing: VisualTyping,
     undo: Vec<History>,
     redo: Vec<History>,
     history_bytes: usize,
@@ -117,6 +118,7 @@ impl Editor {
             saved_version: 0,
             selection: Selection::caret(start),
             read_only: false,
+            visual_typing: VisualTyping::default(),
             undo: Vec::new(),
             redo: Vec::new(),
             history_bytes: 0,
@@ -152,6 +154,19 @@ impl Editor {
     /// mode/lock change through the host's view observer, not a document edit.
     pub fn set_read_only(&mut self, read_only: bool) {
         self.read_only = read_only;
+        if read_only {
+            self.clear_visual_typing();
+        }
+    }
+
+    /// Pending formatting for the next insertion at the current visual caret.
+    pub fn visual_typing(&self) -> VisualTyping {
+        self.visual_typing
+    }
+
+    /// Call on a surface switch or to cancel a pending formatting choice.
+    pub fn clear_visual_typing(&mut self) {
+        self.visual_typing = VisualTyping::default();
     }
 
     /// History is retained when read-only, but cannot be executed until unlocked.
@@ -241,6 +256,9 @@ impl Editor {
             return Err(EditError::InvalidBoundary);
         }
         let before = self.observed_state();
+        if self.selection != selection {
+            self.clear_visual_typing();
+        }
         self.selection = selection;
         self.notify(before, None);
         Ok(())
@@ -292,6 +310,7 @@ impl Editor {
             before_version: self.version,
             after_version,
         };
+        self.clear_visual_typing();
         self.revision = after_version;
         self.version = after_version;
         self.selection = selection;
@@ -346,6 +365,7 @@ impl Editor {
         };
         self.source
             .replace_range(entry.start..entry.start + before.len(), after);
+        self.clear_visual_typing();
         self.revision = self.revision.wrapping_add(1);
         self.version = version;
         self.selection = selection;

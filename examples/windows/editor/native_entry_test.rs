@@ -148,6 +148,122 @@ fn wheel(root: &mut App, el: &ActiveEventLoop, pane: Target, wanted: f32) {
     settle(root);
 }
 
+fn visual_caret_formats(root: &mut App, el: &ActiveEventLoop) {
+    use winit::keyboard::{Key, ModifiersState, NamedKey};
+    let original = std::mem::replace(&mut root.editor, Editor::new(String::new()));
+    let original_mode = root.mode;
+    let original_active = root.active;
+
+    let install = |root: &mut App, editor: Editor, mode: Mode, active: Target| {
+        root.editor = editor;
+        root.mode = mode;
+        root.active = active;
+        root.document_serial += 1;
+        root.page = None;
+        root.source_page = None;
+        root.outline = None;
+        root.outline_jump = None;
+        root.displayed = None;
+        root.reveal = None;
+        root.rich_scroll = 0.;
+        root.source_scroll = 0.;
+        root.blocked = None;
+        root.notice.clear();
+        #[cfg(feature = "editor-toolbar")]
+        root.format_buttons.set(None);
+        settle(root);
+    };
+
+    for (fixture, enters, command, prefix) in [
+        ("", 1, MarkdownCommand::Heading(1), "# "),
+        ("- 现有列表\r\n", 2, MarkdownCommand::UnorderedList, "- "),
+        ("末段正文", 1, MarkdownCommand::Quote, "> "),
+    ] {
+        install(
+            root,
+            Editor::new(fixture.into()),
+            Mode::Visual,
+            Target::Rich,
+        );
+        let v = root.viewport().unwrap();
+        let last = root
+            .page
+            .as_ref()
+            .unwrap()
+            .layout()
+            .unwrap()
+            .content_bottom();
+        click(root, el, v.area.left + 65., v.area.top + last + 18.);
+        assert_eq!(root.editor.selection(), Selection::caret(fixture.len()));
+
+        for _ in 0..enters {
+            root.key_pressed(Key::Named(NamedKey::Enter), None);
+            settle(root);
+        }
+        assert!(root.editor.source().ends_with('\n'));
+        assert_eq!(
+            root.editor.selection(),
+            Selection::caret(root.editor.source().len())
+        );
+        let before = root.editor.source().to_owned();
+
+        assert!(root.format_available(command));
+        #[cfg(feature = "editor-toolbar")]
+        {
+            let button = match command {
+                MarkdownCommand::Heading(1) => Button::Heading,
+                MarkdownCommand::UnorderedList => Button::BulletList,
+                MarkdownCommand::Quote => Button::Quote,
+                _ => unreachable!(),
+            };
+            let bounds = root
+                .configured_toolbar(v.width)
+                .item(view::builtin(button))
+                .unwrap()
+                .bounds;
+            click(root, el, bounds.center_x(), bounds.center_y());
+            assert_eq!(root.toolbar_state().selected(button), Some(true));
+        }
+        #[cfg(not(feature = "editor-toolbar"))]
+        root.format(command);
+        assert!(root.editor.visual_typing().contains(command));
+
+        root.mods = ModifiersState::CONTROL;
+        root.key_pressed(Key::Character("i".into()), None);
+        root.mods = ModifiersState::empty();
+        assert!(
+            root.editor
+                .visual_typing()
+                .contains(MarkdownCommand::Italic)
+        );
+        assert_eq!(root.editor.source(), before);
+        event(
+            root,
+            el,
+            WindowEvent::Ime(Ime::Preedit("中".into(), Some((0, "中".len())))),
+        );
+        assert_eq!(root.editor.source(), before);
+        event(root, el, WindowEvent::Ime(Ime::Commit("中文👩‍💻".into())));
+        settle(root);
+        assert_eq!(root.editor.source(), format!("{before}{prefix}*中文👩‍💻*"));
+        assert!(root.rich_caret(root.editor.selection().focus).is_some());
+        root.mods = ModifiersState::CONTROL;
+        root.key_pressed(Key::Character("z".into()), None);
+        root.mods = ModifiersState::empty();
+        settle(root);
+        assert_eq!(root.editor.source(), before);
+        assert_eq!(root.editor.selection(), Selection::caret(before.len()));
+
+        root.set_read_only(true);
+        assert!(!root.format_available(command));
+        root.format(command);
+        assert!(root.editor.visual_typing().is_empty());
+        assert_eq!(root.editor.source(), before);
+        root.set_read_only(false);
+    }
+    install(root, original, original_mode, original_active);
+}
+
 fn source_line(root: &App, raw: usize) -> Rect {
     App::source_caret(root.source_page.as_ref().unwrap(), raw).unwrap()
 }
@@ -639,6 +755,7 @@ impl ApplicationHandler<Wake> for Test {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         let root = &mut self.app;
         root.initialize(el, false).unwrap();
+        visual_caret_formats(root, el);
         root.draw().unwrap();
 
         // A known blank source line has insertion geometry but no baked-in caret

@@ -1,5 +1,5 @@
 //! Shared Markdown commands. A successful command is one byte-preserving undo transaction.
-use super::{snap_grapheme, EditError, Editor, Format, Selection, VisualDocument};
+use super::{EditError, Editor, Format, Selection, VisualDocument, snap_grapheme};
 use pulldown_cmark::{Event, Parser, Tag};
 use std::ops::Range;
 
@@ -16,6 +16,62 @@ pub enum MarkdownCommand {
     Quote,
     Link,
     InlineCode,
+}
+
+/// Formatting selected for subsequent visual typing. Arming a format does
+/// not mutate Markdown, increment the revision, or create an undo entry.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct VisualTyping {
+    pub(super) block: Option<MarkdownCommand>,
+    pub(super) bold: bool,
+    pub(super) italic: bool,
+}
+
+impl VisualTyping {
+    pub fn contains(self, command: MarkdownCommand) -> bool {
+        match command {
+            MarkdownCommand::Bold => self.bold,
+            MarkdownCommand::Italic => self.italic,
+            _ => self.block == Some(command),
+        }
+    }
+
+    pub fn is_empty(self) -> bool {
+        self == Self::default()
+    }
+
+    fn toggle(mut self, command: MarkdownCommand) -> Self {
+        match command {
+            MarkdownCommand::Bold => self.bold = !self.bold,
+            MarkdownCommand::Italic => self.italic = !self.italic,
+            _ => self.block = (self.block != Some(command)).then_some(command),
+        }
+        self
+    }
+
+    pub(super) fn block_prefix(self) -> String {
+        match self.block {
+            Some(MarkdownCommand::Heading(level)) => "#".repeat(level as usize) + " ",
+            Some(MarkdownCommand::UnorderedList) => "- ".into(),
+            Some(MarkdownCommand::OrderedList) => "1. ".into(),
+            Some(MarkdownCommand::Quote) => "> ".into(),
+            _ => String::new(),
+        }
+    }
+
+    pub(super) fn emphasis(self) -> &'static str {
+        match (self.bold, self.italic) {
+            (true, true) => "***",
+            (true, false) => "**",
+            (false, true) => "*",
+            (false, false) => "",
+        }
+    }
+}
+
+enum Prepared {
+    Patch(CommandPatch),
+    Typing(VisualTyping),
 }
 
 /// Select the document interpretation, not a native control.
@@ -48,6 +104,9 @@ impl Editor {
         !self.is_read_only() && prepare(self, surface, command).is_ok()
     }
 
+    /// A successful pending caret format returns `Ok(false)`: use
+    /// [Self::visual_typing] to refresh command state. The next character
+    /// commits the decoration and text together.
     pub fn format(
         &mut self,
         surface: FormatSurface<'_>,
@@ -56,7 +115,13 @@ impl Editor {
         if self.is_read_only() {
             return Err(EditError::ReadOnly);
         }
-        prepare(self, surface, command)?.apply(self)
+        match prepare(self, surface, command)? {
+            Prepared::Patch(patch) => patch.apply(self),
+            Prepared::Typing(typing) => {
+                self.visual_typing = typing;
+                Ok(false)
+            }
+        }
     }
 }
 
@@ -64,7 +129,7 @@ fn prepare(
     editor: &Editor,
     surface: FormatSurface<'_>,
     command: MarkdownCommand,
-) -> Result<CommandPatch, EditError> {
+) -> Result<Prepared, EditError> {
     let selection = editor.selection();
     let range = selection.range();
     if range.len() > MAX_SELECTION_BYTES
@@ -87,6 +152,23 @@ fn prepare(
         MarkdownCommand::Italic => Some(Format::Italic),
         _ => None,
     };
+    if let FormatSurface::Visual(projection) = surface {
+        if range.is_empty() {
+            let arm = match command {
+                MarkdownCommand::Bold | MarkdownCommand::Italic => {
+                    projection.can_arm_emphasis(editor)
+                }
+                MarkdownCommand::Heading(1..=6)
+                | MarkdownCommand::UnorderedList
+                | MarkdownCommand::OrderedList
+                | MarkdownCommand::Quote => projection.can_arm_block(editor),
+                _ => false,
+            };
+            if arm {
+                return Ok(Prepared::Typing(editor.visual_typing().toggle(command)));
+            }
+        }
+    }
     match (surface, inline) {
         (FormatSurface::Source, Some(kind)) => source_emphasis(editor, kind),
         (FormatSurface::Visual(projection), Some(kind)) => projection.plan_toggle(editor, kind),
@@ -99,10 +181,14 @@ fn prepare(
             _ => unreachable!(),
         },
         (FormatSurface::Visual(p), None) => match command {
-            MarkdownCommand::Heading(level) => p.plan_heading(editor, level),
+            MarkdownCommand::Heading(_)
+            | MarkdownCommand::UnorderedList
+            | MarkdownCommand::OrderedList
+            | MarkdownCommand::Quote => p.plan_block(editor, command),
             _ => Err(EditError::Unsupported),
         },
     }
+    .map(Prepared::Patch)
 }
 
 fn directed(original: Selection, range: Range<usize>) -> Selection {
@@ -291,7 +377,7 @@ fn source_inline(editor: &Editor, command: MarkdownCommand) -> Result<CommandPat
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Prefix {
+pub(super) enum Prefix {
     Plain,
     Heading(u8),
     Bullet,
@@ -309,7 +395,7 @@ impl Prefix {
     }
 }
 
-fn leading_prefix(line: &str) -> (Prefix, usize) {
+pub(super) fn leading_prefix(line: &str) -> (Prefix, usize) {
     let bytes = line.as_bytes();
     if let Some(b'>') = bytes.first().copied() {
         return (

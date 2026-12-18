@@ -462,6 +462,7 @@ impl App {
             return;
         }
         self.clear_caret();
+        self.editor.clear_visual_typing();
         self.toolbar_focus = None;
         let previous = self.mode;
         let blocked = self.blocked.take();

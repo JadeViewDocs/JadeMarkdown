@@ -1,12 +1,12 @@
 use super::{
+    App, Mode, Presented, Target,
     split_scroll::scroll_max,
     view::{self, Page, PaintFrame, Pane, Viewport},
-    App, Mode, Presented, Target,
 };
 use jade_markdown::{
+    Layout, Renderer, TextPosition,
     editor::{EditorViewFocus, EditorViewState, Selection, SourceDocument, VisualPosition},
     skia::Rect,
-    Layout, Renderer, TextPosition,
 };
 use winit::dpi::{LogicalPosition, LogicalSize};
 pub(super) fn positions(
@@ -252,6 +252,17 @@ impl App {
             let layout = self.configured_toolbar(v.width);
             let item = layout.item(id)?;
             let hint = item.tooltip.unwrap_or(item.label);
+            use jade_markdown::editor::toolbar::{ConfiguredToolbarAction, ToolbarAction};
+            if !item.enabled
+                && self.mode == Mode::Visual
+                && !self.editor.is_read_only()
+                && matches!(
+                    item.action,
+                    ConfiguredToolbarAction::Builtin(ToolbarAction::Format(_))
+                )
+            {
+                return Some(format!("{hint}：当前内容不支持此格式，可切换至源码。"));
+            }
             Some(if item.shortcut.is_empty() {
                 hint.to_owned()
             } else {
@@ -267,10 +278,14 @@ impl App {
                 format!("{}  ({shortcut})", b.label(super::UI_LANGUAGE))
             }
         });
+        let pending_hint = (!self.editor.visual_typing().is_empty())
+            .then_some("输入格式已选  下一次输入时应用，Esc 取消");
         let status = if !self.notice.is_empty() {
             self.notice.as_str()
         } else if let Some(hint) = &hover_hint {
             hint.as_str()
+        } else if let Some(hint) = pending_hint {
+            hint
         } else if self.editor.is_read_only() {
             "只读    可选择、复制和滚动"
         } else {

@@ -1,11 +1,12 @@
 //! An opt-in sidecar for the reader parse. Never equate a glyph offset to a source byte.
+use super::commands::{Prefix, leading_prefix};
 use super::{
-    adjacent_grapheme, byte_to_utf16, offsets::grapheme_at_utf16, preferred_eol, snap_grapheme,
-    utf16_to_byte, EditError, Editor, Selection,
+    EditError, Editor, Selection, adjacent_grapheme, byte_to_utf16, offsets::grapheme_at_utf16,
+    preferred_eol, snap_grapheme, utf16_to_byte,
 };
 use crate::{
-    core::{blocks::ReaderBlock, Face, Kind},
     ParseOptions, ReaderDocument, TextPosition,
+    core::{Face, Kind, SharedBlock, blocks::ReaderBlock},
 };
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use std::{ops::Range, sync::Arc};
@@ -118,6 +119,63 @@ fn markdown_table_rows(source: &str, origin: Range<usize>, count: usize) -> Opti
     Some(starts.into_boxed_slice())
 }
 
+fn editable_map(
+    source: &str,
+    origin: &Range<usize>,
+    block: &SharedBlock,
+) -> Option<(Range<usize>, Map)> {
+    if matches!(block.kind, Kind::Paragraph | Kind::Heading(_))
+        && block.marker.is_none()
+        && block.depth == 0
+        && block.quotes == 0
+    {
+        return Some((
+            origin.clone(),
+            Map::new(source, origin.clone(), Arc::clone(block.display_text()))?,
+        ));
+    }
+    // A top-level, single-line list item or quotation can be edited literally.
+    // The reader's origin may start at its first text event, after the marker
+    // or even after opening emphasis. Expand only to this validated raw line.
+    if !matches!(block.kind, Kind::Paragraph) {
+        return None;
+    }
+    let expected = match (block.quotes, block.depth, block.marker.as_ref()) {
+        (1, 0, None) => Prefix::Quote,
+        (0, 1, Some(marker)) if marker.checked.is_none() => {
+            if marker.ordinal.is_some() {
+                Prefix::Ordered
+            } else {
+                Prefix::Bullet
+            }
+        }
+        _ => return None,
+    };
+    let base = super::bom(source);
+    let line_start = source
+        .get(base..origin.start)?
+        .rfind(['\r', '\n'])
+        .map_or(base, |i| base + i + 1);
+    let line = source.get(line_start..)?.split(['\r', '\n']).next()?;
+    let line_end = line_start + line.len();
+    let actual_end = origin.start
+        + source
+            .get(origin.clone())?
+            .trim_end_matches(['\r', '\n'])
+            .len();
+    if actual_end > line_end {
+        return None;
+    }
+    let indent = line.bytes().take_while(|b| *b == b' ').count();
+    let (kind, prefix) = leading_prefix(line.get(indent..)?);
+    if indent > 3 || kind != expected {
+        return None;
+    }
+    let payload = line_start + indent + prefix..line_end;
+    let map = Map::new(source, payload, Arc::clone(block.display_text()))?;
+    Some((line_start..line_end, map))
+}
+
 impl VisualDocument {
     pub fn new(editor: &Editor, options: ParseOptions) -> Self {
         let start = editor.editable_start();
@@ -138,18 +196,15 @@ impl VisualDocument {
                         table_rows.insert(index, rows);
                     }
                 }
-                let map = match node {
-                    ReaderBlock::Basic(block)
-                        if matches!(block.kind, Kind::Paragraph | Kind::Heading(_))
-                            && block.marker.is_none()
-                            && block.depth == 0
-                            && block.quotes == 0 =>
-                    {
-                        Map::new(source, origin.clone(), Arc::clone(block.display_text()))
+                if let ReaderBlock::Basic(block) = node {
+                    if let Some((origin, map)) = editable_map(source, &origin, block) {
+                        return Block {
+                            origin,
+                            map: Some(map),
+                        };
                     }
-                    _ => None,
-                };
-                Block { origin, map }
+                }
+                Block { origin, map: None }
             })
             .collect();
         let disjoint_origins = blocks
@@ -373,6 +428,82 @@ impl VisualDocument {
                     })))
     }
 
+    pub(super) fn can_arm_block(&self, editor: &Editor) -> bool {
+        let range = editor.selection().range();
+        if self.check(editor).is_err() || !self.blank_tail(editor.source(), &range) {
+            return false;
+        }
+        let raw = &editor.source()[editor.editable_start()..range.start];
+        let indent = raw.rsplit(['\r', '\n']).next().unwrap_or_default();
+        indent.len() <= 3 && indent.bytes().all(|b| b == b' ')
+    }
+
+    pub(super) fn can_arm_emphasis(&self, editor: &Editor) -> bool {
+        let range = editor.selection().range();
+        range.is_empty()
+            && self.check(editor).is_ok()
+            && (self.blank_tail(editor.source(), &range)
+                || self.safe_span(&range).is_some_and(|(_, map)| {
+                    !map.marks
+                        .iter()
+                        .any(|mark| (mark.inner.start..=mark.inner.end).contains(&range.start))
+                }))
+    }
+
+    fn recognizes_typing_marks(
+        &self,
+        editor: &Editor,
+        range: &Range<usize>,
+        replacement: &str,
+        inner: Range<usize>,
+    ) -> bool {
+        let source = editor.source();
+        let scope = self
+            .safe_span(range)
+            .map(|(b, _)| b.origin.clone())
+            .unwrap_or_else(|| {
+                let base = editor.editable_start();
+                let start = source[base..range.start]
+                    .rfind(['\r', '\n'])
+                    .map_or(base, |i| base + i + 1);
+                let end = source[range.end..]
+                    .find(['\r', '\n'])
+                    .map_or(source.len(), |i| range.end + i);
+                start..end
+            });
+        // Ordinary typing never reparses a large document just to decide if a
+        // newly inserted delimiter is legal. Inspect its small local block.
+        if scope.len().saturating_add(replacement.len()) > 16 * 1024 {
+            return false;
+        }
+        let mut trial = source[scope.clone()].to_owned();
+        let before = inner.start - scope.start..inner.end - scope.start;
+        trial.replace_range(
+            range.start - scope.start..range.end - scope.start,
+            replacement,
+        );
+        let snapshot = VisualDocument::new(&Editor::new(trial), self.doc.options);
+        let typing = editor.visual_typing();
+        snapshot
+            .blocks
+            .iter()
+            .filter_map(|b| b.map.as_ref())
+            .any(|map| {
+                (!typing.bold
+                    || map.marks.iter().any(|m| {
+                        m.kind == Format::Bold
+                            && m.inner.start <= before.start
+                            && m.inner.end >= before.end
+                    }))
+                    && (!typing.italic
+                        || map.marks.iter().any(|m| {
+                            m.kind == Format::Italic
+                                && m.inner.start <= before.start
+                                && m.inner.end >= before.end
+                        }))
+            })
+    }
+
     pub fn insert(&self, editor: &mut Editor, input: &str) -> Result<bool, EditError> {
         if editor.is_read_only() {
             return Err(EditError::ReadOnly);
@@ -384,6 +515,76 @@ impl VisualDocument {
         }
         let eol = preferred_eol(editor.source(), range.start);
         let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
+        let typing = editor.visual_typing();
+        let left = editor.source()[..range.start]
+            .rsplit(['\r', '\n'])
+            .next()
+            .unwrap_or("");
+        if !typing.is_empty() && !normalized.trim().is_empty() {
+            if normalized.contains('\n')
+                || (typing.block.is_some() && !self.can_arm_block(editor))
+                || (!typing.emphasis().is_empty() && !self.can_arm_emphasis(editor))
+            {
+                return Err(EditError::Unsupported);
+            }
+            let first = normalized.len() - normalized.trim_start().len();
+            let last = first + normalized.trim().len();
+            let mark = typing.emphasis();
+            let candidate = |first, last| {
+                let mut inserted = typing.block_prefix();
+                inserted.push_str(&literal(&normalized[..first], left, eol));
+                inserted.push_str(mark);
+                let from = range.start + inserted.len();
+                inserted.push_str(&literal(&normalized[first..last], left, eol));
+                let inside = range.start + inserted.len();
+                inserted.push_str(mark);
+                inserted.push_str(&literal(&normalized[last..], left, eol));
+                (inserted, from..inside)
+            };
+            let (inserted, inner) = candidate(first, last);
+            if mark.is_empty()
+                || self.recognizes_typing_marks(editor, &range, &inserted, inner.clone())
+            {
+                let at = if last == normalized.len() {
+                    inner.end
+                } else {
+                    range.start + inserted.len()
+                };
+                return editor.replace(self.revision, range, &inserted, Selection::caret(at));
+            }
+
+            // An emoji or punctuation at a span edge can prevent the Markdown
+            // delimiter from closing next to a word. Keep full graphemes and
+            // format the word inside when that boundary is legal.
+            use unicode_segmentation::UnicodeSegmentation;
+            let mut alphanumerics = normalized
+                .grapheme_indices(true)
+                .filter(|(_, g)| g.chars().any(char::is_alphanumeric));
+            if let Some((start, first)) = alphanumerics.next() {
+                let (end, final_g) = alphanumerics.next_back().unwrap_or((start, first));
+                let (inserted, inner) = candidate(start, end + final_g.len());
+                if self.recognizes_typing_marks(editor, &range, &inserted, inner) {
+                    let after = Selection::caret(range.start + inserted.len());
+                    let changed = editor.replace(self.revision, range, &inserted, after)?;
+                    editor.visual_typing = super::VisualTyping {
+                        block: None,
+                        ..typing
+                    };
+                    return Ok(changed);
+                }
+            }
+            // If no span is safe, keep the pending mark but insert literal text
+            // instead of showing an unparsed formatting marker in Visual.
+            let mut inserted = typing.block_prefix();
+            inserted.push_str(&literal(&normalized, left, eol));
+            let after = Selection::caret(range.start + inserted.len());
+            let changed = editor.replace(self.revision, range, &inserted, after)?;
+            editor.visual_typing = super::VisualTyping {
+                block: None,
+                ..typing
+            };
+            return Ok(changed);
+        }
         if normalized.contains('\n')
             && self.safe_span(&range).is_some_and(|(b, map)| {
                 !map.plain_paragraph(editor.source(), b.origin.clone())
@@ -398,13 +599,15 @@ impl VisualDocument {
         {
             return Err(EditError::Unsupported);
         }
-        let left = editor.source()[..range.start]
-            .rsplit(['\r', '\n'])
-            .next()
-            .unwrap_or("");
         let inserted = literal(&normalized, left, eol);
         let after = Selection::caret(range.start + inserted.len());
-        editor.replace(self.revision, range, &inserted, after)
+        let preserve_typing =
+            typing.block.is_none() && !normalized.contains('\n') && normalized.trim().is_empty();
+        let changed = editor.replace(self.revision, range, &inserted, after)?;
+        if preserve_typing && !typing.is_empty() {
+            editor.visual_typing = typing;
+        }
+        Ok(changed)
     }
 
     pub fn delete(&self, editor: &mut Editor, forward: bool) -> Result<bool, EditError> {
@@ -432,14 +635,22 @@ impl VisualDocument {
             );
             range = raw0.ok_or(EditError::Unsupported)?..raw1.ok_or(EditError::Unsupported)?;
         }
+        let range = self.selected_delete_range(range)?;
+        let after = Selection::caret(range.start);
+        editor.replace(self.revision, range, "", after)
+    }
+
+    pub(super) fn selected_delete_range(
+        &self,
+        mut range: Range<usize>,
+    ) -> Result<Range<usize>, EditError> {
         let (_, map) = self.safe_span(&range).ok_or(EditError::Unsupported)?;
         // Dropping the last character of a decorated span must not leave empty
         // delimiters behind (four asterisks would create a horizontal rule).
         while let Some(mark) = map.marks.iter().find(|m| m.inner == range) {
             range = mark.raw.clone();
         }
-        let after = Selection::caret(range.start);
-        editor.replace(self.revision, range, "", after)
+        Ok(range)
     }
 
     fn merge_paragraphs(
@@ -560,10 +771,10 @@ impl VisualDocument {
         })
     }
 
-    pub(super) fn plan_heading(
+    pub(super) fn plan_block(
         &self,
         editor: &Editor,
-        level: u8,
+        command: super::MarkdownCommand,
     ) -> Result<super::commands::CommandPatch, EditError> {
         self.check(editor)?;
         let (block, map) = self
@@ -574,19 +785,29 @@ impl VisualDocument {
         if unstyled_block.contains(['\r', '\n']) {
             return Err(EditError::Unsupported);
         }
-        let patch = super::commands::source_block(editor, super::MarkdownCommand::Heading(level))?;
+        let patch = super::commands::source_block(editor, command)?;
         if patch.range.start < block.origin.start || patch.range.end > block.origin.end {
             return Err(EditError::Unsupported);
         }
         let mut trial = source[block.origin.clone()].to_owned();
         let range = patch.range.start - block.origin.start..patch.range.end - block.origin.start;
         trial.replace_range(range, &patch.replacement);
-        // In particular, do not show raw ATX closing markers after removing a heading.
-        Map::new(&trial, 0..trial.len(), Arc::clone(&map.text)).ok_or(EditError::Unsupported)?;
+        // A candidate conversion must keep the same display text in one
+        // still-editable block. Do not surface a heading marker as text,
+        // create a task item, or convert into a nested container implicitly.
+        let candidate = VisualDocument::new(&Editor::new(trial), self.doc.options);
+        if candidate.blocks.len() != 1
+            || candidate.blocks[0]
+                .map
+                .as_ref()
+                .is_none_or(|m| m.text != map.text)
+        {
+            return Err(EditError::Unsupported);
+        }
         Ok(patch)
     }
 
-    fn check(&self, editor: &Editor) -> Result<(), EditError> {
+    pub(super) fn check(&self, editor: &Editor) -> Result<(), EditError> {
         if self.revision == editor.revision() && Arc::ptr_eq(&self.id, &editor.id) {
             Ok(())
         } else {

@@ -1,18 +1,18 @@
 #[cfg(any(test, not(feature = "editor-toolbar")))]
 use super::view::Button;
 use super::{
-    view::{self, ControlId, ToolbarState, Viewport},
     App, Drag, Mode, Target,
+    view::{self, ControlId, ToolbarState, Viewport},
 };
 #[cfg(feature = "editor-toolbar")]
 pub(super) use jade_markdown::editor::toolbar::FormatAvailability as FormatButtons;
 use jade_markdown::{
+    TextPosition,
     editor::{
-        adjacent_grapheme, Editor, FormatSurface, MarkdownCommand, Selection, VisualDocument,
-        VisualPosition,
+        Editor, FormatSurface, MarkdownCommand, Selection, VisualDocument, VisualPosition,
+        adjacent_grapheme,
     },
     platform::windows::clipboard,
-    TextPosition,
 };
 use winit::{
     event::{ElementState, Ime, KeyEvent},
@@ -345,6 +345,8 @@ impl App {
             redo: self.history_available() && self.editor.can_redo(),
             #[cfg(feature = "editor-toolbar")]
             formats: self.formats(),
+            #[cfg(feature = "editor-toolbar")]
+            visual_typing: self.editor.visual_typing(),
         }
     }
 
@@ -535,7 +537,10 @@ impl App {
             let result = self.editor.format(FormatSurface::Source, command);
             self.result(result);
         } else {
+            self.notice.clear();
             self.visual_edit(|page, editor| editor.format(FormatSurface::Visual(page), command));
+            // A caret format can change the checked tools without changing text.
+            self.redraw();
         }
     }
 
@@ -885,13 +890,16 @@ impl App {
     }
 
     pub(super) fn keyboard(&mut self, key: KeyEvent) {
-        if key.state != ElementState::Pressed {
-            return;
+        if key.state == ElementState::Pressed {
+            self.key_pressed(key.logical_key, key.text.as_deref());
         }
-        if key.logical_key == Key::Named(NamedKey::F6)
+    }
+
+    pub(super) fn key_pressed(&mut self, key: Key, text: Option<&str>) {
+        if key == Key::Named(NamedKey::F6)
             || (self.mods.alt_key()
                 && !self.mods.control_key()
-                && matches!(&key.logical_key, Key::Character(ch) if ch.eq_ignore_ascii_case("v")))
+                && matches!(&key, Key::Character(ch) if ch.eq_ignore_ascii_case("v")))
         {
             self.show_view_menu();
             return;
@@ -900,7 +908,7 @@ impl App {
             return;
         }
         if !self.mods.control_key() && !self.mods.alt_key() {
-            if let Key::Named(named) = key.logical_key.clone() {
+            if let Key::Named(named) = key.clone() {
                 if self.toolbar_key(named) {
                     return;
                 }
@@ -909,7 +917,7 @@ impl App {
         #[cfg(feature = "editor-toolbar")]
         if self.mods.alt_key()
             && !self.mods.control_key()
-            && matches!(&key.logical_key, Key::Character(ch) if ch.eq_ignore_ascii_case("m"))
+            && matches!(&key, Key::Character(ch) if ch.eq_ignore_ascii_case("m"))
         {
             self.show_overflow_menu();
             return;
@@ -918,10 +926,15 @@ impl App {
         if self.toolbar_focus.is_some() {
             return;
         }
+        if key == Key::Named(NamedKey::Escape) && !self.editor.visual_typing().is_empty() {
+            self.editor.clear_visual_typing();
+            self.redraw();
+            return;
+        }
         let ctrl = self.mods.control_key() && !self.mods.alt_key();
         let shift = self.mods.shift_key();
         if ctrl {
-            if let Key::Character(ch) = &key.logical_key {
+            if let Key::Character(ch) = &key {
                 match ch.to_ascii_lowercase().as_str() {
                     "1" => self.switch(Mode::Visual),
                     "2" => self.switch(Mode::Source),
@@ -963,7 +976,7 @@ impl App {
         }
         // In Split, keyboard navigation can move between the two canvas panes without hitting the mouse.
         if self.mode == Mode::Split
-            && key.logical_key == Key::Named(NamedKey::Tab)
+            && key == Key::Named(NamedKey::Tab)
             && (ctrl || shift || self.active == Target::Rich)
         {
             self.set_active(if self.active == Target::Source {
@@ -975,26 +988,24 @@ impl App {
             return;
         }
         if !self.editable() {
-            if let Key::Named(named) = key.logical_key {
+            if let Key::Named(named) = key {
                 self.read_navigation(named);
             }
             return;
         }
-        match key.logical_key {
+        match key {
             Key::Named(NamedKey::Backspace) if !ctrl => self.delete(false),
             Key::Named(NamedKey::Delete) if !ctrl => self.delete(true),
             Key::Named(NamedKey::Backspace | NamedKey::Delete) if self.editing_source() => {
-                self.delete_source_word(key.logical_key == Key::Named(NamedKey::Delete))
+                self.delete_source_word(key == Key::Named(NamedKey::Delete))
             }
             Key::Named(NamedKey::Enter) if !ctrl => self.insert("\n"),
             Key::Named(NamedKey::Tab) if self.editing_source() && !ctrl => self.insert("\t"),
-            Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight) => self.horizontal(
-                key.logical_key == Key::Named(NamedKey::ArrowRight),
-                ctrl,
-                shift,
-            ),
+            Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight) => {
+                self.horizontal(key == Key::Named(NamedKey::ArrowRight), ctrl, shift)
+            }
             Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown) => self.vertical(
-                if key.logical_key == Key::Named(NamedKey::ArrowUp) {
+                if key == Key::Named(NamedKey::ArrowUp) {
                     -1.
                 } else {
                     1.
@@ -1002,11 +1013,11 @@ impl App {
                 shift,
             ),
             Key::Named(NamedKey::Home | NamedKey::End) => {
-                self.line_edge(key.logical_key == Key::Named(NamedKey::End), ctrl, shift)
+                self.line_edge(key == Key::Named(NamedKey::End), ctrl, shift)
             }
             Key::Named(NamedKey::PageUp | NamedKey::PageDown) => {
                 let height = self.viewport().map_or(350., |v| v.area.height());
-                let amount = if key.logical_key == Key::Named(NamedKey::PageUp) {
+                let amount = if key == Key::Named(NamedKey::PageUp) {
                     -height
                 } else {
                     height
@@ -1014,9 +1025,8 @@ impl App {
                 self.vertical(amount, shift);
             }
             _ if !ctrl => {
-                if let Some(text) = key
-                    .text
-                    .filter(|s| !s.is_empty() && s.chars().all(|c| !c.is_control()))
+                if let Some(text) =
+                    text.filter(|s| !s.is_empty() && s.chars().all(|c| !c.is_control()))
                 {
                     self.insert(&text);
                 }

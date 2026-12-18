@@ -1,4 +1,116 @@
 use super::*;
+use crate::ParseOptions;
+
+#[test]
+fn pending_visual_block_format_is_one_lossless_ime_typing_transaction() {
+    use MarkdownCommand::*;
+    for initial in ["", "\u{feff}原文\r\n\r\n", "- 既有条目\n\n"] {
+        for (command, prefix) in [
+            (Heading(1), "# "),
+            (UnorderedList, "- "),
+            (OrderedList, "1. "),
+            (Quote, "> "),
+        ] {
+            let mut editor = Editor::new(initial.into());
+            let caret = Selection::caret(initial.len());
+            editor.set_selection(caret).unwrap();
+            let p = VisualDocument::new(&editor, ParseOptions::default());
+            for tool in [command, Bold, Italic] {
+                assert!(
+                    editor.can_format(FormatSurface::Visual(&p), tool),
+                    "{initial:?} {tool:?}"
+                );
+                assert!(!editor.format(FormatSurface::Visual(&p), tool).unwrap());
+                assert!(editor.visual_typing().contains(tool));
+            }
+            assert_eq!(
+                (editor.source(), editor.revision(), editor.selection()),
+                (initial, 0, caret)
+            );
+            assert!(!editor.is_dirty() && !editor.can_undo());
+
+            let text = "中文👩🏽‍💻";
+            let written = format!("{initial}{prefix}***{text}***");
+            assert!(p.insert(&mut editor, text).unwrap());
+            assert_eq!(editor.source(), written);
+            assert_eq!(editor.selection(), Selection::caret(written.len() - 3));
+            assert!(editor.visual_typing().is_empty());
+            let next = VisualDocument::new(&editor, ParseOptions::default());
+            let caret_position = next.position_at(editor.selection().focus).unwrap();
+            assert!(next.editable(caret_position.block));
+            assert!(next.insert(&mut editor, "续").unwrap());
+            assert_eq!(editor.source(), format!("{initial}{prefix}***{text}续***"));
+            assert!(editor.undo());
+            assert_eq!(editor.source(), written);
+            assert!(editor.undo());
+            assert_eq!((editor.source(), editor.selection()), (initial, caret));
+            assert!(!editor.is_dirty());
+        }
+    }
+}
+
+#[test]
+fn visual_single_level_lists_quotes_and_caret_marks_do_not_expose_syntax() {
+    use MarkdownCommand::*;
+    let mut editor = Editor::new("首段正文\n\n末段".into());
+    let focus = "首段".len();
+    editor.set_selection(Selection::caret(focus)).unwrap();
+    let p = VisualDocument::new(&editor, ParseOptions::default());
+    assert!(editor.can_format(FormatSurface::Visual(&p), Italic));
+    assert!(!editor.format(FormatSurface::Visual(&p), Italic).unwrap());
+    assert!(p.insert(&mut editor, "插入😀").unwrap());
+    assert_eq!(editor.source(), "首段*插入*😀正文\n\n末段");
+    assert!(editor.undo());
+    assert_eq!(editor.selection(), Selection::caret(focus));
+    let p = VisualDocument::new(&editor, ParseOptions::default());
+    assert!(editor.format(FormatSurface::Visual(&p), Quote).unwrap());
+    assert_eq!(editor.source(), "> 首段正文\n\n末段");
+    let p = VisualDocument::new(&editor, ParseOptions::default());
+    assert!(p.position_at(editor.selection().focus).is_some());
+    assert!(editor.format(FormatSurface::Visual(&p), Quote).unwrap());
+    assert_eq!(editor.source(), "首段正文\n\n末段");
+
+    let mut editor = Editor::new("- 既有条目\r\n".into());
+    editor
+        .set_selection(Selection::caret(editor.source().len()))
+        .unwrap();
+    for _ in 0..3 {
+        let p = VisualDocument::new(&editor, ParseOptions::default());
+        assert!(p.insert(&mut editor, "\n").unwrap());
+    }
+    let p = VisualDocument::new(&editor, ParseOptions::default());
+    assert!(editor.can_format(FormatSurface::Visual(&p), OrderedList));
+    assert!(
+        !editor
+            .format(FormatSurface::Visual(&p), OrderedList)
+            .unwrap()
+    );
+    editor.set_read_only(true);
+    assert!(editor.visual_typing().is_empty());
+    assert_eq!(p.insert(&mut editor, "锁定"), Err(EditError::ReadOnly));
+    editor.set_read_only(false);
+    assert!(editor.visual_typing().is_empty());
+}
+
+#[test]
+fn ambiguous_visual_punctuation_does_not_show_raw_emphasis_markers() {
+    let mut editor = Editor::new("beforeafter".into());
+    editor
+        .set_selection(Selection::caret("before".len()))
+        .unwrap();
+    let p = VisualDocument::new(&editor, ParseOptions::default());
+    assert!(
+        !editor
+            .format(FormatSurface::Visual(&p), MarkdownCommand::Bold)
+            .unwrap()
+    );
+    assert!(p.insert(&mut editor, ".").unwrap());
+    assert_eq!(editor.source(), "before.after");
+    assert!(editor.visual_typing().contains(MarkdownCommand::Bold));
+    let p = VisualDocument::new(&editor, ParseOptions::default());
+    assert!(p.insert(&mut editor, "字").unwrap());
+    assert_eq!(editor.source(), "before.**字**after");
+}
 
 #[test]
 fn source_edit_preserves_mixed_endings_bom_and_marks_saved_when_undone() {
@@ -6,9 +118,11 @@ fn source_edit_preserves_mixed_endings_bom_and_marks_saved_when_undone() {
     let mut editor = Editor::new(original.into());
     let old = normalized_source(original).into_owned();
     let new = old.replacen('a', "a测试\nb", 1);
-    assert!(editor
-        .apply_source_view(0, &old, &new, Selection::caret(new.len()))
-        .unwrap());
+    assert!(
+        editor
+            .apply_source_view(0, &old, &new, Selection::caret(new.len()))
+            .unwrap()
+    );
     assert_eq!(
         editor.source(),
         "\u{feff}中😀\r\na测试\r\nb\nsecond\rlast  "
@@ -285,21 +399,25 @@ fn source_block_commands_preserve_mixed_line_endings_blank_rows_and_last_unselec
         assert_eq!(e.selection(), selection);
     }
     let mut e = Editor::new("#    原文".into());
-    assert!(e
-        .format(FormatSurface::Source, MarkdownCommand::Heading(2))
-        .unwrap());
+    assert!(
+        e.format(FormatSurface::Source, MarkdownCommand::Heading(2))
+            .unwrap()
+    );
     assert_eq!(e.source(), "##    原文");
-    assert!(e
-        .format(FormatSurface::Source, MarkdownCommand::Quote)
-        .unwrap());
+    assert!(
+        e.format(FormatSurface::Source, MarkdownCommand::Quote)
+            .unwrap()
+    );
     assert_eq!(e.source(), "> ##    原文");
     let mut blank = Editor::new("一行\r\n".into());
     blank
         .set_selection(Selection::caret(blank.source().len()))
         .unwrap();
-    assert!(blank
-        .format(FormatSurface::Source, MarkdownCommand::Heading(2))
-        .unwrap());
+    assert!(
+        blank
+            .format(FormatSurface::Source, MarkdownCommand::Heading(2))
+            .unwrap()
+    );
     assert_eq!(blank.source(), "一行\r\n## ");
 }
 
@@ -313,15 +431,17 @@ fn code_and_link_are_literals_with_a_safe_editable_destination() {
     };
     let mut e = Editor::new(raw.into());
     e.set_selection(picked).unwrap();
-    assert!(e
-        .format(FormatSurface::Source, MarkdownCommand::InlineCode)
-        .unwrap());
+    assert!(
+        e.format(FormatSurface::Source, MarkdownCommand::InlineCode)
+            .unwrap()
+    );
     assert_eq!(e.source(), "\u{feff}\x60\x60a \x60引号\x60 😀\x60\x60\r\n");
     assert!(e.undo());
     assert_eq!(e.selection(), picked);
-    assert!(e
-        .format(FormatSurface::Source, MarkdownCommand::Link)
-        .unwrap());
+    assert!(
+        e.format(FormatSurface::Source, MarkdownCommand::Link)
+            .unwrap()
+    );
     assert_eq!(e.source(), "\u{feff}[a \x60引号\x60 😀](https://)\r\n");
     assert_eq!(&e.source()[e.selection().range()], "https://");
     e.insert_source("https://example.invalid/page").unwrap();
@@ -339,9 +459,10 @@ fn visual_planner_formats_safe_headings_and_rejects_ambiguous_ranges() {
     let mut e = Editor::new("甲😀 **乙**\n\n| a | b |\n|---|---|\n| c | d |\n".into());
     let p = VisualDocument::new(&e, Default::default());
     assert!(e.can_format(FormatSurface::Visual(&p), MarkdownCommand::Heading(2)));
-    assert!(e
-        .format(FormatSurface::Visual(&p), MarkdownCommand::Heading(2))
-        .unwrap());
+    assert!(
+        e.format(FormatSurface::Visual(&p), MarkdownCommand::Heading(2))
+            .unwrap()
+    );
     assert!(e.source().starts_with("## 甲😀 **乙**"));
     assert_eq!(
         e.format(FormatSurface::Visual(&p), MarkdownCommand::Heading(2)),

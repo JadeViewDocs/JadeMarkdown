@@ -4,7 +4,7 @@
 
 #[path = "toolbar_paint.rs"]
 mod paint;
-pub use paint::{paint_configured_toolbar, paint_toolbar, ToolbarPalette};
+pub use paint::{ToolbarPalette, paint_configured_toolbar, paint_toolbar};
 
 #[path = "toolbar_config.rs"]
 mod config;
@@ -249,6 +249,8 @@ pub struct ToolbarState {
     pub undo: bool,
     pub redo: bool,
     pub formats: FormatAvailability,
+    /// Pending typing marks/block choice in the visual view.
+    pub visual_typing: super::VisualTyping,
     pub hovered: Option<Button>,
     pub pressed: Option<Button>,
     pub focused: Option<Button>,
@@ -264,6 +266,7 @@ impl ToolbarState {
             undo: false,
             redo: false,
             formats: FormatAvailability::default(),
+            visual_typing: super::VisualTyping::default(),
             hovered: None,
             pressed: None,
             focused: None,
@@ -288,6 +291,15 @@ impl ToolbarState {
         match button.action() {
             ToolbarAction::SetView(view) => Some(self.mode == view),
             ToolbarAction::ToggleReadOnly => Some(self.read_only),
+            ToolbarAction::Format(command) if self.mode == EditorView::Visual => match command {
+                MarkdownCommand::Bold
+                | MarkdownCommand::Italic
+                | MarkdownCommand::Heading(_)
+                | MarkdownCommand::UnorderedList
+                | MarkdownCommand::OrderedList
+                | MarkdownCommand::Quote => Some(self.visual_typing.contains(command)),
+                _ => None,
+            },
             _ => None,
         }
     }
