@@ -1,5 +1,5 @@
 import { mountEditor } from './sdk/browser.mjs';
-import { createSkiaView } from './renderer/browser.mjs';
+import { createSkiaView, installDemoEmojiFont } from './renderer/browser.mjs';
 import { mountToolbar } from './renderer/toolbar.mjs';
 
 const source = document.querySelector('#source');
@@ -28,6 +28,7 @@ try {
   const [latin, chinese, emoji] = await Promise.all([
     font('DejaVuSans.ttf'), font('DroidSansFallbackFull.ttf'), font('NotoEmojiDemoSubset.ttf'),
   ]);
+  await installDemoEmojiFont(emoji);
   const renderer = await createSkiaView({ viewport, canvas, spacer: document.querySelector('#spacer'),
     fonts: { latin, chinese, emoji }, onError: report,
     onOutline({headings, serial}) {

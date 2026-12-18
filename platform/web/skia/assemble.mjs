@@ -6,7 +6,7 @@ const own = dirname(fileURLToPath(import.meta.url));
 const skiaBuild = resolve(process.argv[2] ?? join(own, 'target/wasm32-unknown-emscripten/release'));
 const fontRoot = process.argv[3];
 if (!fontRoot) throw new Error('Pass directory containing font files and licenses (see README.md).');
-const dist = join(own, 'dist');
+const dist = resolve(process.argv[4] ?? join(own, 'dist'));
 const copy = async (from, to) => {
   const target = join(dist, to);
   await mkdir(dirname(target), { recursive: true });
