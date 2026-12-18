@@ -1,6 +1,7 @@
 //! Optional Markdown authoring. Original UTF-8 remains the only saved document.
 mod commands;
 mod events;
+mod find;
 mod offsets;
 mod presentation;
 mod projection;
@@ -13,6 +14,10 @@ mod views;
 
 pub use commands::{FormatSurface, MarkdownCommand};
 pub use events::{EditorEdit, EditorEditKind, EditorEvent, EditorObserver, EditorState};
+pub use find::{
+    MAX_SOURCE_FIND_MATCHES, MAX_SOURCE_FIND_QUERY_BYTES, SourceFindCase, SourceFindError,
+    SourceFindResults,
+};
 pub use offsets::{
     byte_to_utf16, normalized_diff, normalized_source, source_to_view, utf16_to_byte,
     view_to_source,
