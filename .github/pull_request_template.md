@@ -24,12 +24,19 @@
 
 ### 🧪 Verification / 验证
 
-<!-- List at least one row per affected platform. Report not tested explicitly. Build, simulator, and device results are not interchangeable. -->
-<!-- 每个受影响的平台至少一行。明确标注未验证项，区分编译、模拟器和真机。 -->
+<!-- Fill in the relevant rows. Use N/A for unaffected platforms or Not tested for affected platforms you could not verify. Specify build, simulator, or real device. -->
+<!-- 填写对应的平台。未涉及填「不适用」，受影响但未验证填「未测试」。请注明是编译、模拟器还是真机验证。 -->
 
 | Platform / 平台 | Test or evidence / 验证方式或证据 | Result / 结果 |
 | --- | --- | --- |
-| | | |
+| Windows | | |
+| Linux | | |
+| Android | | |
+| HarmonyOS 手机 / Phone | | |
+| HarmonyOS 平板 / Tablet | | |
+| HarmonyOS PC | | |
+| macOS | | |
+| iOS / iPadOS | | |
 
 ### 📝 Changelog / 更新日志
 
