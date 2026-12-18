@@ -438,10 +438,15 @@ mod tests {
         use std::sync::{Arc, Mutex};
         let renderer = Renderer::default();
         let mut reader = super::super::reader(Arc::new(Mutex::new(Vec::new())), Arc::default());
+        // Artwork in the project README makes it ineligible for the navigation cache.
+        reader.doc = Some(Arc::new(ReaderDocument::parse(
+            &"A cacheable paragraph.\n\n".repeat(160),
+        )));
         let index = renderer
             .layout_reader(reader.document(), None, 640., &reader.theme)
             .navigation_index()
             .unwrap();
+        assert!(index.block_at(2800.).is_some());
         reader.jump.target = Some(2800.);
         reader.scroll_by(96.);
         assert!(!reader.accept_navigation_hint(&renderer, index));
