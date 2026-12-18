@@ -13,6 +13,7 @@ JadeMarkdown 继续使用同一套 Skia 排版。编辑会话持有原始 UTF-8�
 ```powershell
 cargo run --example windows-editor --features editor-toolbar,prebuilt-only -- .\examples\markdown-preview.md
 cargo run --example windows-editor --features editor-toolbar,prebuilt-only -- --no-toolbar
+cargo run --example windows-editor --features editor-toolbar,prebuilt-only -- --no-scrollbar
 ```
 
 - **可视化**（Ctrl+1）：直接在排版好的正文里编辑。当前支持安全改写的段落、标题和粗斜体；复杂内容仍可点击「编辑源码」定位原文，不用把语法标记插入编辑画面。
@@ -63,6 +64,7 @@ for heading in view.reader().outline() {
 - **视图事件**：可选的 `EditorViewUpdates` 由宿主在真实呈现后发布视图、独立只读状态、逻辑焦点及实际可见窗偏移；相同快照不重复通知。它不会改变正文、抢焦点或主动滚动。大纲 ID 属于当前解析文档，切换文档后应拒绝旧 ID。
 - **统一样式**：阅读、预览和可视化用同一 `Renderer`、`FontConfig`、`Theme` 与 `ParseOptions`，换配置后重建布局。源码默认使用代码字体和文字行距，可以特意指定独立配置。可视化预编辑用当前标题／段落字号及实际粗斜体；字重范围和阅读器一致（常规、粗体）。
 - **工具栏**：`ToolbarConfig::default()` 选择默认图标布局；`ToolbarConfig::new` 接受按显示顺序排列的按钮和分组。自定义按钮使用稳定的 `CustomButtonId`，可指定可访问名称、说明、文字／图标及启用／勾选状态。宿主从 `layout_configured_toolbar` 拿到同一份测量结果来画、命中、导航、挂接无障碍，并处理返回的类型化 `ConfiguredToolbarAction`。`ToolbarConfig::new(vec![])` 高度是 0，不生成菜单、焦点或无障碍节点；不会关闭键盘快捷键或编辑能力。
+- **编辑器滚动条**：每个窗格可使用自己的 `EditorScrollbarStyle`，设置滑块宽度、手柄命中宽度、圆角、颜色和可选轨道。用 `style.measure(pane_bounds, scroll_y, max_scroll)` 取得同一份绘制／命中几何；宿主仍掌管滚动。默认外观不变；`EditorScrollbarStyle::hidden()` 不绘制、不拦截指针，也不占布局宽度。滚轮、键盘、大纲、双栏同步仍工作。只适用于编辑器的叠加式滚动条，不改变 Reader／Windows SDK 的系统滚动条。
 - **接口范围**：编辑、工具栏配置和观察 API 是 Rust，Windows 示例已连接 Win32 原生菜单、系统光标、剪贴板、输入法和 UI Automation。Android、HarmonyOS、Apple 的编辑宿主和其它语言的编辑桥接还未交付。共享大纲另由现有 Rust Reader API 和 Windows Reader C SDK 提供。
 
 Windows 回归用真实隐藏 HWND、Skia 和外部 UIA COM 客户端，覆盖三视图保位、独立锁、双栏同步、大纲跳转、代码复制事件、可配置／空工具栏及原始字节保存重开。未验证真人操作系统输入法的候选窗口或讲述人实际朗读；大文档编辑不沿用只读阅读器的性能结论。

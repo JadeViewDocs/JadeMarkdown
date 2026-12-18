@@ -5,6 +5,7 @@ mod offsets;
 mod presentation;
 mod projection;
 mod scroll;
+mod scrollbar;
 mod source;
 #[cfg(feature = "editor-toolbar")]
 pub mod toolbar;
@@ -18,7 +19,8 @@ pub use offsets::{
 };
 pub use presentation::EditorPresentation;
 pub use projection::{Format, VisualDocument, VisualPosition};
-pub use scroll::{synchronized_edge, ScrollAnchor, ScrollSpan};
+pub use scroll::{ScrollAnchor, ScrollSpan, synchronized_edge};
+pub use scrollbar::{EditorScrollbar, EditorScrollbarStyle};
 pub use source::SourceDocument;
 pub use views::{
     EditorLanguage, EditorView, EditorViewEvent, EditorViewFocus, EditorViewObserver,

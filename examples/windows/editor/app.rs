@@ -4,17 +4,18 @@ use super::{
     view::{self, Page, Viewport},
 };
 use jade_markdown::{
+    ParseOptions, Renderer, TextPosition, Theme,
     accessibility::windows::Request,
     editor::{
-        Editor, EditorPresentation, EditorViewUpdates, Selection, SourceDocument, VisualDocument,
+        Editor, EditorPresentation, EditorScrollbarStyle, EditorViewUpdates, Selection,
+        SourceDocument, VisualDocument,
     },
     platform::windows::caret::NativeCaret,
     skia::{Font, FontMgr, FontStyle},
-    ParseOptions, Renderer, TextPosition, Theme,
 };
 use std::{error::Error, fs, path::PathBuf, sync::Arc};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    MessageBoxW, IDYES, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_YESNO,
+    IDYES, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_YESNO, MessageBoxW,
 };
 use winit::{
     application::ApplicationHandler,
@@ -117,6 +118,7 @@ struct App {
     #[cfg(feature = "editor-toolbar")]
     format_buttons: std::cell::Cell<Option<(input::FormatStamp, input::FormatButtons)>>,
     drag_after_scroll: bool,
+    scrollbar_style: EditorScrollbarStyle,
     scroll_drag: Option<split_scroll::ScrollDrag>,
     scroll_sync: Option<split_scroll::ScrollSync>,
     scroll_to_end: Option<Target>,
@@ -137,11 +139,15 @@ struct App {
 
 pub fn run() -> Result<(), Box<dyn Error>> {
     let mut hide_toolbar = false;
+    let mut hide_scrollbar = false;
     let file = std::env::args_os()
         .skip(1)
         .filter(|arg| {
             if arg == "--no-toolbar" {
                 hide_toolbar = true;
+                false
+            } else if arg == "--no-scrollbar" {
+                hide_scrollbar = true;
                 false
             } else {
                 true
@@ -174,6 +180,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         {
             app.shell_toolbar = false;
         }
+    }
+    if hide_scrollbar {
+        app.set_scrollbar_style(EditorScrollbarStyle::hidden());
     }
     event_loop.run_app(&mut app)?;
     if let Some(error) = app.error {
@@ -268,6 +277,7 @@ impl App {
             #[cfg(feature = "editor-toolbar")]
             format_buttons: std::cell::Cell::new(None),
             drag_after_scroll: false,
+            scrollbar_style: EditorScrollbarStyle::default(),
             scroll_drag: None,
             scroll_sync: None,
             scroll_to_end: None,
@@ -285,6 +295,13 @@ impl App {
             notice: String::new(),
             error: None,
         }
+    }
+
+    fn set_scrollbar_style(&mut self, style: EditorScrollbarStyle) {
+        self.scrollbar_style = style;
+        self.scroll_drag = None;
+        self.update_cursor();
+        self.redraw();
     }
 
     fn initialize(&mut self, el: &ActiveEventLoop, visible: bool) -> Result<(), Box<dyn Error>> {
@@ -402,11 +419,7 @@ impl App {
         #[cfg(feature = "editor-toolbar")]
         return self.toolbar_config.height();
         #[cfg(not(feature = "editor-toolbar"))]
-        if self.shell_toolbar {
-            46.
-        } else {
-            0.
-        }
+        if self.shell_toolbar { 46. } else { 0. }
     }
 
     #[cfg(feature = "editor-toolbar")]

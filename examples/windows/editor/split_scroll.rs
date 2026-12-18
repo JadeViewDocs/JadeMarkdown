@@ -1,13 +1,14 @@
 //! Window event routing; both panes correspond through their shared Markdown byte offsets.
 use super::{
-    view::{Page, Scrollbar, Viewport},
     App, Mode, Target,
+    view::{Page, Viewport},
 };
 use jade_markdown::{
-    editor::{
-        synchronized_edge, ScrollAnchor, ScrollSpan, SourceDocument, VisualDocument, VisualPosition,
-    },
     Layout,
+    editor::{
+        EditorScrollbar, ScrollAnchor, ScrollSpan, SourceDocument, VisualDocument, VisualPosition,
+        synchronized_edge,
+    },
 };
 use std::{ops::Range, sync::Arc};
 
@@ -29,7 +30,7 @@ pub(super) enum ScrollSync {
 #[derive(Clone, Copy)]
 pub(super) struct ScrollDrag {
     pub(super) pane: Target,
-    pub(super) bar: Scrollbar,
+    pub(super) bar: EditorScrollbar,
     pub(super) grab: f32,
 }
 
@@ -164,24 +165,26 @@ impl App {
         }
     }
 
-    pub(super) fn pane_scrollbar(&self, v: Viewport, target: Target) -> Option<Scrollbar> {
+    pub(super) fn pane_scrollbar(&self, v: Viewport, target: Target) -> Option<EditorScrollbar> {
         let (layout, height, _) = self.pane_geometry(v, target)?;
         let area = if target == Target::Source {
             v.source?
         } else {
             v.area
         };
-        Scrollbar::new(area, self.pane_scroll(target), scroll_max(layout, height))
+        self.scrollbar_style
+            .measure(area, self.pane_scroll(target), scroll_max(layout, height))
     }
 
     pub(super) fn start_scroll_drag(&mut self, v: Viewport) -> bool {
         for pane in [Target::Source, Target::Rich] {
             if let Some(bar) = self.pane_scrollbar(v, pane).filter(|b| b.hit(self.pointer)) {
                 self.drag = None;
+                let thumb = bar.thumb_bounds();
                 let grab = if bar.on_thumb(self.pointer) {
-                    self.pointer[1] - bar.thumb.top
+                    self.pointer[1] - thumb.top
                 } else {
-                    bar.thumb.height() * 0.5
+                    thumb.height() * 0.5
                 };
                 self.scroll_drag = Some(ScrollDrag { pane, bar, grab });
                 self.move_scroll_drag();

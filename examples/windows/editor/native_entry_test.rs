@@ -419,10 +419,11 @@ fn synchronized_scroll(root: &mut App, el: &ActiveEventLoop) {
         let bar = root
             .pane_scrollbar(root.viewport().unwrap(), target)
             .unwrap();
-        point(root, el, bar.thumb.center_x(), bar.thumb.center_y());
+        let thumb = bar.thumb_bounds();
+        point(root, el, thumb.center_x(), thumb.center_y());
         mouse(root, el, ElementState::Pressed);
         assert!(root.scroll_drag.is_some() && root.drag.is_none());
-        point(root, el, bar.thumb.center_x(), bar.thumb.center_y() - 51.);
+        point(root, el, thumb.center_x(), thumb.center_y() - 51.);
         mouse(root, el, ElementState::Released);
         settle(root);
         assert!(root.source_scroll < old.0 && root.rich_scroll < old.1);
@@ -458,6 +459,103 @@ fn synchronized_scroll(root: &mut App, el: &ActiveEventLoop) {
     mouse(root, el, ElementState::Released);
     wheel(root, el, Target::Source, 0.);
     assert_eq!((root.source_scroll, root.rich_scroll), (0., 0.));
+}
+
+fn scrollbar_appearance(root: &mut App, el: &ActiveEventLoop) {
+    use jade_markdown::skia::Color;
+    use winit::keyboard::NamedKey;
+
+    let viewport = root.viewport().unwrap();
+    let generations = (
+        root.source_page.as_ref().unwrap().generation,
+        root.page.as_ref().unwrap().generation,
+    );
+    let original = root.editor.selection();
+    let active = root.active;
+    let color = Color::from_rgb(119, 16, 64);
+    root.set_scrollbar_style(EditorScrollbarStyle {
+        thumb_width: 4.,
+        hit_width: 26.,
+        radius: 0.,
+        thumb_color: color,
+        track_color: Some(Color::CYAN),
+        ..EditorScrollbarStyle::default()
+    });
+    root.draw().unwrap();
+    let bar = root.pane_scrollbar(viewport, Target::Source).unwrap();
+    let thumb = bar.thumb_bounds();
+    assert_eq!(thumb.width(), 4.);
+    assert_eq!(bar.hit_bounds().width(), 26.);
+    let probe = |root: &mut App| {
+        let x = (thumb.center_x() * viewport.scale).round() as usize;
+        let y = (thumb.center_y() * viewport.scale).round() as usize;
+        let width = root.window.as_ref().unwrap().inner_size().width as usize;
+        let channel = (y * width + x) * 4;
+        let bytes = root.surface.as_mut().unwrap().pixels_mut().unwrap();
+        [bytes[channel], bytes[channel + 1], bytes[channel + 2]]
+    };
+    assert_eq!(
+        probe(root),
+        [64, 16, 119],
+        "shared painter on actual native surface"
+    );
+    point(root, el, bar.hit_bounds().left + 1., thumb.center_y());
+    assert!(root.pointer[0] < thumb.left);
+    mouse(root, el, ElementState::Pressed);
+    assert!(
+        root.scroll_drag.is_some(),
+        "the wider invisible grip receives mouse down"
+    );
+
+    root.set_scrollbar_style(EditorScrollbarStyle::hidden());
+    assert!(
+        root.scroll_drag.is_none(),
+        "hiding a pressed thumb releases its grip"
+    );
+    mouse(root, el, ElementState::Released);
+    root.draw().unwrap();
+    assert_ne!(probe(root), [64, 16, 119]);
+    for target in [Target::Source, Target::Rich] {
+        assert!(root.pane_scrollbar(viewport, target).is_none());
+    }
+    assert!(!root.start_scroll_drag(viewport));
+    let unchanged = root.viewport().unwrap();
+    assert_eq!(
+        (unchanged.source, unchanged.area),
+        (viewport.source, viewport.area)
+    );
+    assert_eq!(
+        (
+            root.source_page.as_ref().unwrap().generation,
+            root.page.as_ref().unwrap().generation
+        ),
+        generations,
+        "overlay configuration must not re-layout either pane",
+    );
+
+    wheel(root, el, Target::Source, 325.);
+    assert!((root.source_scroll - 325.).abs() < 1. && root.rich_scroll > 0.);
+    let scrolled = (root.source_scroll, root.rich_scroll);
+    root.set_active(Target::Rich);
+    assert!(root.read_navigation(NamedKey::PageDown));
+    settle(root);
+    assert!(root.rich_scroll > scrolled.1 + 50. && root.source_scroll > scrolled.0);
+    assert_eq!(root.editor.selection(), original);
+    root.set_active(active);
+    wheel(root, el, Target::Source, 0.);
+
+    // The same hidden overlay stays out of all three outline navigation modes.
+    outline_navigation(root);
+    assert!(
+        root.pane_scrollbar(root.viewport().unwrap(), Target::Rich)
+            .is_none()
+    );
+    root.set_scrollbar_style(EditorScrollbarStyle::default());
+    root.draw().unwrap();
+    assert!(
+        root.pane_scrollbar(root.viewport().unwrap(), Target::Rich)
+            .is_some()
+    );
 }
 
 #[cfg(feature = "editor-toolbar")]
@@ -700,7 +798,7 @@ impl ApplicationHandler<Wake> for Test {
         assert!(root.rich_scroll > 50. && root.source_scroll > 50.);
         assert!(root.scroll_sync.is_none());
         synchronized_scroll(root, el);
-        outline_navigation(root);
+        scrollbar_appearance(root, el);
         preview_commands(root, el);
         read_only_is_orthogonal(root, el);
 
