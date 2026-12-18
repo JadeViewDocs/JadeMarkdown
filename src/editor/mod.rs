@@ -1,6 +1,7 @@
 //! Optional Markdown authoring. Original UTF-8 remains the only saved document.
 mod clipboard;
 mod commands;
+pub mod context_menu;
 mod events;
 mod find;
 mod offsets;

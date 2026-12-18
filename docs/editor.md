@@ -23,9 +23,11 @@ cargo run --example windows-editor --features editor-toolbar,prebuilt-only -- --
 
 工具栏直接提供一级标题、粗体、斜体、链接、引用、无序／有序列表和行内代码。右侧是三个视图按钮，旁边另有只读锁；锁不加入视图单选组。二／三级标题和空间不足时的命令收入「更多命令」（Alt+M）。F10 进入工具栏，方向键移动焦点，回车执行，Esc 返回正文。Ctrl+Shift+O 打开同一个文档大纲：仅源码直接定位原文，双栏同步定位，保留选区。源位置不可靠的条目不会冒充可定位的源码行。
 
-Ctrl+O 打开，Ctrl+S 保存，Ctrl+Z/Y 撤销／重做，Ctrl+B/I 改粗斜体。源码中 Ctrl+K 插入链接语法并选中地址，不访问网址。右侧代码块的复制按钮只在启用时显示，与编辑工具栏的开关无关。复制代码走系统剪贴板；预览超链接只接受主动点击的 HTTP(S) 地址。保存遇到磁盘上的外部修改时会报告冲突，不静默覆盖。
+Ctrl+O 打开，Ctrl+S 保存，Ctrl+Shift+S 另存为，Ctrl+Z/Y 撤销／重做，Ctrl+B/I 改粗斜体。源码中 Ctrl+K 插入链接语法并选中地址，不访问网址。右侧代码块的复制按钮只在启用时显示，与编辑工具栏的开关无关。复制代码走系统剪贴板；预览超链接只接受主动点击的 HTTP(S) 地址。保存遇到磁盘上的外部修改时会报告冲突，不静默覆盖。
 
 关闭窗口或打开另一份文档时，可选择保存、不保存或取消，默认取消。只读锁下也可明确保存上锁前的修改。取消另存为或保存失败时，不会关闭或替换当前文档。
+
+右键、菜单键或 Shift+F10 打开原生菜单。右键针对命中的窗格，键盘针对焦点窗格；在已有选区内右击不会取消选区。支持撤销、重做、剪切、复制、粘贴、删除、全选；只读只提供复制和全选。可作用的链接／代码会添上打开链接、复制链接地址或复制代码。
 
 ## Rust 宿主如何接入
 
@@ -68,6 +70,7 @@ for heading in view.reader().outline() {
 - **视图事件**：可选的 `EditorViewUpdates` 由宿主在真实呈现后发布视图、独立只读状态、逻辑焦点及实际可见窗偏移；相同快照不重复通知。它不会改变正文、抢焦点或主动滚动。大纲 ID 属于当前解析文档，切换文档后应拒绝旧 ID。
 - **统一样式**：阅读、预览和可视化用同一 `Renderer`、`FontConfig`、`Theme` 与 `ParseOptions`，换配置后重建布局。源码默认使用代码字体和文字行距，可以特意指定独立配置。可视化预编辑用当前标题／段落字号及实际粗斜体。正文和编辑器跟随 `Theme::body_weight`（Windows 默认请求 500，其它平台 400；字体没有对应字重时由系统选可用字重）。此设置不改变标题、粗体、代码的字重或抗锯齿方式。
 - **工具栏**：`ToolbarConfig::default()` 选择默认图标布局；`ToolbarConfig::new` 接受按显示顺序排列的按钮和分组。自定义按钮使用稳定的 `CustomButtonId`，可指定可访问名称、说明、文字／图标及启用／勾选状态。宿主从 `layout_configured_toolbar` 拿到同一份测量结果来画、命中、导航、挂接无障碍，并处理返回的类型化 `ConfiguredToolbarAction`。`ToolbarConfig::new(vec![])` 高度是 0，不生成菜单、焦点或无障碍节点；不会关闭键盘快捷键或编辑能力。
+- **右键菜单**：`ContextMenuRequested` 携带 Source/Visual 内容类型、独立的编辑能力与锁状态、触发方式、逻辑位置、选区和命中目标。双栏不是第三种内容类型：左侧是 Source，右侧是始终只读的 Visual。通过 `items()` 取得有类型的命令和可用状态；宿主可用 `ContextMenuRequests::set_handler` 仅观察并返回 `ShowDefault`，或返回 `Handled` 接管菜单，避免同时弹两份。激活前重新校验文档身份、修订和焦点，不对旧菜单执行操作。接口行为参考 [Electron context-menu](https://www.electronjs.org/docs/latest/api/web-contents#event-context-menu)，不依赖 Electron。
 - **编辑器滚动条**：每个窗格可使用自己的 `EditorScrollbarStyle`，设置滑块宽度、手柄命中宽度、圆角、颜色和可选轨道。用 `style.measure(pane_bounds, scroll_y, max_scroll)` 取得同一份绘制／命中几何；宿主仍掌管滚动。默认外观不变；`EditorScrollbarStyle::hidden()` 不绘制、不拦截指针，也不占布局宽度。滚轮、键盘、大纲、双栏同步仍工作。只适用于编辑器的叠加式滚动条，不改变 Reader／Windows SDK 的系统滚动条。
 - **接口范围**：编辑、工具栏配置和观察 API 是 Rust，Windows 示例已连接 Win32 原生菜单、系统光标、剪贴板、输入法和 UI Automation。Android、HarmonyOS、Apple 的编辑宿主和其它语言的编辑桥接还未交付。共享大纲另由现有 Rust Reader API 和 Windows Reader C SDK 提供。
 

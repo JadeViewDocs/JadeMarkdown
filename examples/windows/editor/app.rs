@@ -29,6 +29,8 @@ use winit::{
 
 #[path = "accessibility.rs"]
 mod accessibility;
+#[path = "context_menu.rs"]
+mod context_menu;
 #[path = "frame.rs"]
 mod frame;
 #[path = "input.rs"]
@@ -96,6 +98,8 @@ struct App {
     generation: u64,
     mode: Mode,
     view_updates: EditorViewUpdates,
+    context_epoch: u64,
+    context_menus: jade_markdown::editor::context_menu::ContextMenuRequests,
     active: Target,
     // Restore a caret inside source-only syntax if a mode round trip did not edit or move it.
     mode_anchor: Option<(u64, Selection, Selection)>,
@@ -132,6 +136,10 @@ struct App {
     copy_hover: Option<usize>,
     #[cfg(test)]
     render_evidence: Vec<jade_markdown::Event>,
+    #[cfg(test)]
+    context_menu_probe: Option<context_menu::PendingContextMenu>,
+    #[cfg(test)]
+    context_link_evidence: Vec<String>,
     font: Font,
     notice: String,
     error: Option<String>,
@@ -256,6 +264,8 @@ impl App {
             generation: 0,
             mode: Mode::Split,
             view_updates: EditorViewUpdates::default(),
+            context_epoch: 0,
+            context_menus: Default::default(),
             active: Target::Source,
             mode_anchor: None,
             rich_scroll: 0.,
@@ -291,6 +301,10 @@ impl App {
             copy_hover: None,
             #[cfg(test)]
             render_evidence: Vec::new(),
+            #[cfg(test)]
+            context_menu_probe: None,
+            #[cfg(test)]
+            context_link_evidence: Vec::new(),
             font: ui_font(),
             notice: String::new(),
             error: None,
@@ -369,6 +383,7 @@ impl App {
 
     fn set_active(&mut self, target: Target) {
         if self.active != target {
+            self.context_epoch = self.context_epoch.wrapping_add(1);
             self.active = target;
             self.clear_caret();
             if let Some(w) = &self.window {
@@ -404,6 +419,7 @@ impl App {
         if self.editor.is_read_only() == value {
             return;
         }
+        self.context_epoch = self.context_epoch.wrapping_add(1);
         self.editor.set_read_only(value);
         // Uncommitted composition is not part of the saved document.
         self.preedit = None;
@@ -462,6 +478,7 @@ impl App {
             return;
         }
         self.clear_caret();
+        self.context_epoch = self.context_epoch.wrapping_add(1);
         self.editor.clear_visual_typing();
         self.toolbar_focus = None;
         let previous = self.mode;
@@ -550,7 +567,10 @@ impl App {
         let button = unsafe {
             MessageBoxW(
                 self.hwnd as _,
-                wide("文档有未保存的更改。\n\n是：保存后继续\n否：不保存并继续\n取消：留在当前文档").as_ptr(),
+                wide(
+                    "文档有未保存的更改。\n\n是：保存后继续\n否：不保存并继续\n取消：留在当前文档",
+                )
+                .as_ptr(),
                 wide("JadeMarkdown Editor").as_ptr(),
                 MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON3,
             )
@@ -721,6 +741,13 @@ impl ApplicationHandler<Wake> for App {
                 state: ElementState::Released,
                 ..
             } => self.release(),
+            WindowEvent::MouseInput {
+                button: MouseButton::Right,
+                state: ElementState::Released,
+                ..
+            } => self.show_context_menu(
+                jade_markdown::editor::context_menu::ContextMenuTrigger::Pointer,
+            ),
             WindowEvent::MouseWheel { delta, .. } => {
                 if let Some(v) = self.viewport() {
                     let target = self.area_at(v).unwrap_or(self.active);

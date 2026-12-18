@@ -4,8 +4,9 @@ use windows_sys::Win32::{
     Foundation::{HWND, POINT},
     Graphics::Gdi::ClientToScreen,
     UI::WindowsAndMessaging::{
-        AppendMenuW, CheckMenuRadioItem, CreatePopupMenu, DestroyMenu, TrackPopupMenuEx, HMENU,
-        MF_BYCOMMAND, MF_GRAYED, MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+        AppendMenuW, CheckMenuRadioItem, CreatePopupMenu, DestroyMenu, HMENU, MF_BYCOMMAND,
+        MF_GRAYED, MF_SEPARATOR, MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+        TrackPopupMenuEx,
     },
 };
 
@@ -17,13 +18,22 @@ pub struct MenuItem<'a> {
 struct NativeMenu(HMENU);
 
 impl NativeMenu {
-    fn new(items: &[MenuItem<'_>], radio: Option<usize>) -> io::Result<Self> {
+    fn new(
+        items: &[MenuItem<'_>],
+        radio: Option<usize>,
+        group_starts: &[usize],
+    ) -> io::Result<Self> {
         let handle = unsafe { CreatePopupMenu() };
         if handle.is_null() {
             return Err(io::Error::last_os_error());
         }
         let menu = Self(handle);
         for (index, item) in items.iter().enumerate() {
+            if index > 0 && group_starts.contains(&index) {
+                if unsafe { AppendMenuW(menu.0, MF_SEPARATOR, 0, ptr::null()) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
             let flags = MF_STRING | if item.enabled { 0 } else { MF_GRAYED };
             let escaped = item.label.replace('&', "&&");
             let text = escaped.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
@@ -67,7 +77,22 @@ pub unsafe fn popup_menu(
     items: &[MenuItem<'_>],
     radio: Option<usize>,
 ) -> io::Result<Option<usize>> {
-    let menu = NativeMenu::new(items, radio)?;
+    unsafe { popup_grouped_menu(hwnd, at, items, radio, &[]) }
+}
+
+/// Like [popup_menu], but adds a native separator before each supplied item
+/// index without changing action indices. Invalid and duplicate indices are ignored.
+///
+/// # Safety
+/// Same UI-thread and live-window requirements as [popup_menu].
+pub unsafe fn popup_grouped_menu(
+    hwnd: NonZeroIsize,
+    at: [i32; 2],
+    items: &[MenuItem<'_>],
+    radio: Option<usize>,
+    group_starts: &[usize],
+) -> io::Result<Option<usize>> {
+    let menu = NativeMenu::new(items, radio, group_starts)?;
     let hwnd = hwnd.get() as HWND;
     let mut point = POINT { x: at[0], y: at[1] };
     if unsafe { ClientToScreen(hwnd, &mut point) } == 0 {
@@ -91,10 +116,10 @@ pub unsafe fn popup_menu(
 #[cfg(feature = "editor-toolbar")]
 pub mod automation {
     use crate::editor::{
+        EditorLanguage, EditorView,
         toolbar::{
             Button, ConfiguredToolbarAction, ConfiguredToolbarLayout, ToolbarAction, ToolbarItemId,
         },
-        EditorLanguage, EditorView,
     };
     use accesskit::{Action, HasPopup, Node, NodeId, Rect, Role, Toggled, TreeUpdate};
 
@@ -235,8 +260,8 @@ mod tests {
                 enabled: false,
             },
         ];
-        let menu = NativeMenu::new(&items, Some(1)).unwrap();
-        assert_eq!(unsafe { GetMenuItemCount(menu.0) }, 3);
+        let menu = NativeMenu::new(&items, Some(1), &[0, 2, 2, 9]).unwrap();
+        assert_eq!(unsafe { GetMenuItemCount(menu.0) }, 4);
         assert_eq!(
             unsafe { GetMenuState(menu.0, 1, MF_BYCOMMAND) } & MF_CHECKED,
             0

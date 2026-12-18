@@ -461,6 +461,191 @@ fn preview_commands(root: &mut App, el: &ActiveEventLoop) {
     root.set_active(previous);
 }
 
+fn native_context_menus(root: &mut App, el: &ActiveEventLoop) {
+    use jade_markdown::Event;
+    use jade_markdown::editor::context_menu::{
+        ContextContent, ContextMenuDecision, ContextMenuTrigger, ContextTarget, EditorAction,
+    };
+    use winit::{
+        event::MouseButton,
+        keyboard::{Key, ModifiersState, NamedKey},
+    };
+    let before = root.editor.selection();
+    let active = root.active;
+    let right = |root: &mut App, r: Rect| {
+        point(root, el, r.center_x(), r.center_y());
+        event(
+            root,
+            el,
+            WindowEvent::MouseInput {
+                device_id: DeviceId::dummy(),
+                state: ElementState::Released,
+                button: MouseButton::Right,
+            },
+        );
+        root.context_menu_probe
+            .take()
+            .expect("right click produces the same native popup request")
+    };
+    let start = root.editor.source().find("普通😀").unwrap();
+    let end = start + "普通😀".len();
+    let selected = Selection {
+        anchor: end,
+        focus: start,
+    };
+    root.set_active(Target::Source);
+    root.editor.set_selection(selected).unwrap();
+    root.draw().unwrap();
+    let source_glyph = glyph(root, Target::Source, start..end);
+    let source = right(root, source_glyph);
+    assert_eq!(source.request.content, ContextContent::Source);
+    assert_eq!(source.request.trigger, ContextMenuTrigger::Pointer);
+    assert!(source.request.editable && !source.request.editor_locked);
+    assert!(source.request.edit_flags.can_cut && source.request.edit_flags.can_copy);
+    assert!(source.request.selection_bounds.is_some());
+    assert_eq!(
+        root.editor.selection(),
+        selected,
+        "context click inside source selection must preserve it"
+    );
+
+    root.set_read_only(true);
+    root.key_pressed(Key::Named(NamedKey::ContextMenu), None);
+    let locked_source = root.context_menu_probe.take().unwrap();
+    assert_eq!(locked_source.request.content, ContextContent::Source);
+    assert!(!locked_source.request.editable && locked_source.request.editor_locked);
+    assert_eq!(
+        locked_source
+            .request
+            .items()
+            .map(|item| item.action)
+            .collect::<Vec<_>>(),
+        [EditorAction::Copy, EditorAction::SelectAll]
+    );
+    root.set_read_only(false);
+    assert!(
+        !root.context_command(&source, EditorAction::Delete, false),
+        "lock round trip invalidates the popup"
+    );
+    assert_eq!(root.editor.selection(), selected);
+
+    // The preview side is Visual content, not a third kind, and remains read-only when unlocked.
+    root.set_active(Target::Rich);
+    root.mods = ModifiersState::SHIFT;
+    root.key_pressed(Key::Named(NamedKey::F10), None);
+    root.mods = ModifiersState::empty();
+    let preview = root.context_menu_probe.take().unwrap();
+    assert_eq!(preview.request.content, ContextContent::Visual);
+    assert_eq!(preview.request.trigger, ContextMenuTrigger::Keyboard);
+    assert!(!preview.request.editable && !preview.request.editor_locked);
+    assert!(root.context_command(&preview, EditorAction::SelectAll, false));
+    assert_eq!(root.editor.selection(), selected);
+    assert!(root.copy_value().unwrap().contains("本机验证"));
+    root.preview_selection = None;
+
+    let v = root.viewport().unwrap();
+    let p = root.page.as_ref().unwrap();
+    let layout = p.layout().unwrap();
+    let link = layout.match_rects(&layout.find("测试链接")[0])[0]
+        .with_offset((v.area.left, v.area.top - root.rich_scroll));
+    let code = layout
+        .code_blocks(0. ..500.)
+        .next()
+        .unwrap()
+        .bounds
+        .with_offset((v.area.left, v.area.top - root.rich_scroll));
+    root.set_active(Target::Source);
+    let menu = right(root, link);
+    assert_eq!(menu.request.content, ContextContent::Visual);
+    assert!(!menu.request.editable && !menu.request.editor_locked);
+    assert_eq!(
+        root.editor.selection(),
+        selected,
+        "right-clicking the preview never edits the left selection"
+    );
+    assert!(
+        matches!(&menu.request.target, ContextTarget::Link { url, can_open: true } if url == "https://example.com/jade-editor")
+    );
+    assert!(root.context_command(&menu, EditorAction::CopyLink, false));
+    assert_eq!(
+        root.context_link_evidence.last().unwrap(),
+        "https://example.com/jade-editor"
+    );
+    assert!(root.context_command(&menu, EditorAction::OpenLink, false));
+    assert!(
+        matches!(root.render_evidence.last(), Some(Event::LinkClick { url, .. }) if url == "https://example.com/jade-editor")
+    );
+    let menu = right(root, code);
+    assert!(matches!(&menu.request.target, ContextTarget::Code { .. }));
+    assert!(root.context_command(&menu, EditorAction::CopyCode, false));
+    assert!(
+        matches!(root.render_evidence.last(), Some(Event::CodeCopy { text, .. }) if text == "let value = 42;\n")
+    );
+
+    // Focus round trips invalidate even a menu whose raw selection and document did not change.
+    root.set_active(Target::Source);
+    root.set_active(Target::Rich);
+    assert!(!root.context_command(&menu, EditorAction::CopyCode, false));
+    let opened_while_here = right(root, code);
+    root.document_serial += 1; // the same identity invalidation as a successful Open
+    assert!(!root.context_command(&opened_while_here, EditorAction::CopyCode, false));
+    root.switch(Mode::Visual);
+    assert!(!root.context_command(&opened_while_here, EditorAction::CopyCode, false));
+    settle(root);
+    root.editor.set_selection(selected).unwrap();
+    let editable_visual = root
+        .prepare_context_menu(ContextMenuTrigger::Keyboard, true)
+        .unwrap();
+    assert_eq!(editable_visual.request.content, ContextContent::Visual);
+    assert!(editable_visual.request.editable && editable_visual.request.edit_flags.can_copy);
+    root.set_read_only(true);
+    let locked_visual = root
+        .prepare_context_menu(ContextMenuTrigger::Keyboard, true)
+        .unwrap();
+    assert_eq!(locked_visual.request.content, ContextContent::Visual);
+    assert!(!locked_visual.request.editable && locked_visual.request.editor_locked);
+    assert!(!locked_visual.request.edit_flags.can_paste);
+    assert_eq!(root.editor.selection(), selected);
+    root.set_read_only(false);
+    let intercepted = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = intercepted.clone();
+    root.context_menus
+        .set_handler(Some(Box::new(move |request| {
+            assert_eq!(request.content, ContextContent::Visual);
+            count.set(count.get() + 1);
+            ContextMenuDecision::Handled
+        })));
+    root.key_pressed(Key::Named(NamedKey::ContextMenu), None);
+    assert_eq!(intercepted.get(), 1);
+    assert!(
+        root.context_menu_probe.is_none(),
+        "custom handler suppresses the default"
+    );
+    root.context_menus.set_handler(None);
+    root.switch(Mode::Source);
+    settle(root);
+    let source_only = root
+        .prepare_context_menu(ContextMenuTrigger::Keyboard, true)
+        .unwrap();
+    assert_eq!(source_only.request.content, ContextContent::Source);
+    assert!(source_only.request.editable && source_only.request.edit_flags.can_paste);
+    root.set_read_only(true);
+    let locked_source_only = root
+        .prepare_context_menu(ContextMenuTrigger::Keyboard, true)
+        .unwrap();
+    assert_eq!(locked_source_only.request.content, ContextContent::Source);
+    assert!(
+        !locked_source_only.request.editable && !locked_source_only.request.edit_flags.can_paste
+    );
+    root.set_read_only(false);
+    root.switch(Mode::Split);
+    settle(root);
+    root.set_active(active);
+    root.editor.set_selection(before).unwrap();
+    root.preview_selection = None;
+    root.draw().unwrap();
+}
+
 fn synchronized_scroll(root: &mut App, el: &ActiveEventLoop) {
     settle(root);
     let initial = root.editor.selection();
@@ -917,6 +1102,7 @@ impl ApplicationHandler<Wake> for Test {
         synchronized_scroll(root, el);
         scrollbar_appearance(root, el);
         preview_commands(root, el);
+        native_context_menus(root, el);
         read_only_is_orthogonal(root, el);
 
         // Source and preview selection copy different projections, while the preview cannot mutate.

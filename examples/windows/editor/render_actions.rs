@@ -136,7 +136,7 @@ impl App {
         }
     }
 
-    fn dispatch_render_action(&mut self, event: Event) {
+    pub(super) fn dispatch_render_action(&mut self, event: Event) {
         // Expose exact same assignment to tests without touching a running
         // user's clipboard or launching their default browser.
         #[cfg(test)]

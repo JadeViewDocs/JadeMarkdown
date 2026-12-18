@@ -13,6 +13,8 @@ unsafe extern "system" {
     fn SetClipboardData(format: u32, memory: Handle) -> Handle;
     #[cfg(feature = "editor")]
     fn GetClipboardData(format: u32) -> Handle;
+    #[cfg(feature = "editor")]
+    fn IsClipboardFormatAvailable(format: u32) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -36,6 +38,12 @@ pub fn copy_text(owner: isize, text: &str) -> io::Result<()> {
         Ok(())
     })
 }
+/// Check Unicode text availability for a menu without opening or reading the clipboard.
+#[cfg(feature = "editor")]
+pub fn has_text() -> bool {
+    unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 }
+}
+
 /// Read bounded plain Unicode text for visual editing. Does not accept rich clipboard formats.
 #[cfg(feature = "editor")]
 pub fn paste_text(owner: isize) -> io::Result<String> {

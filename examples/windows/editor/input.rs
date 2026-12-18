@@ -11,6 +11,7 @@ use jade_markdown::{
     editor::{
         ClipboardSurface, Editor, FormatSurface, MarkdownCommand, Selection, VisualDocument,
         VisualPosition, adjacent_grapheme,
+        context_menu::{ContextMenuTrigger, EditorAction},
     },
     platform::windows::clipboard,
 };
@@ -43,29 +44,8 @@ impl App {
         }
     }
 
-    fn hit(&self, target: Target) -> Option<TextPosition> {
-        let shown = self.displayed?;
-        if shown.revision != self.editor.revision() {
-            return None;
-        }
-        let (area, offset, layout) = match target {
-            Target::Source => {
-                let page = self.source_page.as_ref()?;
-                let (generation, offset) = shown.source?;
-                if generation != page.generation {
-                    return None;
-                }
-                (shown.projection.source?, offset, page.layout()?)
-            }
-            Target::Rich => {
-                let page = self.page.as_ref()?;
-                let (generation, offset) = shown.rich?;
-                if generation != page.generation {
-                    return None;
-                }
-                (shown.projection.area, offset, page.layout()?)
-            }
-        };
+    pub(super) fn hit(&self, target: Target) -> Option<TextPosition> {
+        let (layout, area, offset) = self.committed_pane(target)?;
         let point = view::document_point(area, self.pointer, offset)?;
         let hit = layout.hit(point)?;
         if target == Target::Source {
@@ -867,6 +847,7 @@ impl App {
 
     pub(super) fn set_toolbar_focus(&mut self, button: Option<ControlId>) {
         if self.toolbar_focus != button {
+            self.context_epoch = self.context_epoch.wrapping_add(1);
             self.toolbar_focus = button;
             self.clear_caret();
             if let Some(window) = &self.window {
@@ -961,6 +942,12 @@ impl App {
     }
 
     pub(super) fn key_pressed(&mut self, key: Key, text: Option<&str>) {
+        if key == Key::Named(NamedKey::ContextMenu)
+            || (key == Key::Named(NamedKey::F10) && self.mods.shift_key())
+        {
+            self.show_context_menu(ContextMenuTrigger::Keyboard);
+            return;
+        }
         if key == Key::Named(NamedKey::F6)
             || (self.mods.alt_key()
                 && !self.mods.control_key()
@@ -1008,17 +995,19 @@ impl App {
                     "s" => self.save(shift),
                     "o" if shift => self.show_outline(),
                     "o" => self.open(),
-                    "z" => self.history(shift),
-                    "y" => self.history(true),
-                    "c" => {
-                        self.copy();
-                    }
-                    "x" => self.cut(),
-                    "v" => self.paste(),
+                    "z" => self.dispatch_edit_action(if shift {
+                        EditorAction::Redo
+                    } else {
+                        EditorAction::Undo
+                    }),
+                    "y" => self.dispatch_edit_action(EditorAction::Redo),
+                    "c" => self.dispatch_edit_action(EditorAction::Copy),
+                    "x" => self.dispatch_edit_action(EditorAction::Cut),
+                    "v" => self.dispatch_edit_action(EditorAction::Paste),
                     "b" => self.format(MarkdownCommand::Bold),
                     "i" => self.format(MarkdownCommand::Italic),
                     "k" => self.format(MarkdownCommand::Link),
-                    "a" => self.select_everything(),
+                    "a" => self.dispatch_edit_action(EditorAction::SelectAll),
                     _ => {}
                 }
                 return;
