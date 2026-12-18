@@ -11,6 +11,8 @@ unsafe extern "system" {
     fn CloseClipboard() -> i32;
     fn EmptyClipboard() -> i32;
     fn SetClipboardData(format: u32, memory: Handle) -> Handle;
+    #[cfg(feature = "editor")]
+    fn GetClipboardData(format: u32) -> Handle;
 }
 
 #[link(name = "kernel32")]
@@ -19,6 +21,8 @@ unsafe extern "system" {
     fn GlobalLock(memory: Handle) -> Handle;
     fn GlobalUnlock(memory: Handle) -> i32;
     fn GlobalFree(memory: Handle) -> Handle;
+    #[cfg(feature = "editor")]
+    fn GlobalSize(memory: Handle) -> usize;
 }
 
 /// Write plain Unicode text to the current Win32 clipboard.
@@ -32,6 +36,25 @@ pub fn copy_text(owner: isize, text: &str) -> io::Result<()> {
         Ok(())
     })
 }
+/// Read bounded plain Unicode text for visual editing. Does not accept rich clipboard formats.
+#[cfg(feature = "editor")]
+pub fn paste_text(owner: isize) -> io::Result<String> {
+    let _open = Open::for_owner(owner)?;
+    let handle = NonNull::new(unsafe { GetClipboardData(CF_UNICODETEXT) })
+        .ok_or_else(io::Error::last_os_error)?;
+    let bytes = unsafe { GlobalSize(handle.as_ptr()) };
+    if bytes < 2 || bytes > 16 * 1024 * 1024 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Clipboard text is too large or invalid."));
+    }
+    let ptr = NonNull::new(unsafe { GlobalLock(handle.as_ptr()) })
+        .ok_or_else(io::Error::last_os_error)?;
+    let _lock = Lock(handle.as_ptr());
+    let text = unsafe { std::slice::from_raw_parts(ptr.as_ptr().cast::<u16>(), bytes / 2) };
+    let len = text.iter().position(|unit| *unit == 0)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Clipboard text lacks a terminator."))?;
+    String::from_utf16(&text[..len]).map_err(io::Error::other)
+}
+
 pub fn write(
     owner: isize,
     format: u32,

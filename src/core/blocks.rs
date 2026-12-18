@@ -5,6 +5,7 @@ use crate::Document;
 use pulldown_cmark::{Alignment, Event, Options, Parser, Tag, TagEnd};
 use std::{
     borrow::Cow,
+    ops::Range,
     path::{Path, PathBuf},
 };
 
@@ -100,6 +101,13 @@ impl ReaderDocument {
             options,
         }
     }
+
+    #[cfg(feature = "editor")]
+    pub(crate) fn parse_with_origins(markdown: &str, options: ParseOptions) -> (Self, Vec<Range<usize>>) {
+        let mut collector = Blocks { nodes: Vec::new(), origins: Some(Vec::new()) };
+        collect(markdown, options, &mut collector);
+        (Self { nodes: collector.nodes, options }, collector.origins.unwrap())
+    }
 }
 
 pub(crate) enum ReaderBlock {
@@ -114,26 +122,63 @@ pub(crate) struct Image {
 }
 
 pub(crate) fn parse(markdown: &str, options: ParseOptions) -> Vec<ReaderBlock> {
+    let mut out = Blocks::default();
+    collect(markdown, options, &mut out);
+    out.nodes
+}
+
+#[derive(Default)]
+struct Blocks {
+    nodes: Vec<ReaderBlock>,
+    #[cfg(feature = "editor")]
+    origins: Option<Vec<Range<usize>>>,
+}
+
+impl Blocks {
+    fn push(&mut self, node: ReaderBlock, origin: Range<usize>) {
+        #[cfg(feature = "editor")]
+        if let Some(origins) = &mut self.origins {
+            origins.push(origin);
+        }
+        #[cfg(not(feature = "editor"))]
+        let _ = origin;
+        self.nodes.push(node);
+    }
+
+    fn append_basic(&mut self, source: &str, origin: Range<usize>, options: ParseOptions) {
+        let markdown = &source[origin.clone()];
+        #[cfg(feature = "editor")]
+        if let Some(origins) = &mut self.origins {
+            let (document, ranges) = Document::parse_with_origins(markdown, options);
+            origins.extend(ranges.into_iter().map(|r| origin.start + r.start..origin.start + r.end));
+            self.nodes.extend(document.blocks.into_iter().map(|block| ReaderBlock::Basic(block.into())));
+            return;
+        }
+        self.nodes.extend(Document::parse_with_options(markdown, options).blocks.into_iter()
+            .map(|block| ReaderBlock::Basic(block.into())));
+    }
+}
+
+fn collect(markdown: &str, options: ParseOptions, out: &mut Blocks) {
     let opts = Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
     let mut events = Parser::new_ext(markdown, opts).into_offset_iter();
     let mut cursor = 0;
-    let mut out = Vec::new();
     let mut cells = CellSources::default();
     let mut nesting = 0usize;
     while let Some((event, range)) = events.next() {
         match event {
             Event::Start(Tag::Table(align)) => {
-                append_basic(&mut out, &markdown[cursor..range.start], options);
+                out.append_basic(markdown, cursor..range.start, options);
                 out.push(ReaderBlock::Table(table::parse(
                     align,
                     markdown,
                     &mut events,
                     &mut cells,
-                )));
+                )), range.clone());
                 cursor = range.end;
             }
             Event::Start(Tag::Image { dest_url, .. }) => {
-                append_basic(&mut out, &markdown[cursor..range.start], options);
+                out.append_basic(markdown, cursor..range.start, options);
                 let mut alt = String::new();
                 for (event, _) in events.by_ref() {
                     match event {
@@ -150,13 +195,13 @@ pub(crate) fn parse(markdown: &str, options: ParseOptions) -> Vec<ReaderBlock> {
                         height: None,
                     },
                     align: Alignment::None,
-                }));
+                }), range.clone());
                 cursor = range.end;
             }
             Event::Start(Tag::HtmlBlock) if options.html && nesting == 0 => {
                 if let Some(table) = standalone_table(&markdown[range.clone()]) {
-                    append_basic(&mut out, &markdown[cursor..range.start], options);
-                    out.push(ReaderBlock::Table(table));
+                    out.append_basic(markdown, cursor..range.start, options);
+                    out.push(ReaderBlock::Table(table), range.clone());
                     cursor = range.end;
                     for (event, _) in events.by_ref() {
                         if event == Event::End(TagEnd::HtmlBlock) {
@@ -172,17 +217,7 @@ pub(crate) fn parse(markdown: &str, options: ParseOptions) -> Vec<ReaderBlock> {
             _ => {}
         }
     }
-    append_basic(&mut out, &markdown[cursor..], options);
-    out
-}
-
-fn append_basic(out: &mut Vec<ReaderBlock>, markdown: &str, options: ParseOptions) {
-    out.extend(
-        Document::parse_with_options(markdown, options)
-            .blocks
-            .into_iter()
-            .map(|block| ReaderBlock::Basic(block.into())),
-    );
+    out.append_basic(markdown, cursor..markdown.len(), options);
 }
 
 /// Read only images located under the document's directory, even through symlinks.

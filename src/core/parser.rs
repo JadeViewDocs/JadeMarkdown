@@ -2,6 +2,8 @@
 
 use super::{html, model::ListState, Block, Document, Face, ImageSpec, Kind, Marker, ParseOptions, Run, Script};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+#[cfg(feature = "editor")]
+use std::ops::Range;
 
 struct Item {
     marker: Option<Marker>,
@@ -44,7 +46,17 @@ struct Builder {
     html_block: Option<String>,
     html: Vec<HtmlFrame>,
     options: ParseOptions,
+    #[cfg(feature = "editor")]
+    origins: Option<Vec<Range<usize>>>,
+    #[cfg(feature = "editor")]
+    event_range: Option<Range<usize>>,
+    #[cfg(feature = "editor")]
+    block_range: Option<Range<usize>>,
 }
+
+const BASIC_OPTIONS: Options = Options::ENABLE_TASKLISTS
+    .union(Options::ENABLE_STRIKETHROUGH)
+    .union(Options::ENABLE_FOOTNOTES);
 
 impl Document {
     /// Parse Markdown with GFM task markers and whitelisted HTML enabled.
@@ -58,14 +70,26 @@ impl Document {
             options,
             ..Builder::default()
         };
-        for event in Parser::new_ext(
-            markdown,
-            Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_FOOTNOTES,
-        ) {
+        for event in Parser::new_ext(markdown, BASIC_OPTIONS) {
             builder.event(event);
         }
         builder.flush();
         builder.document
+    }
+
+    #[cfg(feature = "editor")]
+    pub(crate) fn parse_with_origins(markdown: &str, options: ParseOptions) -> (Self, Vec<Range<usize>>) {
+        let mut builder = Builder {
+            options,
+            origins: Some(Vec::new()),
+            ..Builder::default()
+        };
+        for (event, range) in Parser::new_ext(markdown, BASIC_OPTIONS).into_offset_iter() {
+            builder.event_range = Some(range);
+            builder.event(event);
+        }
+        builder.flush();
+        (builder.document, builder.origins.unwrap())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -76,6 +100,10 @@ impl Document {
 impl Builder {
     fn open(&mut self, kind: Kind) {
         if self.current.is_none() {
+            #[cfg(feature = "editor")]
+            if self.origins.is_some() {
+                self.block_range.clone_from(&self.event_range);
+            }
             let marker = self.items.last_mut().and_then(|item| item.marker.take());
             let depth = self.items.last().map_or(0, |item| item.depth);
             self.current = Some(Block {
@@ -108,6 +136,11 @@ impl Builder {
         let strike = self.strike > 0 || self.has_effect(HtmlEffect::Strike);
         let link = self.link.clone().or_else(|| self.html_link());
         let link_start = std::mem::take(&mut self.next_link_start) && link.is_some();
+        #[cfg(feature = "editor")]
+        if let (Some(block), Some(event)) = (self.block_range.as_mut(), self.event_range.as_ref()) {
+            block.start = block.start.min(event.start);
+            block.end = block.end.max(event.end);
+        }
         let block = self.current.as_mut().expect("opened above");
         if let Some(last) = block
             .runs
@@ -141,8 +174,22 @@ impl Builder {
                 || block.marker.is_some()
                 || matches!(block.kind, Kind::Rule | Kind::Image(_))
             {
+                #[cfg(feature = "editor")]
+                if let Some(origins) = &mut self.origins {
+                    origins.push(self.block_range.take().unwrap_or_default());
+                }
                 self.document.blocks.push(block);
             }
+        }
+    }
+
+    fn append_external(&mut self, blocks: impl IntoIterator<Item = Block>) {
+        for block in blocks {
+            #[cfg(feature = "editor")]
+            if let Some(origins) = &mut self.origins {
+                origins.push(self.event_range.clone().unwrap_or_default());
+            }
+            self.document.blocks.push(block);
         }
     }
 
@@ -246,7 +293,7 @@ impl Builder {
         self.flush();
         let marker = self.items.last_mut().and_then(|item| item.marker.take());
         let depth = self.items.last().map_or(0, |item| item.depth);
-        self.document.blocks.push(Block {
+        self.append_external([Block {
             kind: Kind::Image(ImageSpec {
                 dest: src.to_owned(),
                 alt: html::attr(attrs, "alt").unwrap_or_default().to_owned(),
@@ -260,7 +307,7 @@ impl Builder {
             depth,
             marker,
             ..Block::default()
-        });
+        }]);
     }
 
     fn event(&mut self, event: Event<'_>) {
@@ -272,9 +319,7 @@ impl Builder {
             Event::End(TagEnd::HtmlBlock) => {
                 if let Some(source) = self.html_block.take() {
                     if self.options.html {
-                        self.document
-                            .blocks
-                            .extend(html::blocks(&source, self.quotes));
+                        self.append_external(html::blocks(&source, self.quotes));
                     } else {
                         self.literal_html(&source);
                     }
@@ -286,9 +331,7 @@ impl Builder {
                     source.push_str(&line);
                 } else if self.options.html {
                     self.flush();
-                    self.document
-                        .blocks
-                        .extend(html::blocks(&line, self.quotes));
+                    self.append_external(html::blocks(&line, self.quotes));
                 } else {
                     self.literal_html(&line);
                 }

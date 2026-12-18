@@ -1,5 +1,7 @@
 //! Native Markdown layout, drawing and text geometry. Hosts own input and windows.
 pub mod accessibility;
+#[cfg(feature = "editor")]
+pub mod editor;
 mod core;
 pub mod file_cache;
 pub mod fonts;

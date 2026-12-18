@@ -1,0 +1,353 @@
+//! Optional Markdown authoring. Original UTF-8 remains the only saved document.
+mod offsets;
+mod projection;
+#[cfg(feature = "editor-toolbar")]
+pub mod toolbar;
+
+pub use offsets::{
+    byte_to_utf16, normalized_diff, normalized_source, source_to_view, utf16_to_byte,
+    view_to_source,
+};
+pub use projection::{Format, VisualDocument, VisualPosition};
+
+use std::{fmt, ops::Range, sync::Arc};
+
+const MAX_HISTORY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HISTORY_ENTRIES: usize = 512;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Selection {
+    pub anchor: usize,
+    pub focus: usize,
+}
+
+impl Selection {
+    pub fn caret(at: usize) -> Self {
+        Self {
+            anchor: at,
+            focus: at,
+        }
+    }
+    pub fn range(self) -> Range<usize> {
+        self.anchor.min(self.focus)..self.anchor.max(self.focus)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EditError {
+    Stale,
+    InvalidBoundary,
+    Unsupported,
+}
+
+impl fmt::Display for EditError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Stale => "The source has changed since this edit was prepared.",
+            Self::InvalidBoundary => "The edit splits a UTF-8 character, CRLF, or byte-order mark.",
+            Self::Unsupported => "Edit this Markdown construct in the Source / Preview view.",
+        })
+    }
+}
+impl std::error::Error for EditError {}
+
+struct History {
+    start: usize,
+    before: String,
+    after: String,
+    previous: Selection,
+    selection: Selection,
+    before_version: u64,
+    after_version: u64,
+}
+
+impl History {
+    fn bytes(&self) -> usize {
+        self.before.len().saturating_add(self.after.len())
+    }
+}
+
+/// A document and its source-based history. Does not own files, widgets, or rendering.
+pub struct Editor {
+    id: Arc<()>,
+    source: String,
+    revision: u64,
+    version: u64,
+    saved_version: u64,
+    selection: Selection,
+    undo: Vec<History>,
+    redo: Vec<History>,
+    history_bytes: usize,
+}
+
+impl Editor {
+    pub fn new(source: String) -> Self {
+        let start = bom(&source);
+        Self {
+            id: Arc::new(()),
+            source,
+            revision: 0,
+            version: 0,
+            saved_version: 0,
+            selection: Selection::caret(start),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            history_bytes: 0,
+        }
+    }
+
+    pub fn from_utf8(bytes: Vec<u8>) -> Result<Self, std::string::FromUtf8Error> {
+        String::from_utf8(bytes).map(Self::new)
+    }
+
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+    pub fn editable_start(&self) -> usize {
+        bom(&self.source)
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    pub fn selection(&self) -> Selection {
+        self.selection
+    }
+    pub fn is_dirty(&self) -> bool {
+        self.version != self.saved_version
+    }
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+    pub fn mark_saved(&mut self) {
+        self.saved_version = self.version;
+    }
+
+    pub fn set_selection(&mut self, selection: Selection) -> Result<(), EditError> {
+        if !valid_selection(&self.source, selection) {
+            return Err(EditError::InvalidBoundary);
+        }
+        self.selection = selection;
+        Ok(())
+    }
+
+    /// Apply a replacement to exactly the expected revision; omitted text is never normalized.
+    pub fn replace(
+        &mut self,
+        expected: u64,
+        range: Range<usize>,
+        text: &str,
+        selection: Selection,
+    ) -> Result<bool, EditError> {
+        if self.revision != expected {
+            return Err(EditError::Stale);
+        }
+        if range.start > range.end
+            || !valid_offset(&self.source, range.start)
+            || !valid_offset(&self.source, range.end)
+        {
+            return Err(EditError::InvalidBoundary);
+        }
+        if self.source.get(range.clone()) == Some(text) {
+            self.set_selection(selection)?;
+            return Ok(false);
+        }
+        let before = self.source[range.clone()].to_owned();
+        self.source.replace_range(range.clone(), text);
+        if !valid_selection(&self.source, selection) {
+            self.source
+                .replace_range(range.start..range.start + text.len(), &before);
+            return Err(EditError::InvalidBoundary);
+        }
+        let after_version = self.revision.wrapping_add(1);
+        self.history_bytes = self
+            .history_bytes
+            .saturating_sub(self.redo.iter().map(History::bytes).sum::<usize>());
+        self.redo.clear();
+        let entry = History {
+            start: range.start,
+            before,
+            after: text.to_owned(),
+            previous: self.selection,
+            selection,
+            before_version: self.version,
+            after_version,
+        };
+        self.revision = after_version;
+        self.version = after_version;
+        self.selection = selection;
+        self.history_bytes = self.history_bytes.saturating_add(entry.bytes());
+        self.undo.push(entry);
+        while self.undo.len() > MAX_HISTORY_ENTRIES || self.history_bytes > MAX_HISTORY_BYTES {
+            self.history_bytes -= self.undo.remove(0).bytes();
+        }
+        Ok(true)
+    }
+
+    pub fn undo(&mut self) -> bool {
+        self.travel(false)
+    }
+    pub fn redo(&mut self) -> bool {
+        self.travel(true)
+    }
+
+    fn travel(&mut self, redo: bool) -> bool {
+        let entry = if redo {
+            self.redo.pop()
+        } else {
+            self.undo.pop()
+        };
+        let Some(entry) = entry else { return false };
+        let (before, after, selection, version) = if redo {
+            (
+                &entry.before,
+                &entry.after,
+                entry.selection,
+                entry.after_version,
+            )
+        } else {
+            (
+                &entry.after,
+                &entry.before,
+                entry.previous,
+                entry.before_version,
+            )
+        };
+        self.source
+            .replace_range(entry.start..entry.start + before.len(), after);
+        self.revision = self.revision.wrapping_add(1);
+        self.version = version;
+        self.selection = selection;
+        if redo {
+            self.undo.push(entry);
+        } else {
+            self.redo.push(entry);
+        }
+        true
+    }
+
+    /// Convert a normalized multiline control position and apply only the changed bytes.
+    /// Existing CRLF/LF/CR and a BOM are never written back from the control wholesale.
+    pub fn apply_source_view(
+        &mut self,
+        expected: u64,
+        old: &str,
+        new: &str,
+        view_selection: Selection,
+    ) -> Result<bool, EditError> {
+        if expected != self.revision || normalized_source(self.source()).as_ref() != old {
+            return Err(EditError::Stale);
+        }
+        if view_selection.anchor > new.len()
+            || view_selection.focus > new.len()
+            || !new.is_char_boundary(view_selection.anchor)
+            || !new.is_char_boundary(view_selection.focus)
+        {
+            return Err(EditError::InvalidBoundary);
+        }
+        let (range, replacement) = normalized_diff(old, new);
+        let start = view_to_source(self.source(), range.start).ok_or(EditError::InvalidBoundary)?;
+        let end = view_to_source(self.source(), range.end).ok_or(EditError::InvalidBoundary)?;
+        let ending = preferred_eol(self.source(), start);
+        let insert = if ending == "\n" {
+            replacement.to_owned()
+        } else {
+            replacement.replace('\n', ending)
+        };
+        let position = |at: usize| -> Option<usize> {
+            if at <= range.start {
+                return view_to_source(self.source(), at);
+            }
+            let local = at - range.start;
+            if local <= replacement.len() {
+                return Some(
+                    start
+                        + local
+                        + replacement
+                            .get(..local)?
+                            .bytes()
+                            .filter(|b| *b == b'\n')
+                            .count()
+                            * (ending.len() - 1),
+                );
+            }
+            let original = range.end + local - replacement.len();
+            let raw = view_to_source(self.source(), original)?;
+            Some(start + insert.len() + (raw - end))
+        };
+        let selection = Selection {
+            anchor: position(view_selection.anchor).ok_or(EditError::InvalidBoundary)?,
+            focus: position(view_selection.focus).ok_or(EditError::InvalidBoundary)?,
+        };
+        self.replace(expected, start..end, &insert, selection)
+    }
+}
+
+fn bom(source: &str) -> usize {
+    if source.starts_with('\u{feff}') {
+        '\u{feff}'.len_utf8()
+    } else {
+        0
+    }
+}
+
+fn valid_offset(source: &str, offset: usize) -> bool {
+    offset >= bom(source)
+        && source.is_char_boundary(offset)
+        && !(offset > 0
+            && source.as_bytes().get(offset - 1) == Some(&b'\r')
+            && source.as_bytes().get(offset) == Some(&b'\n'))
+}
+fn valid_selection(source: &str, selection: Selection) -> bool {
+    valid_offset(source, selection.anchor) && valid_offset(source, selection.focus)
+}
+
+fn preferred_eol(source: &str, at: usize) -> &'static str {
+    let b = source.as_bytes();
+    let p = b[..at]
+        .iter()
+        .rposition(|c| matches!(c, b'\r' | b'\n'))
+        .or_else(|| {
+            b[at..]
+                .iter()
+                .position(|c| matches!(c, b'\r' | b'\n'))
+                .map(|n| n + at)
+        });
+    match p {
+        Some(i) if b[i] == b'\r' && b.get(i + 1) == Some(&b'\n') => "\r\n",
+        Some(i) if b[i] == b'\n' && i > 0 && b[i - 1] == b'\r' => "\r\n",
+        Some(i) if b[i] == b'\r' => "\r",
+        _ => "\n",
+    }
+}
+
+/// Find the next/previous user-perceived character boundary. CRLF is one boundary pair.
+pub fn adjacent_grapheme(text: &str, from: usize, forward: bool) -> Option<usize> {
+    if !text.is_char_boundary(from) {
+        return None;
+    }
+    let mut cursor = unicode_segmentation::GraphemeCursor::new(from, text.len(), true);
+    if forward {
+        cursor.next_boundary(text, 0).ok().flatten()
+    } else {
+        cursor.prev_boundary(text, 0).ok().flatten()
+    }
+}
+
+/// Clamp a UTF-8 character boundary to a whole grapheme before stepping or selecting.
+pub fn snap_grapheme(text: &str, at: usize, forward: bool) -> Option<usize> {
+    if !text.is_char_boundary(at) {
+        return None;
+    }
+    let mut cursor = unicode_segmentation::GraphemeCursor::new(at, text.len(), true);
+    if cursor.is_boundary(text, 0).ok()? {
+        Some(at)
+    } else {
+        adjacent_grapheme(text, at, forward)
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,590 @@
+//! An opt-in sidecar for the reader parse. Never equate a glyph offset to a source byte.
+use super::{
+    adjacent_grapheme, byte_to_utf16, preferred_eol, snap_grapheme, utf16_to_byte, EditError,
+    Editor, Selection,
+};
+use crate::{
+    core::{blocks::ReaderBlock, Kind},
+    ParseOptions, ReaderDocument, TextPosition,
+};
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use std::{ops::Range, sync::Arc};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Format {
+    Bold,
+    Italic,
+}
+
+impl Format {
+    fn delimiter(self) -> &'static str {
+        match self {
+            Self::Bold => "**",
+            Self::Italic => "*",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VisualPosition {
+    pub block: usize,
+    pub utf16: usize,
+}
+impl VisualPosition {
+    pub fn from_reader(position: TextPosition, block_base: usize) -> Option<Self> {
+        (position.region() == 0).then_some(Self {
+            block: position.block().checked_add(block_base)?,
+            utf16: position.utf16_offset(),
+        })
+    }
+
+    pub fn reader_position(self, block_base: usize) -> Option<TextPosition> {
+        Some(TextPosition {
+            block: self.block.checked_sub(block_base)?,
+            cell: 0,
+            offset: self.utf16,
+        })
+    }
+}
+
+struct Mark {
+    kind: Format,
+    raw: Range<usize>,
+    inner: Range<usize>,
+}
+struct Piece {
+    displayed: Range<usize>,
+    raw: Range<usize>,
+    exact: bool,
+}
+struct Map {
+    text: Arc<str>,
+    pieces: Vec<Piece>,
+    marks: Vec<Mark>,
+}
+struct Block {
+    origin: Range<usize>,
+    map: Option<Map>,
+}
+
+/// Read-only rendering and a reversible subset of visual editing positions from the same parse.
+pub struct VisualDocument {
+    id: Arc<()>,
+    revision: u64,
+    doc: Arc<ReaderDocument>,
+    blocks: Vec<Block>,
+}
+
+impl VisualDocument {
+    pub fn new(editor: &Editor, options: ParseOptions) -> Self {
+        let start = editor.editable_start();
+        let source = editor.source();
+        let (doc, origins) = ReaderDocument::parse_with_origins(&source[start..], options);
+        let blocks = doc
+            .nodes
+            .iter()
+            .zip(origins)
+            .map(|(node, relative)| {
+                let origin = start + relative.start..start + relative.end;
+                let map = match node {
+                    ReaderBlock::Basic(block)
+                        if matches!(block.kind, Kind::Paragraph | Kind::Heading(_))
+                            && block.marker.is_none()
+                            && block.depth == 0
+                            && block.quotes == 0 =>
+                    {
+                        Map::new(source, origin.clone(), Arc::clone(block.display_text()))
+                    }
+                    _ => None,
+                };
+                Block { origin, map }
+            })
+            .collect();
+        Self {
+            id: Arc::clone(&editor.id),
+            revision: editor.revision(),
+            doc: Arc::new(doc),
+            blocks,
+        }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    pub fn reader(&self) -> &Arc<ReaderDocument> {
+        &self.doc
+    }
+    pub fn source_range(&self, block: usize) -> Option<Range<usize>> {
+        Some(self.blocks.get(block)?.origin.clone())
+    }
+    pub fn editable(&self, block: usize) -> bool {
+        self.blocks.get(block).is_some_and(|b| b.map.is_some())
+    }
+    pub fn block_at_source(&self, source_byte: usize) -> Option<usize> {
+        // Equal or overlapping rich block ranges are permitted; prefer an actually containing one.
+        self.blocks
+            .iter()
+            .position(|b| b.origin.start <= source_byte && source_byte < b.origin.end)
+            .or_else(|| {
+                self.blocks
+                    .iter()
+                    .position(|b| b.origin.start >= source_byte)
+            })
+            .or_else(|| self.blocks.len().checked_sub(1))
+    }
+
+    /// A display caret on a formatting edge can use either adjacent source boundary.
+    pub fn source_at(&self, p: VisualPosition, toward_end: bool) -> Option<usize> {
+        let map = self.blocks.get(p.block)?.map.as_ref()?;
+        let display = snap_grapheme(&map.text, utf16_to_byte(&map.text, p.utf16)?, toward_end)?;
+        map.source_at(display, toward_end)
+    }
+
+    pub fn position_at(&self, source_byte: usize) -> Option<VisualPosition> {
+        self.blocks.iter().enumerate().find_map(|(block, info)| {
+            let map = info.map.as_ref()?;
+            let display = map.display_at(source_byte)?;
+            Some(VisualPosition {
+                block,
+                utf16: byte_to_utf16(&map.text, display)?,
+            })
+        })
+    }
+
+    pub fn nearest_position(&self, source_byte: usize) -> Option<VisualPosition> {
+        if let Some(p) = self.position_at(source_byte) {
+            return Some(p);
+        }
+        let block = self.block_at_source(source_byte)?;
+        let map = self.blocks.get(block)?.map.as_ref()?;
+        let edge = map
+            .pieces
+            .iter()
+            .flat_map(|p| {
+                [
+                    (p.raw.start, p.displayed.start),
+                    (p.raw.end, p.displayed.end),
+                ]
+            })
+            .min_by_key(|(source, _)| source.abs_diff(source_byte))?;
+        Some(VisualPosition {
+            block,
+            utf16: byte_to_utf16(&map.text, edge.1)?,
+        })
+    }
+
+    pub fn step(&self, source_byte: usize, forward: bool) -> Option<usize> {
+        let position = self.position_at(source_byte)?;
+        let map = self.blocks.get(position.block)?.map.as_ref()?;
+        let offset = utf16_to_byte(&map.text, position.utf16)?;
+        if let Some(next) = adjacent_grapheme(&map.text, offset, forward) {
+            return map.source_at(next, !forward);
+        }
+        // Never jump across uneditable blocks with a text-editing keystroke.
+        let block = if forward {
+            self.blocks.get(position.block + 1)
+        } else {
+            self.blocks.get(position.block.checked_sub(1)?)
+        }?;
+        let map = block.map.as_ref()?;
+        map.source_at(if forward { 0 } else { map.text.len() }, forward)
+    }
+
+    fn safe_span(&self, range: &Range<usize>) -> Option<(&Block, &Map)> {
+        self.blocks.iter().find_map(|b| {
+            let map = b.map.as_ref()?;
+            map.contains_literal_span(range).then_some((b, map))
+        })
+    }
+
+    pub fn accepts_text(&self, editor: &Editor) -> bool {
+        let range = editor.selection().range();
+        self.check(editor).is_ok()
+            && (self.safe_span(&range).is_some() || self.blank_tail(editor.source(), &range))
+    }
+
+    fn blank_tail(&self, source: &str, range: &Range<usize>) -> bool {
+        let floor = self
+            .blocks
+            .last()
+            .map_or_else(|| super::bom(source), |b| b.origin.end);
+        range.is_empty()
+            && range.start >= floor
+            && (source.get(floor..).is_some_and(|s| s.trim().is_empty())
+                || (range.start == source.len()
+                    && source.get(floor..).is_some_and(|tail| {
+                        let head = tail.trim_start_matches(['\r', '\n']);
+                        let levels = head.bytes().take_while(|b| *b == b'#').count();
+                        (1..=6).contains(&levels)
+                            && head.get(levels..).is_some_and(|s| {
+                                !s.is_empty() && s.bytes().all(|b| b == b' ' || b == b'\t')
+                            })
+                    })))
+    }
+
+    pub fn insert(&self, editor: &mut Editor, input: &str) -> Result<bool, EditError> {
+        self.check(editor)?;
+        let range = editor.selection().range();
+        if !self.accepts_text(editor) || input.contains('\0') {
+            return Err(EditError::Unsupported);
+        }
+        let eol = preferred_eol(editor.source(), range.start);
+        let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
+        if normalized.contains('\n')
+            && self.safe_span(&range).is_some_and(|(b, map)| {
+                !map.plain_paragraph(editor.source(), b.origin.clone())
+                    && !(range.is_empty()
+                        && map.pieces.last().is_some_and(|p| p.raw.end == range.end)
+                        && editor.source()[range.end..b.origin.end].trim().is_empty()
+                        && !map
+                            .marks
+                            .iter()
+                            .any(|m| m.inner.start <= range.start && range.start <= m.inner.end))
+            })
+        {
+            return Err(EditError::Unsupported);
+        }
+        let left = editor.source()[..range.start]
+            .rsplit(['\r', '\n'])
+            .next()
+            .unwrap_or("");
+        let inserted = literal(&normalized, left, eol);
+        let after = Selection::caret(range.start + inserted.len());
+        editor.replace(self.revision, range, &inserted, after)
+    }
+
+    pub fn delete(&self, editor: &mut Editor, forward: bool) -> Result<bool, EditError> {
+        self.check(editor)?;
+        let select = editor.selection();
+        let mut range = select.range();
+        if range.is_empty() {
+            let Some(p) = self.position_at(select.focus) else {
+                return Ok(false);
+            };
+            let map = self.blocks[p.block]
+                .map
+                .as_ref()
+                .ok_or(EditError::Unsupported)?;
+            let from = utf16_to_byte(&map.text, p.utf16).ok_or(EditError::InvalidBoundary)?;
+            let Some(to) = adjacent_grapheme(&map.text, from, forward) else {
+                return self.merge_paragraphs(editor, p.block, forward);
+            };
+            let (raw0, raw1) = (
+                map.source_at(from.min(to), true),
+                map.source_at(from.max(to), false),
+            );
+            range = raw0.ok_or(EditError::Unsupported)?..raw1.ok_or(EditError::Unsupported)?;
+        }
+        let (_, map) = self.safe_span(&range).ok_or(EditError::Unsupported)?;
+        // Dropping the last character of a decorated span must not leave empty
+        // delimiters behind (four asterisks would create a horizontal rule).
+        while let Some(mark) = map.marks.iter().find(|m| m.inner == range) {
+            range = mark.raw.clone();
+        }
+        let after = Selection::caret(range.start);
+        editor.replace(self.revision, range, "", after)
+    }
+
+    fn merge_paragraphs(
+        &self,
+        editor: &mut Editor,
+        block: usize,
+        forward: bool,
+    ) -> Result<bool, EditError> {
+        let first = if forward {
+            block
+        } else if let Some(i) = block.checked_sub(1) {
+            i
+        } else {
+            return Ok(false);
+        };
+        let Some(a) = self.blocks.get(first) else {
+            return Ok(false);
+        };
+        let Some(b) = self.blocks.get(first + 1) else {
+            return Ok(false);
+        };
+        let (Some(ma), Some(mb)) = (&a.map, &b.map) else {
+            return Err(EditError::Unsupported);
+        };
+        let source = editor.source();
+        if !ma.plain_paragraph(source, a.origin.clone())
+            || !mb.plain_paragraph(source, b.origin.clone())
+        {
+            return Err(EditError::Unsupported);
+        }
+        let (Some(end), Some(start)) = (ma.pieces.last(), mb.pieces.first()) else {
+            return Ok(false);
+        };
+        let gap = end.raw.end..start.raw.start;
+        // Never remove references, blank lines containing markup, or an overlapping block.
+        if !source
+            .get(gap.clone())
+            .is_some_and(|s| s.trim().is_empty() && s.contains(['\n', '\r']))
+        {
+            return Err(EditError::Unsupported);
+        }
+        let at = gap.start;
+        editor.replace(self.revision, gap, "", Selection::caret(at))
+    }
+
+    pub fn toggle(&self, editor: &mut Editor, kind: Format) -> Result<bool, EditError> {
+        self.check(editor)?;
+        let range = editor.selection().range();
+        let (block, map) = self.safe_span(&range).ok_or(EditError::Unsupported)?;
+        if range.is_empty() {
+            return Err(EditError::Unsupported);
+        }
+        let reverse = editor.selection().anchor > editor.selection().focus;
+        let value = &editor.source()[range.clone()];
+        let (affected, insert, selection) =
+            if let Some(mark) = map
+                .marks
+                .iter()
+                .find(|m| m.kind == kind && m.inner == range)
+            {
+                (
+                    mark.raw.clone(),
+                    value.to_owned(),
+                    mark.raw.start..mark.raw.start + value.len(),
+                )
+            } else {
+                if map.marks.iter().any(|m| {
+                    m.kind == kind && m.inner.start < range.end && range.start < m.inner.end
+                }) || value.trim() != value
+                    || value.contains(['\n', '\r'])
+                {
+                    return Err(EditError::Unsupported);
+                }
+                let d = kind.delimiter();
+                let start = range.start + d.len();
+                (range, format!("{d}{value}{d}"), start..start + value.len())
+            };
+        let local = affected.start - block.origin.start..affected.end - block.origin.start;
+        let mut trial = editor.source()[block.origin.clone()].to_owned();
+        trial.replace_range(local, &insert);
+        let checked = Map::new(&trial, 0..trial.len(), Arc::clone(&map.text))
+            .ok_or(EditError::Unsupported)?;
+        let selected = selection.start - block.origin.start..selection.end - block.origin.start;
+        let before = map
+            .marks
+            .iter()
+            .any(|m| m.kind == kind && m.inner == editor.selection().range());
+        let after = checked
+            .marks
+            .iter()
+            .any(|m| m.kind == kind && m.inner == selected);
+        if before == after {
+            return Err(EditError::Unsupported);
+        }
+        let next = if reverse {
+            Selection {
+                anchor: selection.end,
+                focus: selection.start,
+            }
+        } else {
+            Selection {
+                anchor: selection.start,
+                focus: selection.end,
+            }
+        };
+        editor.replace(self.revision, affected, &insert, next)
+    }
+
+    fn check(&self, editor: &Editor) -> Result<(), EditError> {
+        if self.revision == editor.revision() && Arc::ptr_eq(&self.id, &editor.id) {
+            Ok(())
+        } else {
+            Err(EditError::Stale)
+        }
+    }
+}
+
+impl Map {
+    fn new(source: &str, origin: Range<usize>, expected: Arc<str>) -> Option<Self> {
+        let raw = source.get(origin.clone())?;
+        let mut result = Self {
+            text: expected,
+            pieces: Vec::new(),
+            marks: Vec::new(),
+        };
+        let (mut shown, mut opened, mut ended) = (0, false, false);
+        for (event, r) in Parser::new_ext(
+            raw,
+            Options::ENABLE_STRIKETHROUGH | Options::ENABLE_FOOTNOTES,
+        )
+        .into_offset_iter()
+        {
+            let mut piece = origin.start + r.start..origin.start + r.end;
+            let (visible, exact) = match event {
+                Event::Start(Tag::Paragraph | Tag::Heading { .. }) if !opened => {
+                    opened = true;
+                    continue;
+                }
+                Event::End(TagEnd::Paragraph | TagEnd::Heading(_)) if opened && !ended => {
+                    ended = true;
+                    continue;
+                }
+                Event::Start(Tag::Strong | Tag::Emphasis) if opened && !ended => {
+                    let kind = if matches!(event, Event::Start(Tag::Strong)) {
+                        Format::Bold
+                    } else {
+                        Format::Italic
+                    };
+                    let s = source.get(piece.clone())?;
+                    let width = kind.delimiter().len();
+                    let open = s.get(..width)?;
+                    if !matches!(open, "*" | "**" | "_" | "__")
+                        || !s.ends_with(open)
+                        || s.len() <= 2 * width
+                    {
+                        return None;
+                    }
+                    let inner = piece.start + width..piece.end - width;
+                    result.marks.push(Mark {
+                        kind,
+                        raw: piece,
+                        inner,
+                    });
+                    continue;
+                }
+                Event::End(TagEnd::Strong | TagEnd::Emphasis) if opened && !ended => continue,
+                Event::Text(text) if opened && !ended => {
+                    let s = source.get(piece.clone())?;
+                    if s == text.as_ref() {
+                        // pulldown can start a punctuation event after its backslash.
+                        if text.len() == 1
+                            && text.as_bytes()[0].is_ascii_punctuation()
+                            && piece.start > origin.start
+                            && source.as_bytes()[piece.start - 1] == b'\\'
+                            && result
+                                .pieces
+                                .last()
+                                .is_none_or(|p| p.raw.end <= piece.start - 1)
+                        {
+                            piece.start -= 1;
+                            (text, false)
+                        } else {
+                            (text, true)
+                        }
+                    } else if s.strip_prefix('\\') == Some(text.as_ref())
+                        && text.len() == 1
+                        && text.as_bytes()[0].is_ascii_punctuation()
+                    {
+                        (text, false)
+                    } else {
+                        // An entity, HTML normalization, etc. is readable but is not editable here.
+                        return None;
+                    }
+                }
+                Event::SoftBreak if opened && !ended => (" ".into(), false),
+                Event::HardBreak if opened && !ended => ("\n".into(), false),
+                _ => return None,
+            };
+            if result.text.get(shown..shown + visible.len())? != visible.as_ref()
+                || result
+                    .pieces
+                    .last()
+                    .is_some_and(|last| last.raw.end > piece.start)
+            {
+                return None;
+            }
+            let displayed = shown..shown + visible.len();
+            shown += visible.len();
+            result.pieces.push(Piece {
+                displayed,
+                raw: piece,
+                exact,
+            });
+        }
+        (opened && ended && shown == result.text.len() && !result.pieces.is_empty())
+            .then_some(result)
+    }
+
+    fn source_at(&self, display: usize, toward_end: bool) -> Option<usize> {
+        let lookup = |p: &Piece| {
+            if display == p.displayed.start {
+                Some(p.raw.start)
+            } else if display == p.displayed.end {
+                Some(p.raw.end)
+            } else if p.exact && p.displayed.contains(&display) {
+                Some(p.raw.start + display - p.displayed.start)
+            } else {
+                None
+            }
+        };
+        if toward_end {
+            self.pieces.iter().rev().find_map(lookup)
+        } else {
+            self.pieces.iter().find_map(lookup)
+        }
+    }
+
+    fn display_at(&self, source: usize) -> Option<usize> {
+        self.pieces.iter().find_map(|p| {
+            if source == p.raw.start {
+                Some(p.displayed.start)
+            } else if source == p.raw.end {
+                Some(p.displayed.end)
+            } else if p.exact && p.raw.contains(&source) {
+                Some(p.displayed.start + source - p.raw.start)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn plain_paragraph(&self, source: &str, origin: Range<usize>) -> bool {
+        self.marks.is_empty()
+            && self.pieces.first().is_some_and(|p| {
+                source
+                    .get(origin.start..p.raw.start)
+                    .is_some_and(|s| s.trim().is_empty())
+            })
+    }
+
+    fn contains_literal_span(&self, range: &Range<usize>) -> bool {
+        if self.display_at(range.start).is_none() || self.display_at(range.end).is_none() {
+            return false;
+        }
+        let mut end = range.start;
+        for p in self
+            .pieces
+            .iter()
+            .filter(|p| p.raw.end > range.start && p.raw.start < range.end)
+        {
+            if p.raw.start > end {
+                return false;
+            }
+            end = end.max(p.raw.end);
+        }
+        end >= range.end
+    }
+}
+
+fn literal(input: &str, left: &str, eol: &str) -> String {
+    let mut result = String::new();
+    let mut indentation = left.trim().is_empty();
+    let mut marker_digits = left.trim_start().chars().all(|c| c.is_ascii_digit());
+    for c in input.chars() {
+        if c == '\n' {
+            result.push_str(eol);
+            result.push_str(eol);
+            indentation = true;
+            marker_digits = true;
+            continue;
+        }
+        if matches!(
+            c,
+            '\\' | '*' | '_' | '\u{60}' | '[' | ']' | '<' | '>' | '&' | '|' | '~'
+        ) || (indentation && matches!(c, '#' | '+' | '-' | '='))
+            || (marker_digits && matches!(c, '.' | ')'))
+        {
+            result.push('\\');
+        }
+        result.push(c);
+        indentation &= c.is_whitespace();
+        marker_digits &= c.is_ascii_digit() || indentation;
+    }
+    result
+}
