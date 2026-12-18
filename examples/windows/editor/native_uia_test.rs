@@ -1,6 +1,6 @@
 //! A real UIA client in a separate COM MTA queries the example's hidden HWND.
 //! No focus acquisition, popup, keyboard injection or desktop input occurs.
-use super::{Mode, Wake};
+use super::Wake;
 use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -22,6 +22,7 @@ pub(super) const EDITED: &str = "## 新标题\n\n新的正文😀。\n";
 
 pub enum Probe {
     Visual,
+    #[cfg(not(feature = "editor-toolbar"))]
     ReadOnly,
     Finish,
 }
@@ -130,17 +131,37 @@ unsafe fn probe(uia: &IUIAutomation, hwnd: HWND, proxy: &EventLoopProxy<Wake>, e
     .map_or(true, |pattern| unsafe { pattern.CurrentIsReadOnly() }
         .unwrap()
         .as_bool()));
-    let view = unsafe { find(uia, hwnd, "视图，当前双栏") }.unwrap();
-    let popup: IUIAutomationExpandCollapsePattern =
-        unsafe { view.GetCurrentPatternAs(UIA_ExpandCollapsePatternId) }.unwrap();
-    assert_eq!(
-        unsafe { popup.CurrentExpandCollapseState() }.unwrap(),
-        ExpandCollapseState_Collapsed
-    );
     #[cfg(feature = "editor-toolbar")]
     {
+        for label in ["仅源码", "只读", "双栏", "可视化"] {
+            let element = unsafe { find(uia, hwnd, label) }.unwrap();
+            assert_eq!(
+                unsafe { element.CurrentControlType() }.unwrap(),
+                UIA_TabItemControlTypeId
+            );
+            let tab: IUIAutomationSelectionItemPattern =
+                unsafe { element.GetCurrentPatternAs(UIA_SelectionItemPatternId) }.unwrap();
+            assert_eq!(
+                unsafe { tab.CurrentIsSelected() }.unwrap().as_bool(),
+                label == "双栏"
+            );
+        }
+        for label in [
+            "一级标题",
+            "链接",
+            "引用",
+            "项目符号列表",
+            "编号列表",
+            "行内代码",
+        ] {
+            let element = unsafe { find(uia, hwnd, label) }.unwrap();
+            assert_eq!(
+                unsafe { element.CurrentControlType() }.unwrap(),
+                UIA_ButtonControlTypeId
+            );
+        }
         let bold = unsafe { find(uia, hwnd, "加粗") }.unwrap();
-        let format = unsafe { find(uia, hwnd, "更多格式") }.unwrap();
+        let format = unsafe { find(uia, hwnd, "更多命令") }.unwrap();
         assert!(unsafe { bold.CurrentIsEnabled() }.unwrap().as_bool());
         assert!(unsafe { format.CurrentIsEnabled() }.unwrap().as_bool());
         let action: IUIAutomationInvokePattern =
@@ -155,7 +176,14 @@ unsafe fn probe(uia: &IUIAutomation, hwnd: HWND, proxy: &EventLoopProxy<Wake>, e
     #[cfg(not(feature = "editor-toolbar"))]
     {
         assert!(unsafe { find(uia, hwnd, "加粗") }.is_none());
-        assert!(unsafe { find(uia, hwnd, "更多格式") }.is_none());
+        assert!(unsafe { find(uia, hwnd, "更多命令") }.is_none());
+        let view = unsafe { find(uia, hwnd, "视图，当前双栏") }.unwrap();
+        let popup: IUIAutomationExpandCollapsePattern =
+            unsafe { view.GetCurrentPatternAs(UIA_ExpandCollapsePatternId) }.unwrap();
+        assert_eq!(
+            unsafe { popup.CurrentExpandCollapseState() }.unwrap(),
+            ExpandCollapseState_Collapsed
+        );
     }
 
     unsafe { value.SetValue(&BSTR::from(EDITED)) }.unwrap();
@@ -192,6 +220,16 @@ unsafe fn probe(uia: &IUIAutomation, hwnd: HWND, proxy: &EventLoopProxy<Wake>, e
             .is_err()
     );
 
+    #[cfg(feature = "editor-toolbar")]
+    let read_only_tab: IUIAutomationSelectionItemPattern = unsafe {
+        find(uia, hwnd, "只读")
+            .unwrap()
+            .GetCurrentPatternAs(UIA_SelectionItemPatternId)
+            .unwrap()
+    };
+    #[cfg(feature = "editor-toolbar")]
+    unsafe { read_only_tab.Select() }.unwrap();
+    #[cfg(not(feature = "editor-toolbar"))]
     proxy.send_event(Wake::Probe(Probe::ReadOnly)).ok().unwrap();
     let preview = wait("standalone ReadOnly view", || unsafe {
         find(uia, hwnd, "只读预览")
@@ -207,7 +245,12 @@ unsafe fn probe(uia: &IUIAutomation, hwnd: HWND, proxy: &EventLoopProxy<Wake>, e
     .map_or(true, |pattern| unsafe { pattern.CurrentIsReadOnly() }
         .unwrap()
         .as_bool()));
-    assert!(unsafe { find(uia, hwnd, &format!("视图，当前{}", Mode::ReadOnly.label())) }.is_some());
+    #[cfg(not(feature = "editor-toolbar"))]
+    assert!(unsafe { find(uia, hwnd, "视图，当前只读") }.is_some());
+    #[cfg(feature = "editor-toolbar")]
+    assert!(unsafe { read_only_tab.CurrentIsSelected() }
+        .unwrap()
+        .as_bool());
     #[cfg(feature = "editor-toolbar")]
     {
         let bold = unsafe { find(uia, hwnd, "加粗") }.unwrap();

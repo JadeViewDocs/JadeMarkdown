@@ -1,6 +1,15 @@
-//! Optional presentation model. Commands can also be invoked without a toolbar.
-use super::Editor;
+//! Optional editor toolbar. Commands, bounds, hit testing, shortcuts and
+//! localized semantic state come from the same definition on every platform.
+//! A window host handles file dialogs and popup presentation, not this model.
 
+#[path = "toolbar_paint.rs"]
+mod paint;
+pub use paint::{paint_toolbar, ToolbarPalette};
+
+use super::{Editor, EditorLanguage, EditorView, FormatSurface, MarkdownCommand};
+use crate::skia::{Point, Rect};
+
+/// Compatible shorthand for hosts using the original four-command palette.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Command {
     Undo,
@@ -27,6 +36,440 @@ impl Command {
             Self::Redo => editor.can_redo(),
             Self::Bold | Self::Italic => {
                 editable_visual_selection && !editor.selection().range().is_empty()
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum Button {
+    Open = 1,
+    Save,
+    Undo,
+    Redo,
+    Heading,
+    Bold,
+    Italic,
+    Link,
+    Quote,
+    BulletList,
+    OrderedList,
+    InlineCode,
+    SourceAt,
+    Overflow,
+    ViewSource,
+    ViewReadOnly,
+    ViewSplit,
+    ViewVisual,
+    View,
+    HeadingTwo,
+    HeadingThree,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ToolbarAction {
+    OpenFile,
+    SaveFile,
+    Undo,
+    Redo,
+    Format(MarkdownCommand),
+    SetView(EditorView),
+    LocateSource,
+    ViewMenu,
+    OverflowMenu,
+}
+
+const FORMATS: [Button; 10] = [
+    Button::Heading,
+    Button::Bold,
+    Button::Italic,
+    Button::Link,
+    Button::Quote,
+    Button::BulletList,
+    Button::OrderedList,
+    Button::InlineCode,
+    Button::HeadingTwo,
+    Button::HeadingThree,
+];
+const DIRECT: [Button; 12] = [
+    Button::Open,
+    Button::Save,
+    Button::Undo,
+    Button::Redo,
+    Button::Heading,
+    Button::Bold,
+    Button::Italic,
+    Button::Link,
+    Button::Quote,
+    Button::BulletList,
+    Button::OrderedList,
+    Button::InlineCode,
+];
+const VIEWS: [Button; 4] = [
+    Button::ViewSource,
+    Button::ViewReadOnly,
+    Button::ViewSplit,
+    Button::ViewVisual,
+];
+
+impl Button {
+    pub fn action(self) -> ToolbarAction {
+        use ToolbarAction as A;
+        match self {
+            Self::Open => A::OpenFile,
+            Self::Save => A::SaveFile,
+            Self::Undo => A::Undo,
+            Self::Redo => A::Redo,
+            Self::Heading => A::Format(MarkdownCommand::Heading(1)),
+            Self::HeadingTwo => A::Format(MarkdownCommand::Heading(2)),
+            Self::HeadingThree => A::Format(MarkdownCommand::Heading(3)),
+            Self::Bold => A::Format(MarkdownCommand::Bold),
+            Self::Italic => A::Format(MarkdownCommand::Italic),
+            Self::Link => A::Format(MarkdownCommand::Link),
+            Self::Quote => A::Format(MarkdownCommand::Quote),
+            Self::BulletList => A::Format(MarkdownCommand::UnorderedList),
+            Self::OrderedList => A::Format(MarkdownCommand::OrderedList),
+            Self::InlineCode => A::Format(MarkdownCommand::InlineCode),
+            Self::SourceAt => A::LocateSource,
+            Self::Overflow => A::OverflowMenu,
+            Self::View => A::ViewMenu,
+            Self::ViewSource => A::SetView(EditorView::Source),
+            Self::ViewReadOnly => A::SetView(EditorView::ReadOnly),
+            Self::ViewSplit => A::SetView(EditorView::Split),
+            Self::ViewVisual => A::SetView(EditorView::Visual),
+        }
+    }
+
+    pub fn label(self, language: EditorLanguage) -> &'static str {
+        use EditorLanguage::*;
+        if let ToolbarAction::SetView(view) = self.action() {
+            return view.label(language);
+        }
+        match (self, language) {
+            (Self::Open, English) => "Open",
+            (Self::Open, SimplifiedChinese) => "打开",
+            (Self::Save, English) => "Save",
+            (Self::Save, SimplifiedChinese) => "保存",
+            (Self::Undo, English) => "Undo",
+            (Self::Undo, SimplifiedChinese) => "撤销",
+            (Self::Redo, English) => "Redo",
+            (Self::Redo, SimplifiedChinese) => "重做",
+            (Self::Heading, English) => "Heading 1",
+            (Self::Heading, SimplifiedChinese) => "一级标题",
+            (Self::HeadingTwo, English) => "Heading 2",
+            (Self::HeadingTwo, SimplifiedChinese) => "二级标题",
+            (Self::HeadingThree, English) => "Heading 3",
+            (Self::HeadingThree, SimplifiedChinese) => "三级标题",
+            (Self::Bold, English) => "Bold",
+            (Self::Bold, SimplifiedChinese) => "加粗",
+            (Self::Italic, English) => "Italic",
+            (Self::Italic, SimplifiedChinese) => "斜体",
+            (Self::Link, English) => "Link",
+            (Self::Link, SimplifiedChinese) => "链接",
+            (Self::Quote, English) => "Quote",
+            (Self::Quote, SimplifiedChinese) => "引用",
+            (Self::BulletList, English) => "Bulleted list",
+            (Self::BulletList, SimplifiedChinese) => "项目符号列表",
+            (Self::OrderedList, English) => "Numbered list",
+            (Self::OrderedList, SimplifiedChinese) => "编号列表",
+            (Self::InlineCode, English) => "Inline code",
+            (Self::InlineCode, SimplifiedChinese) => "行内代码",
+            (Self::SourceAt, English) => "Edit source",
+            (Self::SourceAt, SimplifiedChinese) => "编辑源码",
+            (Self::Overflow, English) => "More commands",
+            (Self::Overflow, SimplifiedChinese) => "更多命令",
+            (Self::View, English) => "View",
+            (Self::View, SimplifiedChinese) => "视图",
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn shortcut(self) -> &'static str {
+        match self {
+            Self::Open => "Ctrl+O",
+            Self::Save => "Ctrl+S",
+            Self::Undo => "Ctrl+Z",
+            Self::Redo => "Ctrl+Y",
+            Self::Bold => "Ctrl+B",
+            Self::Italic => "Ctrl+I",
+            Self::Link => "Ctrl+K",
+            Self::Overflow => "Alt+M",
+            Self::View => "Alt+V",
+            button => match button.action() {
+                ToolbarAction::SetView(mode) => mode.shortcut(),
+                _ => "",
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FormatAvailability(u32);
+
+impl FormatAvailability {
+    /// Use the same safe planner as command execution. Hosts can cache this
+    /// query by document/selection revision instead of planning on every paint.
+    pub fn for_selection(editor: &Editor, surface: FormatSurface<'_>) -> Self {
+        let flags = FORMATS.into_iter().fold(0, |flags, tool| {
+            let ToolbarAction::Format(command) = tool.action() else {
+                return flags;
+            };
+            if editor.can_format(surface, command) {
+                flags | (1 << tool as u8)
+            } else {
+                flags
+            }
+        });
+        Self(flags)
+    }
+
+    pub fn contains(self, tool: Button) -> bool {
+        self.0 & (1 << tool as u8) != 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ToolbarState {
+    pub mode: EditorView,
+    pub language: EditorLanguage,
+    pub blocked: bool,
+    pub undo: bool,
+    pub redo: bool,
+    pub formats: FormatAvailability,
+    pub hovered: Option<Button>,
+    pub pressed: Option<Button>,
+    pub focused: Option<Button>,
+}
+
+impl ToolbarState {
+    pub fn new(mode: EditorView, language: EditorLanguage) -> Self {
+        Self {
+            mode,
+            language,
+            blocked: false,
+            undo: false,
+            redo: false,
+            formats: FormatAvailability::default(),
+            hovered: None,
+            pressed: None,
+            focused: None,
+        }
+    }
+
+    pub fn enabled(self, button: Button) -> bool {
+        match button.action() {
+            ToolbarAction::OpenFile | ToolbarAction::SetView(_) | ToolbarAction::ViewMenu => true,
+            ToolbarAction::SaveFile => self.mode != EditorView::ReadOnly,
+            ToolbarAction::LocateSource => self.blocked,
+            ToolbarAction::Undo => self.undo,
+            ToolbarAction::Redo => self.redo,
+            ToolbarAction::Format(_) => self.formats.contains(button),
+            ToolbarAction::OverflowMenu => true,
+        }
+    }
+
+    pub fn selected(self, button: Button) -> Option<bool> {
+        match button.action() {
+            ToolbarAction::SetView(view) => Some(self.mode == view),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Group {
+    File,
+    Editing,
+    Views,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ToolbarItem {
+    pub button: Button,
+    pub group: Group,
+    pub bounds: Rect,
+    pub enabled: bool,
+    pub selected: Option<bool>,
+    pub label: &'static str,
+    pub shortcut: &'static str,
+    pub popup: bool,
+}
+
+#[derive(Debug)]
+pub struct ToolbarLayout {
+    pub items: Vec<ToolbarItem>,
+    pub overflow: Vec<Button>,
+    /// Anchor for the Views shortcut even when the segmented control is visible.
+    pub view_anchor: Rect,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FocusMove {
+    First,
+    Previous,
+    Next,
+    Last,
+}
+
+impl ToolbarLayout {
+    pub fn hit(&self, [x, y]: [f32; 2]) -> Option<Button> {
+        use skia_safe::Contains;
+        self.items
+            .iter()
+            .find(|item| item.bounds.contains(Point::new(x, y)))
+            .map(|item| item.button)
+    }
+
+    pub fn focus_target(&self, current: Option<Button>, movement: FocusMove) -> Option<Button> {
+        let enabled = || self.items.iter().filter(|item| item.enabled);
+        match movement {
+            FocusMove::First => enabled().next(),
+            FocusMove::Last => enabled().next_back(),
+            FocusMove::Next => enabled()
+                .skip_while(|item| Some(item.button) != current)
+                .nth(1)
+                .or_else(|| enabled().next()),
+            FocusMove::Previous => enabled()
+                .rev()
+                .skip_while(|item| Some(item.button) != current)
+                .nth(1)
+                .or_else(|| enabled().next_back()),
+        }
+        .map(|item| item.button)
+    }
+
+    pub fn item(&self, button: Button) -> Option<&ToolbarItem> {
+        self.items.iter().find(|item| item.button == button)
+    }
+}
+
+/// Responsive, icon-first layout; narrow hosts move non-fitting commands into
+/// a real overflow menu rather than shrinking labels or inventing unavailable tools.
+pub fn layout_toolbar(width: f32, state: ToolbarState) -> ToolbarLayout {
+    const PAD: f32 = 12.;
+    const CELL: f32 = 28.;
+    let width = width.max(0.);
+    let right = (width - PAD).max(PAD);
+    let raw_width = right - PAD;
+    let segmented = raw_width >= CELL * 12.;
+    let mode_width = if segmented {
+        CELL * 4.
+    } else {
+        CELL.min(raw_width)
+    };
+    let mode_left = right - mode_width;
+    let mut layout = ToolbarLayout {
+        items: Vec::with_capacity(18),
+        overflow: Vec::new(),
+        view_anchor: Rect::from_xywh(mode_left, 8., mode_width, 28.),
+    };
+    let mut buttons = DIRECT.to_vec();
+    if state.blocked {
+        buttons.insert(4, Button::SourceAt);
+    }
+    let spacing = 8.;
+    let slots = ((mode_left - PAD - spacing).max(0.) / CELL).floor() as usize;
+    // Heading levels 2/3 are available through overflow, not separate primary tools.
+    let direct = buttons.len().min(slots.saturating_sub(1));
+    layout.overflow.extend_from_slice(&buttons[direct..]);
+    layout
+        .overflow
+        .extend([Button::HeadingTwo, Button::HeadingThree]);
+    let overflow_enabled = layout.overflow.iter().any(|&button| state.enabled(button));
+    let mut item = |button: Button, group, bounds| {
+        layout.items.push(ToolbarItem {
+            button,
+            group,
+            bounds,
+            enabled: if button == Button::Overflow {
+                overflow_enabled
+            } else {
+                state.enabled(button)
+            },
+            selected: state.selected(button),
+            label: button.label(state.language),
+            shortcut: button.shortcut(),
+            popup: matches!(button, Button::View | Button::Overflow),
+        });
+    };
+    for (index, &button) in buttons[..direct].iter().enumerate() {
+        let group = if index < 2 {
+            Group::File
+        } else {
+            Group::Editing
+        };
+        item(
+            button,
+            group,
+            Rect::from_xywh(PAD + index as f32 * CELL, 8., CELL, 28.),
+        );
+    }
+    if slots > 0 {
+        item(
+            Button::Overflow,
+            Group::Editing,
+            Rect::from_xywh(PAD + direct as f32 * CELL, 8., CELL, 28.),
+        );
+    }
+    if segmented {
+        for (index, button) in VIEWS.into_iter().enumerate() {
+            item(
+                button,
+                Group::Views,
+                Rect::from_xywh(mode_left + index as f32 * CELL, 8., CELL, 28.),
+            );
+        }
+    } else if mode_width > 0. {
+        item(Button::View, Group::Views, layout.view_anchor);
+    }
+    layout
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor::Selection;
+
+    #[test]
+    fn wide_primary_commands_and_narrow_overflow_are_real_and_nonoverlapping() {
+        let mut editor = Editor::new("内容😀".into());
+        editor
+            .set_selection(Selection {
+                anchor: 0,
+                focus: editor.source().len(),
+            })
+            .unwrap();
+        let mut state = ToolbarState::new(EditorView::Split, EditorLanguage::SimplifiedChinese);
+        state.formats = FormatAvailability::for_selection(&editor, FormatSurface::Source);
+        let full = layout_toolbar(530., state);
+        for button in FORMATS[..8].iter().copied() {
+            assert!(
+                full.item(button).is_some_and(|item| item.enabled),
+                "{button:?}"
+            );
+        }
+        assert_eq!(
+            full.items
+                .iter()
+                .filter(|item| item.selected == Some(true))
+                .map(|item| item.button)
+                .collect::<Vec<_>>(),
+            vec![Button::ViewSplit]
+        );
+        for width in [530., 440., 336., 224., 120.] {
+            let layout = layout_toolbar(width, state);
+            for pair in layout.items.windows(2) {
+                assert!(pair[0].bounds.right <= pair[1].bounds.left);
+            }
+            for item in &layout.items {
+                assert_eq!(
+                    layout.hit([item.bounds.center_x(), item.bounds.center_y()]),
+                    Some(item.button)
+                );
+            }
+            for button in DIRECT {
+                assert!(layout.item(button).is_some() || layout.overflow.contains(&button));
             }
         }
     }

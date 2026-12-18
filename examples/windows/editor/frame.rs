@@ -243,9 +243,9 @@ impl App {
         let hover_hint = self.toolbar_hover.map(|b| {
             let shortcut = b.shortcut();
             if shortcut.is_empty() {
-                b.label().to_owned()
+                b.label(super::UI_LANGUAGE).to_owned()
             } else {
-                format!("{}  ({shortcut})", b.label())
+                format!("{}  ({shortcut})", b.label(super::UI_LANGUAGE))
             }
         });
         let status = if !self.notice.is_empty() {

@@ -241,6 +241,46 @@ fn synchronized_scroll(root: &mut App, el: &ActiveEventLoop) {
     assert_eq!((root.source_scroll, root.rich_scroll), (0., 0.));
 }
 
+#[cfg(feature = "editor-toolbar")]
+fn capture_test_frame(root: &mut App) {
+    use jade_markdown::skia::{surfaces, AlphaType, ColorType, EncodedImageFormat, ImageInfo};
+    let Some(path) = std::env::var_os("JADE_EDITOR_EVIDENCE_PNG") else {
+        return;
+    };
+    let mut demo = Editor::new(SAMPLE.to_owned());
+    let at = demo.source().find("源").unwrap();
+    demo.set_selection(Selection {
+        anchor: at,
+        focus: at + "源码".len(),
+    })
+    .unwrap();
+    let original = std::mem::replace(&mut root.editor, demo);
+    root.page = None;
+    root.source_page = None;
+    root.format_buttons.set(None);
+    root.draw().unwrap();
+    let size = root.window.as_ref().unwrap().inner_size();
+    let image = ImageInfo::new(
+        (size.width as i32, size.height as i32),
+        ColorType::BGRA8888,
+        AlphaType::Opaque,
+        None,
+    );
+    let pixels = root.surface.as_mut().unwrap().pixels_mut().unwrap();
+    let mut surface = surfaces::wrap_pixels(&image, pixels, size.width as usize * 4, None).unwrap();
+    let png = surface
+        .image_snapshot()
+        .encode(None, EncodedImageFormat::PNG, None)
+        .unwrap();
+    fs::write(path, png.as_bytes()).unwrap();
+    drop(surface);
+    root.editor = original;
+    root.page = None;
+    root.source_page = None;
+    root.format_buttons.set(None);
+    root.draw().unwrap();
+}
+
 fn colors(root: &mut App, rect: Rect) -> usize {
     let size = root.window.as_ref().unwrap().inner_size();
     let scale = root.viewport().unwrap().scale;
@@ -301,13 +341,16 @@ impl ApplicationHandler<Wake> for Test {
         assert!(root.format_available(MarkdownCommand::Bold));
         assert!(root.format_available(MarkdownCommand::Italic));
         #[cfg(feature = "editor-toolbar")]
+        capture_test_frame(root);
+        #[cfg(feature = "editor-toolbar")]
         {
             assert!(root.toolbar_state().enabled(Button::Bold));
             assert!(root.toolbar_state().enabled(Button::Italic));
-            let (_, bounds) = crate::view::buttons(false)
-                .into_iter()
-                .find(|(b, _)| *b == Button::Bold)
-                .unwrap();
+            let (_, bounds) =
+                crate::view::buttons(root.viewport().unwrap().width, root.toolbar_state())
+                    .into_iter()
+                    .find(|(b, _)| *b == Button::Bold)
+                    .unwrap();
             click(root, el, bounds.center_x(), bounds.center_y());
         }
         #[cfg(not(feature = "editor-toolbar"))]
@@ -323,7 +366,10 @@ impl ApplicationHandler<Wake> for Test {
         assert!(root.editor.source().contains("*普通😀* **粗体**"));
         root.history(false);
         #[cfg(feature = "editor-toolbar")]
-        assert!(root.toolbar_state().enabled(Button::Formats));
+        assert!(root.toolbar_state().enabled(Button::InlineCode));
+        #[cfg(feature = "editor-toolbar")]
+        root.button(Button::Link);
+        #[cfg(not(feature = "editor-toolbar"))]
         root.format(MarkdownCommand::Link);
         assert!(root.editor.source().contains("[普通😀](https://)"));
         assert_eq!(
@@ -331,6 +377,9 @@ impl ApplicationHandler<Wake> for Test {
             "https://"
         );
         root.history(false);
+        #[cfg(feature = "editor-toolbar")]
+        root.button(Button::BulletList);
+        #[cfg(not(feature = "editor-toolbar"))]
         root.format(MarkdownCommand::UnorderedList);
         assert!(root.editor.source().contains("- 普通😀 **粗体**"));
         root.history(false);
@@ -579,7 +628,7 @@ impl ApplicationHandler<Wake> for Test {
         settle(root);
         assert_eq!(root.rich_scroll, 0.);
         #[cfg(feature = "editor-toolbar")]
-        assert!(!root.toolbar_state().enabled(Button::Formats));
+        assert!(!root.toolbar_state().enabled(Button::InlineCode));
         root.format(MarkdownCommand::Heading(1));
         root.insert("不能在只读编辑");
         root.delete(true);
@@ -601,8 +650,14 @@ impl ApplicationHandler<Wake> for Test {
         // Start the client from outside the provider thread, with the UIA
         // adapter still dormant and a known selected grapheme under Skia.
         assert!(root.toolbar_key(winit::keyboard::NamedKey::F10));
+        #[cfg(feature = "editor-toolbar")]
+        assert_eq!(root.toolbar_focus, Some(Button::Open));
+        #[cfg(not(feature = "editor-toolbar"))]
         assert_eq!(root.toolbar_focus, Some(Button::View));
         assert!(root.toolbar_key(winit::keyboard::NamedKey::ArrowRight));
+        #[cfg(feature = "editor-toolbar")]
+        assert_eq!(root.toolbar_focus, Some(Button::Save));
+        #[cfg(not(feature = "editor-toolbar"))]
         assert_eq!(root.toolbar_focus, Some(Button::Open));
         assert!(root.toolbar_key(winit::keyboard::NamedKey::Escape));
         assert!(root.toolbar_focus.is_none());
@@ -634,6 +689,7 @@ impl ApplicationHandler<Wake> for Test {
                 self.app.editor.set_selection(Selection::caret(at)).unwrap();
                 self.app.draw().unwrap();
             }
+            #[cfg(not(feature = "editor-toolbar"))]
             Wake::Probe(Probe::ReadOnly) => {
                 self.app.switch(Mode::ReadOnly);
                 self.app.draw().unwrap();

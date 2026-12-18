@@ -4,7 +4,13 @@ use super::{
     view::{self, Button, ToolbarState},
     App, Target, Viewport, Wake,
 };
-use accesskit::{Action, HasPopup, Node, NodeId, Rect, Role, TreeId, TreeUpdate};
+use accesskit::{Action, TreeId};
+#[cfg(not(feature = "editor-toolbar"))]
+use accesskit::{HasPopup, Node, NodeId, Rect, Role, TreeUpdate};
+#[cfg(feature = "editor-toolbar")]
+use jade_markdown::platform::windows::editor_toolbar::automation::{
+    attach_toolbar, button_id as command_id,
+};
 use jade_markdown::{
     accessibility::windows::{
         editor::{EditorAccessibility, EditorEffect, Pane, PaneView},
@@ -15,8 +21,10 @@ use jade_markdown::{
 use std::num::NonZeroIsize;
 use winit::event_loop::EventLoopProxy;
 
+#[cfg(not(feature = "editor-toolbar"))]
 const COMMANDS: NodeId = NodeId(u64::MAX - 32);
 
+#[cfg(not(feature = "editor-toolbar"))]
 fn command_id(button: Button) -> NodeId {
     NodeId(COMMANDS.0 + button as u64)
 }
@@ -26,14 +34,16 @@ fn popup_button(button: Button) -> bool {
         return true;
     }
     #[cfg(feature = "editor-toolbar")]
-    return button == Button::Formats;
+    return button == Button::Overflow;
     #[cfg(not(feature = "editor-toolbar"))]
     false
 }
 
+#[cfg(not(feature = "editor-toolbar"))]
 fn attach_commands(
     update: &mut TreeUpdate,
     toolbar: ToolbarState,
+    width: f32,
     scale: f32,
     popup: Option<Button>,
 ) {
@@ -50,13 +60,16 @@ fn attach_commands(
     bar.set_label("编辑器工具栏");
     let mut children = Vec::new();
     let px = |n: f32| f64::from(n * scale);
-    for (button, bounds) in view::buttons(toolbar.blocked) {
+    for (button, bounds) in view::buttons(width, toolbar) {
         let id = command_id(button);
         let mut node = Node::new(Role::Button);
         if button == Button::View {
-            node.set_label(format!("视图，当前{}", toolbar.mode.label()));
+            node.set_label(format!(
+                "视图，当前{}",
+                toolbar.mode.label(super::UI_LANGUAGE)
+            ));
         } else {
-            node.set_label(button.label());
+            node.set_label(button.label(super::UI_LANGUAGE));
         }
         if popup_button(button) {
             node.set_has_popup(HasPopup::Menu);
@@ -91,7 +104,7 @@ fn attach_commands(
 pub(super) struct Bridge {
     provider: Provider,
     state: EditorAccessibility,
-    chrome: Option<(ToolbarState, f32, Option<Button>)>,
+    chrome: Option<(ToolbarState, f32, f32, Option<Button>)>,
 }
 
 impl Bridge {
@@ -209,14 +222,32 @@ impl App {
         } else {
             (None, rich)
         };
-        let chrome = (toolbar, viewport.scale, self.open_menu);
+        let chrome = (toolbar, viewport.scale, viewport.width, self.open_menu);
         let changed = bridge.chrome != Some(chrome);
         if let Some(frame) = bridge.state.present(
             [source, preview, visual],
             active,
             focused_button,
             changed,
-            |tree| attach_commands(tree, toolbar, viewport.scale, self.open_menu),
+            |tree| {
+                #[cfg(feature = "editor-toolbar")]
+                attach_toolbar(
+                    tree,
+                    &jade_markdown::editor::toolbar::layout_toolbar(viewport.width, toolbar),
+                    super::UI_LANGUAGE,
+                    toolbar.mode,
+                    viewport.scale,
+                    self.open_menu,
+                );
+                #[cfg(not(feature = "editor-toolbar"))]
+                attach_commands(
+                    tree,
+                    toolbar,
+                    viewport.width,
+                    viewport.scale,
+                    self.open_menu,
+                );
+            },
         ) {
             bridge.chrome = Some(chrome);
             bridge.provider.submit_frame(frame);
@@ -224,12 +255,15 @@ impl App {
     }
 
     pub(super) fn accessibility_event(&mut self, request: Request) {
-        let Some(bridge) = &mut self.accessibility else {
-            return;
-        };
         if let Request::Action(action) = &request {
-            if action.target_tree == TreeId::ROOT && bridge.state.needed() {
-                if let Some((button, _)) = view::buttons(self.blocked.is_some())
+            if action.target_tree == TreeId::ROOT
+                && self
+                    .accessibility
+                    .as_ref()
+                    .is_some_and(|b| b.state.needed())
+            {
+                let width = self.viewport().map_or(530., |v| v.width);
+                if let Some((button, _)) = view::buttons(width, self.toolbar_state())
                     .into_iter()
                     .find(|(button, _)| action.target_node == command_id(*button))
                 {
@@ -246,6 +280,9 @@ impl App {
                 }
             }
         }
+        let Some(bridge) = &mut self.accessibility else {
+            return;
+        };
         let effect = bridge.state.receive(request);
         match effect {
             EditorEffect::SetSourceValue(value) => {

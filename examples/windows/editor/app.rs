@@ -38,38 +38,9 @@ use frame::positions;
 
 const SAMPLE: &str = include_str!("sample.md");
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode {
-    Source,
-    ReadOnly,
-    Split,
-    Visual,
-}
-
-impl Mode {
-    pub const CHOICES: [Self; 4] = [Self::Source, Self::ReadOnly, Self::Split, Self::Visual];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Source => "仅源码",
-            Self::ReadOnly => "只读",
-            Self::Split => "双栏",
-            Self::Visual => "可视化",
-        }
-    }
-
-    pub fn has_source(self) -> bool {
-        matches!(self, Self::Source | Self::Split)
-    }
-
-    pub fn has_rich(self) -> bool {
-        self != Self::Source
-    }
-
-    pub fn rich_read_only(self) -> bool {
-        matches!(self, Self::ReadOnly | Self::Split)
-    }
-}
+pub use jade_markdown::editor::EditorView as Mode;
+pub(super) const UI_LANGUAGE: jade_markdown::editor::EditorLanguage =
+    jade_markdown::editor::EditorLanguage::SimplifiedChinese;
 
 pub enum Wake {
     Accessibility(Request),
@@ -287,7 +258,7 @@ impl App {
             let mark = if self.editor.is_dirty() { " *" } else { "" };
             window.set_title(&format!(
                 "JadeMarkdown Editor | {name}{mark} | {}",
-                self.mode.label()
+                self.mode.label(UI_LANGUAGE)
             ));
         }
     }

@@ -11,7 +11,7 @@ license = "MIT"
 publish = ["crates-io"]
 include = [
     "/src/**/*.rs", "/src/core/README.md", "/platform/mod.rs", "/platform/linux/mod.rs", "/platform/linux/accessibility/*.rs",
-    "/platform/windows/mod.rs", "/platform/windows/clipboard.rs", "/platform/windows/caret.rs", "/platform/windows/accessibility/*.rs",
+    "/platform/windows/mod.rs", "/platform/windows/clipboard.rs", "/platform/windows/caret.rs", "/platform/windows/editor_toolbar.rs", "/platform/windows/accessibility/*.rs",
     "/examples/code-samples.md", "/README.md", "/LICENSE", "/LICENSE.marknative",
 ]
 
