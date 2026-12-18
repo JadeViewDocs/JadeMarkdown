@@ -9,8 +9,8 @@ pub(super) use jade_markdown::editor::toolbar::FormatAvailability as FormatButto
 use jade_markdown::{
     TextPosition,
     editor::{
-        Editor, FormatSurface, MarkdownCommand, Selection, VisualDocument, VisualPosition,
-        adjacent_grapheme,
+        ClipboardSurface, Editor, FormatSurface, MarkdownCommand, Selection, VisualDocument,
+        VisualPosition, adjacent_grapheme,
     },
     platform::windows::clipboard,
 };
@@ -545,23 +545,22 @@ impl App {
     }
 
     pub(super) fn copy_value(&self) -> Option<String> {
-        let s = self.editor.selection();
         if self.source_focused() {
-            return (!s.range().is_empty()).then(|| self.editor.source()[s.range()].to_owned());
+            return self
+                .editor
+                .copy_selection(ClipboardSurface::Source)
+                .ok()
+                .flatten();
         }
-        let page = self
-            .page
-            .as_ref()
-            .filter(|p| p.projection.revision() == self.editor.revision())?;
-        let (a, b) = self.rich_selection().filter(|(a, b)| a != b)?;
-        let text = page
-            .projection
-            .reader()
-            .selected_text(jade_markdown::TextSelection::new(a, b));
-        (!text.is_empty()).then_some(text)
+        let page = self.page.as_ref()?;
+        let (a, b) = self.rich_selection()?;
+        self.editor
+            .copy_rendered_selection(&page.projection, jade_markdown::TextSelection::new(a, b))
+            .ok()
+            .flatten()
     }
 
-    fn copy(&mut self) -> bool {
+    pub(super) fn copy(&mut self) -> bool {
         let Some(text) = self.copy_value() else {
             return false;
         };
@@ -574,13 +573,74 @@ impl App {
         result.is_ok()
     }
 
+    pub(super) fn cut(&mut self) {
+        let hwnd = self.hwnd;
+        self.cut_with(|text| clipboard::copy_text(hwnd, text));
+    }
+
+    pub(super) fn cut_with(&mut self, write: impl FnOnce(&str) -> std::io::Result<()>) -> bool {
+        if !self.editable() || self.preedit.is_some() {
+            return false;
+        }
+        let prepared = if self.editing_source() {
+            self.editor.prepare_cut(ClipboardSurface::Source)
+        } else {
+            let projection = self.ensure_visual_projection();
+            self.editor
+                .prepare_cut(ClipboardSurface::Visual(&projection))
+        };
+        let cut = match prepared {
+            Ok(Some(cut)) => cut,
+            Ok(None) => return false,
+            Err(error) => {
+                self.result(Err(error));
+                return false;
+            }
+        };
+        if let Err(error) = write(cut.text()) {
+            self.notice = error.to_string();
+            self.redraw();
+            return false;
+        }
+        let result = self.editor.commit_cut(cut);
+        let changed = matches!(result, Ok(true));
+        self.result(result);
+        if changed {
+            self.notice = "Cut selection.".into();
+        }
+        changed
+    }
+
+    pub(super) fn paste(&mut self) {
+        if !self.editable() || self.preedit.is_some() {
+            return;
+        }
+        match clipboard::paste_text(self.hwnd) {
+            Ok(text) => self.paste_value(&text),
+            Err(error) => {
+                self.notice = error.to_string();
+                self.redraw();
+            }
+        }
+    }
+
+    pub(super) fn paste_value(&mut self, text: &str) {
+        if !self.editable() || self.preedit.is_some() {
+            return;
+        }
+        if self.editing_source() {
+            let result = self.editor.paste_text(ClipboardSurface::Source, text);
+            self.result(result);
+        } else {
+            self.visual_edit(|projection, editor| {
+                editor.paste_text(ClipboardSurface::Visual(projection), text)
+            });
+        }
+    }
+
     pub(super) fn select_everything(&mut self) {
         if self.source_focused() || self.mode == Mode::Visual {
-            let s = Selection {
-                anchor: self.editor.editable_start(),
-                focus: self.editor.source().len(),
-            };
-            let _ = self.editor.set_selection(s);
+            let _ = self.editor.select_all();
             self.blocked = None;
             if self.mode == Mode::Visual {
                 self.preview_selection = None;
@@ -589,7 +649,12 @@ impl App {
             self.preview_selection = self
                 .page
                 .as_ref()
-                .and_then(|p| p.projection.reader().full_selection())
+                .and_then(|p| {
+                    p.projection
+                        .all_rendered_selection(&self.editor)
+                        .ok()
+                        .flatten()
+                })
                 .map(|r| (r.anchor, r.focus));
         }
         self.redraw();
@@ -948,23 +1013,8 @@ impl App {
                     "c" => {
                         self.copy();
                     }
-                    "x" if self.editable() && !self.editor.selection().range().is_empty() => {
-                        let valid = self.editing_source()
-                            || self
-                                .page
-                                .as_ref()
-                                .is_some_and(|p| p.projection.accepts_text(&self.editor));
-                        if valid && self.copy() {
-                            self.delete(false);
-                        }
-                    }
-                    "v" if self.editable() => match clipboard::paste_text(self.hwnd) {
-                        Ok(text) => self.insert(&text),
-                        Err(error) => {
-                            self.notice = error.to_string();
-                            self.redraw();
-                        }
-                    },
+                    "x" => self.cut(),
+                    "v" => self.paste(),
                     "b" => self.format(MarkdownCommand::Bold),
                     "i" => self.format(MarkdownCommand::Italic),
                     "k" => self.format(MarkdownCommand::Link),

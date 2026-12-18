@@ -1090,6 +1090,8 @@ impl ApplicationHandler<Wake> for Test {
         assert!(!root.toolbar_state().enabled(Button::InlineCode));
         root.format(MarkdownCommand::Heading(1));
         root.insert("不能在只读编辑");
+        assert!(!root.cut_with(|_| panic!("read-only cut must not write to the clipboard")));
+        root.paste_value("不能在只读粘贴");
         root.delete(true);
         root.history(false);
         root.history(true);
@@ -1105,6 +1107,34 @@ impl ApplicationHandler<Wake> for Test {
         root.switch(Mode::Split);
         root.draw().unwrap();
         assert!(root.page.is_some() && root.source_page.is_some());
+        assert_eq!(root.editor.source(), saved);
+
+        // Exercise actual editor dispatch without changing the user's system clipboard.
+        let name = "本机验证";
+        let at = saved.find(name).unwrap();
+        root.editor
+            .set_selection(Selection {
+                anchor: at,
+                focus: at + name.len(),
+            })
+            .unwrap();
+        let before_cut = root.editor.state();
+        assert!(!root.cut_with(|text| {
+            assert_eq!(text, name);
+            Err(std::io::Error::other("test writer refused"))
+        }));
+        assert_eq!(root.editor.state(), before_cut);
+        assert_eq!(root.editor.source(), saved);
+        assert!(root.cut_with(|text| {
+            assert_eq!(text, name);
+            Ok(())
+        }));
+        assert!(!root.editor.source().contains(name));
+        root.history(false);
+        assert_eq!(root.editor.source(), saved);
+        root.paste_value("剪贴 😀\n下一行");
+        assert!(root.editor.source().contains("剪贴 😀\r\n下一行"));
+        root.history(false);
         assert_eq!(root.editor.source(), saved);
 
         // Start the client from outside the provider thread, with the UIA
