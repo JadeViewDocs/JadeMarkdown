@@ -11,6 +11,11 @@ use crate::{
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use std::{ops::Range, sync::Arc};
 
+#[path = "structure.rs"]
+mod structure;
+use structure::FlatItem;
+pub use structure::VisualInput;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Format {
     Bold,
@@ -57,6 +62,7 @@ struct Piece {
     displayed: Range<usize>,
     raw: Range<usize>,
     exact: bool,
+    protected: bool,
 }
 struct Map {
     text: Arc<str>,
@@ -66,6 +72,7 @@ struct Map {
 struct Block {
     origin: Range<usize>,
     map: Option<Map>,
+    list: Option<FlatItem>,
 }
 
 /// Read-only rendering and a reversible subset of visual editing positions from the same parse.
@@ -123,7 +130,7 @@ fn editable_map(
     source: &str,
     origin: &Range<usize>,
     block: &SharedBlock,
-) -> Option<(Range<usize>, Map)> {
+) -> Option<(Range<usize>, Map, Option<FlatItem>)> {
     if matches!(block.kind, Kind::Paragraph | Kind::Heading(_))
         && block.marker.is_none()
         && block.depth == 0
@@ -132,6 +139,7 @@ fn editable_map(
         return Some((
             origin.clone(),
             Map::new(source, origin.clone(), Arc::clone(block.display_text()))?,
+            None,
         ));
     }
     // A top-level, single-line list item or quotation can be edited literally.
@@ -142,7 +150,7 @@ fn editable_map(
     }
     let expected = match (block.quotes, block.depth, block.marker.as_ref()) {
         (1, 0, None) => Prefix::Quote,
-        (0, 1, Some(marker)) if marker.checked.is_none() => {
+        (0, 1, Some(marker)) => {
             if marker.ordinal.is_some() {
                 Prefix::Ordered
             } else {
@@ -171,9 +179,32 @@ fn editable_map(
     if indent > 3 || kind != expected {
         return None;
     }
-    let payload = line_start + indent + prefix..line_end;
-    let map = Map::new(source, payload, Arc::clone(block.display_text()))?;
-    Some((line_start..line_end, map))
+    let row = line_start..line_end;
+    let list = match block.marker.as_ref() {
+        Some(marker) => Some(FlatItem::new(source, row.clone(), marker)?),
+        None => None,
+    };
+    let payload = list
+        .as_ref()
+        .map_or(line_start + indent + prefix..line_end, |item| {
+            item.body.clone()
+        });
+    let display = block.display_text();
+    let map = if list.is_some() && display.is_empty() && source[payload.clone()].trim().is_empty() {
+        Map {
+            text: Arc::clone(display),
+            pieces: vec![Piece {
+                displayed: 0..0,
+                raw: payload.end..payload.end,
+                exact: true,
+                protected: false,
+            }],
+            marks: Vec::new(),
+        }
+    } else {
+        Map::new(source, payload, Arc::clone(display))?
+    };
+    Some((row, map, list))
 }
 
 impl VisualDocument {
@@ -197,14 +228,19 @@ impl VisualDocument {
                     }
                 }
                 if let ReaderBlock::Basic(block) = node {
-                    if let Some((origin, map)) = editable_map(source, &origin, block) {
+                    if let Some((origin, map, list)) = editable_map(source, &origin, block) {
                         return Block {
                             origin,
                             map: Some(map),
+                            list,
                         };
                     }
                 }
-                Block { origin, map: None }
+                Block {
+                    origin,
+                    map: None,
+                    list: None,
+                }
             })
             .collect();
         let disjoint_origins = blocks
@@ -339,6 +375,26 @@ impl VisualDocument {
         )
     }
 
+    /// A pointer hit inside an opaque inline code/link span must not move
+    /// the editing caret to a different glyph. Ordinary adjacent text and
+    /// the edges remain editable; the protected interior remains selectable.
+    pub fn editable_source_hit(&self, p: VisualPosition, toward_end: bool) -> Option<usize> {
+        let map = self.blocks.get(p.block)?.map.as_ref()?;
+        let at = grapheme_at_utf16(&map.text, p.utf16, toward_end)?;
+        if map
+            .pieces
+            .iter()
+            .any(|piece| piece.protected && piece.displayed.start < at && at < piece.displayed.end)
+        {
+            return None;
+        }
+        map.source_at(at, toward_end)
+    }
+
+    pub fn is_detached_blank_line(&self, editor: &Editor, byte: usize) -> bool {
+        self.check(editor).is_ok() && self.detached_blank_line(editor, &(byte..byte))
+    }
+
     pub fn position_at(&self, source_byte: usize) -> Option<VisualPosition> {
         self.blocks.iter().enumerate().find_map(|(block, info)| {
             let map = info.map.as_ref()?;
@@ -406,7 +462,9 @@ impl VisualDocument {
         let range = editor.selection().range();
         !editor.is_read_only()
             && self.check(editor).is_ok()
-            && (self.safe_span(&range).is_some() || self.blank_tail(editor.source(), &range))
+            && (self.safe_span(&range).is_some()
+                || self.blank_tail(editor.source(), &range)
+                || self.detached_blank_line(editor, &range))
     }
 
     fn blank_tail(&self, source: &str, range: &Range<usize>) -> bool {
@@ -430,7 +488,10 @@ impl VisualDocument {
 
     pub(super) fn can_arm_block(&self, editor: &Editor) -> bool {
         let range = editor.selection().range();
-        if self.check(editor).is_err() || !self.blank_tail(editor.source(), &range) {
+        if self.check(editor).is_err()
+            || !(self.blank_tail(editor.source(), &range)
+                || self.detached_blank_line(editor, &range))
+        {
             return false;
         }
         let raw = &editor.source()[editor.editable_start()..range.start];
@@ -443,6 +504,7 @@ impl VisualDocument {
         range.is_empty()
             && self.check(editor).is_ok()
             && (self.blank_tail(editor.source(), &range)
+                || self.detached_blank_line(editor, &range)
                 || self.safe_span(&range).is_some_and(|(_, map)| {
                     !map.marks
                         .iter()
@@ -825,6 +887,7 @@ impl Map {
             marks: Vec::new(),
         };
         let (mut shown, mut opened, mut ended) = (0, false, false);
+        let mut link: Option<(Range<usize>, String)> = None;
         for (event, r) in Parser::new_ext(
             raw,
             Options::ENABLE_STRIKETHROUGH | Options::ENABLE_FOOTNOTES,
@@ -832,70 +895,107 @@ impl Map {
         .into_offset_iter()
         {
             let mut piece = origin.start + r.start..origin.start + r.end;
-            let (visible, exact) = match event {
-                Event::Start(Tag::Paragraph | Tag::Heading { .. }) if !opened => {
-                    opened = true;
-                    continue;
-                }
-                Event::End(TagEnd::Paragraph | TagEnd::Heading(_)) if opened && !ended => {
-                    ended = true;
-                    continue;
-                }
-                Event::Start(Tag::Strong | Tag::Emphasis) if opened && !ended => {
-                    let kind = if matches!(event, Event::Start(Tag::Strong)) {
-                        Format::Bold
-                    } else {
-                        Format::Italic
-                    };
-                    let s = source.get(piece.clone())?;
-                    let width = kind.delimiter().len();
-                    let open = s.get(..width)?;
-                    if !matches!(open, "*" | "**" | "_" | "__")
-                        || !s.ends_with(open)
-                        || s.len() <= 2 * width
-                    {
-                        return None;
+            let mut protected = false;
+            let (visible, exact) = if let Some((raw_link, label)) = &mut link {
+                match event {
+                    Event::End(TagEnd::Link) if *raw_link == piece => {
+                        let (_, label) = link.take()?;
+                        if label.is_empty() {
+                            return None;
+                        }
+                        protected = true;
+                        (label.into(), false)
                     }
-                    let inner = piece.start + width..piece.end - width;
-                    result.marks.push(Mark {
-                        kind,
-                        raw: piece,
-                        inner,
-                    });
-                    continue;
+                    Event::Text(text) | Event::Code(text) => {
+                        label.push_str(&text);
+                        continue;
+                    }
+                    Event::SoftBreak => {
+                        label.push(' ');
+                        continue;
+                    }
+                    Event::HardBreak => {
+                        label.push('\n');
+                        continue;
+                    }
+                    Event::Start(Tag::Strong | Tag::Emphasis)
+                    | Event::End(TagEnd::Strong | TagEnd::Emphasis) => continue,
+                    _ => return None,
                 }
-                Event::End(TagEnd::Strong | TagEnd::Emphasis) if opened && !ended => continue,
-                Event::Text(text) if opened && !ended => {
-                    let s = source.get(piece.clone())?;
-                    if s == text.as_ref() {
-                        // pulldown can start a punctuation event after its backslash.
-                        if text.len() == 1
-                            && text.as_bytes()[0].is_ascii_punctuation()
-                            && piece.start > origin.start
-                            && source.as_bytes()[piece.start - 1] == b'\\'
-                            && result
-                                .pieces
-                                .last()
-                                .is_none_or(|p| p.raw.end <= piece.start - 1)
+            } else {
+                match event {
+                    Event::Start(Tag::Link { .. }) if opened && !ended => {
+                        link = Some((piece, String::new()));
+                        continue;
+                    }
+                    Event::Code(text) if opened && !ended => {
+                        protected = true;
+                        (text, false)
+                    }
+                    Event::Start(Tag::Paragraph | Tag::Heading { .. }) if !opened => {
+                        opened = true;
+                        continue;
+                    }
+                    Event::End(TagEnd::Paragraph | TagEnd::Heading(_)) if opened && !ended => {
+                        ended = true;
+                        continue;
+                    }
+                    Event::Start(Tag::Strong | Tag::Emphasis) if opened && !ended => {
+                        let kind = if matches!(event, Event::Start(Tag::Strong)) {
+                            Format::Bold
+                        } else {
+                            Format::Italic
+                        };
+                        let s = source.get(piece.clone())?;
+                        let width = kind.delimiter().len();
+                        let open = s.get(..width)?;
+                        if !matches!(open, "*" | "**" | "_" | "__")
+                            || !s.ends_with(open)
+                            || s.len() <= 2 * width
                         {
-                            piece.start -= 1;
+                            return None;
+                        }
+                        let inner = piece.start + width..piece.end - width;
+                        result.marks.push(Mark {
+                            kind,
+                            raw: piece,
+                            inner,
+                        });
+                        continue;
+                    }
+                    Event::End(TagEnd::Strong | TagEnd::Emphasis) if opened && !ended => continue,
+                    Event::Text(text) if opened && !ended => {
+                        let s = source.get(piece.clone())?;
+                        if s == text.as_ref() {
+                            // pulldown can start a punctuation event after its backslash.
+                            if text.len() == 1
+                                && text.as_bytes()[0].is_ascii_punctuation()
+                                && piece.start > origin.start
+                                && source.as_bytes()[piece.start - 1] == b'\\'
+                                && result
+                                    .pieces
+                                    .last()
+                                    .is_none_or(|p| p.raw.end <= piece.start - 1)
+                            {
+                                piece.start -= 1;
+                                (text, false)
+                            } else {
+                                (text, true)
+                            }
+                        } else if s.strip_prefix('\\') == Some(text.as_ref())
+                            && text.len() == 1
+                            && text.as_bytes()[0].is_ascii_punctuation()
+                        {
                             (text, false)
                         } else {
-                            (text, true)
+                            // An entity, HTML normalization, etc. is readable but is not editable here.
+                            return None;
                         }
-                    } else if s.strip_prefix('\\') == Some(text.as_ref())
-                        && text.len() == 1
-                        && text.as_bytes()[0].is_ascii_punctuation()
-                    {
-                        (text, false)
-                    } else {
-                        // An entity, HTML normalization, etc. is readable but is not editable here.
-                        return None;
                     }
+                    Event::SoftBreak if opened && !ended => (" ".into(), false),
+                    Event::HardBreak if opened && !ended => ("\n".into(), false),
+                    _ => return None,
                 }
-                Event::SoftBreak if opened && !ended => (" ".into(), false),
-                Event::HardBreak if opened && !ended => ("\n".into(), false),
-                _ => return None,
             };
             if result.text.get(shown..shown + visible.len())? != visible.as_ref()
                 || result
@@ -911,10 +1011,15 @@ impl Map {
                 displayed,
                 raw: piece,
                 exact,
+                protected,
             });
         }
-        (opened && ended && shown == result.text.len() && !result.pieces.is_empty())
-            .then_some(result)
+        (opened
+            && ended
+            && link.is_none()
+            && shown == result.text.len()
+            && !result.pieces.is_empty())
+        .then_some(result)
     }
 
     fn source_at(&self, display: usize, toward_end: bool) -> Option<usize> {
@@ -925,6 +1030,8 @@ impl Map {
                 Some(p.raw.end)
             } else if p.exact && p.displayed.contains(&display) {
                 Some(p.raw.start + display - p.displayed.start)
+            } else if p.protected && p.displayed.contains(&display) {
+                Some(if toward_end { p.raw.start } else { p.raw.end })
             } else {
                 None
             }
@@ -952,6 +1059,7 @@ impl Map {
 
     fn plain_paragraph(&self, source: &str, origin: Range<usize>) -> bool {
         self.marks.is_empty()
+            && !self.pieces.iter().any(|piece| piece.protected)
             && self.pieces.first().is_some_and(|p| {
                 source
                     .get(origin.start..p.raw.start)
@@ -976,7 +1084,7 @@ impl Map {
             .iter()
             .filter(|p| p.raw.end > range.start && p.raw.start < range.end)
         {
-            if p.raw.start > end {
+            if p.protected || p.raw.start > end {
                 return false;
             }
             end = end.max(p.raw.end);

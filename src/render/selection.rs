@@ -367,6 +367,15 @@ impl Layout {
     /// Full shaped line height at an insertion edge; width is assigned by the host's text system.
     #[cfg(feature = "editor")]
     pub fn selection_caret_line(&self, at: TextPosition, end: bool) -> Option<Rect> {
+        if self.selectable && at.cell == 0 && at.offset == 0 {
+            let block = self.blocks.get(at.block)?;
+            if (block.marker.is_some() || block.task.is_some())
+                && block.content.as_ref().is_some_and(|c| c.plain.is_empty())
+            {
+                let [x, y] = block.origin;
+                return Some(Rect::from_ltrb(x, y, x, block.bottom.max(y + 1.)));
+            }
+        }
         let [x, top, bottom] = self.caret_edges(at, end, skia_safe::textlayout::RectHeightStyle::Max)?;
         Some(Rect::from_ltrb(x, top, x, bottom))
     }

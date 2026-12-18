@@ -50,6 +50,8 @@ struct Builder {
     event_range: Option<Range<usize>>,
     #[cfg(feature = "editor")]
     block_range: Option<Range<usize>>,
+    #[cfg(feature = "editor")]
+    item_single_line: bool,
 }
 
 const BASIC_OPTIONS: Options = Options::ENABLE_TASKLISTS
@@ -84,6 +86,11 @@ impl Document {
             ..Builder::default()
         };
         for (event, range) in Parser::new_ext(markdown, BASIC_OPTIONS).into_offset_iter() {
+            if matches!(event, Event::Start(Tag::Item)) {
+                builder.item_single_line = markdown.get(range.clone()).is_some_and(|item| {
+                    !item.trim_end_matches(['\r', '\n']).contains(['\r', '\n'])
+                });
+            }
             builder.event_range = Some(range);
             builder.event(event);
         }
@@ -406,6 +413,12 @@ impl Builder {
                     || ListState::default().item(),
                     ListState::item,
                 );
+                #[cfg(feature = "editor")]
+                let marker = {
+                    let mut marker = marker;
+                    marker.source_single_line = self.item_single_line;
+                    marker
+                };
                 self.items.push(Item {
                     marker: Some(marker),
                     depth: self.lists.len(),

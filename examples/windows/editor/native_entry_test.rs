@@ -264,6 +264,194 @@ fn visual_caret_formats(root: &mut App, el: &ActiveEventLoop) {
     install(root, original, original_mode, original_active);
 }
 
+fn install_visual_fixture(root: &mut App, source: &str) {
+    root.editor = Editor::new(source.into());
+    root.document_serial += 1;
+    root.mode = Mode::Visual;
+    root.active = Target::Rich;
+    root.page = None;
+    root.source_page = None;
+    root.outline = None;
+    root.outline_jump = None;
+    root.displayed = None;
+    root.rich_scroll = 0.;
+    root.source_scroll = 0.;
+    root.reveal = None;
+    root.blocked = None;
+    root.notice.clear();
+    #[cfg(feature = "editor-toolbar")]
+    root.format_buttons.set(None);
+    settle(root);
+}
+
+fn visual_structural_keys(root: &mut App, el: &ActiveEventLoop) {
+    use winit::keyboard::{Key, ModifiersState, NamedKey};
+    let original = std::mem::replace(&mut root.editor, Editor::new(String::new()));
+    let mode = root.mode;
+    let active = root.active;
+    let enter = |root: &mut App| {
+        root.key_pressed(Key::Named(NamedKey::Enter), None);
+        settle(root);
+    };
+    let undo = |root: &mut App| {
+        root.mods = ModifiersState::CONTROL;
+        root.key_pressed(Key::Character("z".into()), None);
+        root.mods = ModifiersState::empty();
+        settle(root);
+    };
+    let tap_tail = |root: &mut App, needle: &str| {
+        use unicode_segmentation::UnicodeSegmentation;
+        let start = root.editor.source().find(needle).unwrap();
+        let (last, grapheme) = needle.grapheme_indices(true).last().unwrap();
+        let r = glyph(
+            root,
+            Target::Rich,
+            start + last..start + last + grapheme.len(),
+        );
+        click(root, el, r.right + 2., r.center_y());
+    };
+
+    // Click an ordinary glyph on the exact demo's last line, after inline F10.
+    // Then click BELOW that line: these are intentionally distinct paths.
+    install_visual_fixture(root, SAMPLE);
+    tap_tail(root, "进入工具栏");
+    assert!(root.blocked.is_none() && root.rich_caret(root.editor.selection().focus).is_some());
+    let at = root.editor.selection().focus;
+    event(root, el, WindowEvent::Ime(Ime::Commit("新😀".into())));
+    assert_eq!(
+        root.editor.source(),
+        format!("{}新😀{}", &SAMPLE[..at], &SAMPLE[at..])
+    );
+    undo(root);
+    assert_eq!(root.editor.source(), SAMPLE);
+    let v = root.viewport().unwrap();
+    let bottom = root
+        .page
+        .as_ref()
+        .unwrap()
+        .layout()
+        .unwrap()
+        .content_bottom();
+    click(root, el, v.area.left + 36., v.area.top + bottom + 9.);
+    assert_eq!(root.editor.selection(), Selection::caret(SAMPLE.len()));
+    assert!(root.blocked.is_none() && root.notice.is_empty());
+    let old_y = root.rich_caret(SAMPLE.len()).unwrap().top;
+    enter(root);
+    let next_y = root.rich_caret(root.editor.source().len()).unwrap().top;
+    assert!((next_y - old_y - root.presentation.rendered_theme.body.line).abs() < 0.5);
+    enter(root);
+    let again_y = root.rich_caret(root.editor.source().len()).unwrap().top;
+    assert!((again_y - next_y - root.presentation.rendered_theme.body.line).abs() < 0.5);
+    let before = root.editor.source().to_owned();
+    for mods in [ModifiersState::CONTROL, ModifiersState::ALT] {
+        root.mods = mods;
+        enter(root);
+        assert_eq!(root.editor.source(), before);
+    }
+    root.mods = ModifiersState::empty();
+    event(
+        root,
+        el,
+        WindowEvent::Ime(Ime::Preedit("中".into(), Some((0, "中".len())))),
+    );
+    enter(root);
+    assert_eq!(
+        root.editor.source(),
+        before,
+        "IME gets Enter, not the text transaction"
+    );
+    event(root, el, WindowEvent::Ime(Ime::Commit("中文👩‍💻".into())));
+    assert_eq!(root.editor.source(), format!("{before}中文👩‍💻"));
+    undo(root);
+    assert_eq!(root.editor.source(), before);
+
+    // Physical caret reveal after virtual tail rows extend below a full viewport.
+    install_visual_fixture(root, "");
+    let mut last_y = root.rich_caret(0).unwrap().top;
+    for _ in 0..40 {
+        enter(root);
+        let line = root.rich_caret(root.editor.source().len()).unwrap();
+        assert!(line.top > last_y);
+        last_y = line.top;
+        assert!(line.bottom <= root.rich_scroll + root.viewport().unwrap().area.height());
+    }
+    assert!(root.rich_scroll > 0.);
+
+    let task = "\u{feff}- [x] 已完成😀";
+    install_visual_fixture(root, task);
+    tap_tail(root, "已完成😀");
+    enter(root);
+    assert_eq!(root.editor.source(), format!("{task}\n- [ ] "));
+    let empty_item = root.editor.source().to_owned();
+    let at = root.editor.selection().focus;
+    assert_eq!(at, empty_item.len());
+    assert!(
+        root.rich_caret(at).is_some(),
+        "a true empty checked-list item has insertion geometry"
+    );
+    enter(root);
+    assert_eq!(root.editor.source(), format!("{task}\n\n"));
+    undo(root);
+    assert_eq!(root.editor.source(), empty_item);
+
+    let heading = "## 标题 ##\n\n段落";
+    install_visual_fixture(root, heading);
+    tap_tail(root, "标题");
+    enter(root);
+    assert_eq!(root.editor.source(), "## 标题 ##\n\n\n\n段落");
+    assert!(root.rich_caret(root.editor.selection().focus).is_some());
+    event(root, el, WindowEvent::Ime(Ime::Commit("新正文".into())));
+    assert_eq!(root.editor.source(), "## 标题 ##\n\n新正文\n\n段落");
+
+    install_visual_fixture(root, "第一句😀第二句");
+    tap_tail(root, "第一句😀");
+    let at = root.editor.selection().focus;
+    root.mods = ModifiersState::SHIFT;
+    enter(root);
+    root.mods = ModifiersState::empty();
+    assert_eq!(
+        root.editor.source(),
+        format!("{}  \n{}", &"第一句😀第二句"[..at], &"第一句😀第二句"[at..])
+    );
+
+    for prefix in ["", "- ", "> "] {
+        let mixed = format!("{prefix}**粗体** `代码` [链接](https://example.invalid) 普通文本");
+        install_visual_fixture(root, &mixed);
+        tap_tail(root, "普通");
+        let at = root.editor.selection().focus;
+        assert!(at >= mixed.find("普通").unwrap() && root.rich_caret(at).is_some());
+        event(root, el, WindowEvent::Ime(Ime::Commit("改😀".into())));
+        assert_eq!(
+            root.editor.source(),
+            format!("{}改😀{}", &mixed[..at], &mixed[at..])
+        );
+        undo(root);
+        assert_eq!(root.editor.source(), mixed);
+        root.set_read_only(true);
+        let caret = root.editor.selection();
+        enter(root);
+        assert_eq!(
+            (root.editor.source(), root.editor.selection()),
+            (mixed.as_str(), caret)
+        );
+        root.set_read_only(false);
+    }
+
+    install_visual_fixture(root, "");
+    root.editor = original;
+    root.mode = mode;
+    root.active = active;
+    root.document_serial += 1;
+    root.page = None;
+    root.source_page = None;
+    root.outline = None;
+    root.displayed = None;
+    root.reveal = None;
+    root.rich_scroll = 0.;
+    root.source_scroll = 0.;
+    settle(root);
+}
+
 fn source_line(root: &App, raw: usize) -> Rect {
     App::source_caret(root.source_page.as_ref().unwrap(), raw).unwrap()
 }
@@ -941,6 +1129,7 @@ impl ApplicationHandler<Wake> for Test {
         let root = &mut self.app;
         root.initialize(el, false).unwrap();
         visual_caret_formats(root, el);
+        visual_structural_keys(root, el);
         root.draw().unwrap();
 
         // A known blank source line has insertion geometry but no baked-in caret
@@ -1265,9 +1454,13 @@ impl ApplicationHandler<Wake> for Test {
         settle(root);
         let viewport = root.viewport().unwrap();
         let layout = root.page.as_ref().unwrap().layout().unwrap();
+        let content = layout.content_bottom();
+        let bottom = root
+            .visual_tail_caret(root.editor.source().len())
+            .map_or(content, |r| r.bottom.max(content));
         assert_eq!(
             root.rich_scroll,
-            super::split_scroll::scroll_max(layout, viewport.area.height())
+            (bottom + 32. - viewport.area.height()).max(0.)
         );
         assert!(root.read_navigation(winit::keyboard::NamedKey::Home));
         settle(root);

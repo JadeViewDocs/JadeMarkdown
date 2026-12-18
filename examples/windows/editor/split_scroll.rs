@@ -165,6 +165,33 @@ impl App {
         }
     }
 
+    pub(super) fn pane_content_bottom(&self, layout: &Layout, target: Target) -> f32 {
+        let bottom = layout.content_bottom();
+        if target == Target::Rich {
+            return self
+                .visual_tail_caret(self.editor.source().len())
+                .map_or(bottom, |line| bottom.max(line.bottom));
+        }
+        bottom
+    }
+
+    fn pane_scroll_max(&self, layout: &Layout, height: f32, target: Target) -> f32 {
+        (self.pane_content_bottom(layout, target) + 32. - height).max(0.)
+    }
+
+    pub(super) fn clamp_measured_scrolls(&mut self, v: Viewport) {
+        for target in [Target::Source, Target::Rich] {
+            if let Some((layout, height, _)) = self.pane_geometry(v, target) {
+                let maximum = self.pane_scroll_max(layout, height, target);
+                self.assign_scroll(target, self.pane_scroll(target).min(maximum));
+            } else if (target == Target::Source && v.source.is_some())
+                || (target == Target::Rich && self.mode.has_rich())
+            {
+                self.assign_scroll(target, 0.);
+            }
+        }
+    }
+
     pub(super) fn pane_scrollbar(&self, v: Viewport, target: Target) -> Option<EditorScrollbar> {
         let (layout, height, _) = self.pane_geometry(v, target)?;
         let area = if target == Target::Source {
@@ -172,8 +199,11 @@ impl App {
         } else {
             v.area
         };
-        self.scrollbar_style
-            .measure(area, self.pane_scroll(target), scroll_max(layout, height))
+        self.scrollbar_style.measure(
+            area,
+            self.pane_scroll(target),
+            self.pane_scroll_max(layout, height, target),
+        )
     }
 
     pub(super) fn start_scroll_drag(&mut self, v: Viewport) -> bool {
@@ -237,7 +267,7 @@ impl App {
     pub(super) fn scroll_waypoint(&self, v: Viewport, target: Target) -> Option<Waypoint> {
         let (layout, height, ready) = self.pane_geometry(v, target)?;
         let scroll = self.pane_scroll(target);
-        let max = ready.then(|| scroll_max(layout, height));
+        let max = ready.then(|| self.pane_scroll_max(layout, height, target));
         if let Some(edge) = synchronized_edge(scroll, max, Some(1.)) {
             return Some(if edge == 0. {
                 Waypoint::Top
@@ -260,7 +290,7 @@ impl App {
         point: Waypoint,
     ) -> Option<f32> {
         let (layout, height, ready) = self.pane_geometry(v, pane)?;
-        let maximum = scroll_max(layout, height);
+        let maximum = self.pane_scroll_max(layout, height, pane);
         match point {
             Waypoint::Top => Some(0.),
             Waypoint::Bottom => ready.then_some(maximum),
@@ -281,7 +311,7 @@ impl App {
     pub(super) fn apply_scroll_sync(&mut self, v: Viewport) {
         if let Some(pane) = self.scroll_to_end {
             if let Some((layout, height, ready)) = self.pane_geometry(v, pane) {
-                self.assign_scroll(pane, scroll_max(layout, height));
+                self.assign_scroll(pane, self.pane_scroll_max(layout, height, pane));
                 if ready {
                     self.scroll_to_end = None;
                 }

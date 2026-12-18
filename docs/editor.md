@@ -16,7 +16,7 @@ cargo run --example windows-editor --features editor-toolbar,prebuilt-only -- --
 cargo run --example windows-editor --features editor-toolbar,prebuilt-only -- --no-scrollbar
 ```
 
-- **可视化**（Ctrl+1）：直接在排版好的正文里编辑。支持安全改写的段落、标题、简单平级列表／单行引用正文及粗斜体。在新段落可先选标题、列表、引用或粗斜体，输入文字后一起写入 Markdown，一次撤销；Esc 可取消尚未写入的格式。复杂结构仍可点击「编辑源码」定位原文，不会把语法标记暴露在可视画面。
+- **可视化**（Ctrl+1）：直接在排版好的正文里编辑。支持安全改写的段落、标题、简单平级列表／单行引用正文及粗斜体。在新段落可先选标题、列表、引用或粗斜体，输入文字后一起写入 Markdown，一次撤销；Esc 可取消尚未写入的格式。普通文字即使紧邻行内代码或链接也能编辑，代码和链接本体仍受保护。复杂结构仍可点击「编辑源码」定位原文，不会把语法标记暴露在可视画面。
 - **仅源码**（Ctrl+2）：编辑完整、未转换的 Markdown 原文。
 - **双栏**（Ctrl+3）：左侧源码、右侧只读预览，滚轮和拖动滚动条都按文档位置对齐。拖动分隔线或切换视图会保留正在浏览的位置。
 - **只读**（Ctrl+Shift+L）：独立于三个视图的锁。保留原来的视图、选区和滚动位置，允许滚动、选择、复制和使用大纲；不允许输入、格式化、常规保存、撤销或重做。双栏右侧无论锁定与否都不可编辑。
@@ -26,6 +26,8 @@ cargo run --example windows-editor --features editor-toolbar,prebuilt-only -- --
 Ctrl+O 打开，Ctrl+S 保存，Ctrl+Shift+S 另存为，Ctrl+Z/Y 撤销／重做，Ctrl+B/I 改粗斜体。源码中 Ctrl+K 插入链接语法并选中地址，不访问网址。右侧代码块的复制按钮只在启用时显示，与编辑工具栏的开关无关。复制代码走系统剪贴板；预览超链接只接受主动点击的 HTTP(S) 地址。保存遇到磁盘上的外部修改时会报告冲突，不静默覆盖。
 
 关闭窗口或打开另一份文档时，可选择保存、不保存或取消，默认取消。只读锁下也可明确保存上锁前的修改。取消另存为或保存失败时，不会关闭或替换当前文档。
+
+可视化中，Enter 拆分普通段落或续写简单平级列表，空条目按 Enter 退出，标题行尾按 Enter 开始正文。新任务项默认未勾选。普通正文 Shift+Enter 是段内换行；在简单条目开头可用 Backspace 合并或退出列表，Shift+Tab 可退出平级列表。复杂嵌套、跨结构选区不做推测性改写。空白末尾连续按 Enter，光标会逐行推进并跟随滚动。
 
 右键、菜单键或 Shift+F10 打开原生菜单。右键针对命中的窗格，键盘针对焦点窗格；在已有选区内右击不会取消选区。支持撤销、重做、剪切、复制、粘贴、删除、全选；只读只提供复制和全选。可作用的链接／代码会添上打开链接、复制链接地址或复制代码。
 
@@ -64,7 +66,7 @@ for heading in view.reader().outline() {
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-- **可视化输入**：`Editor::can_format` 与 `Editor::format` 使用同一安全规划；空选区预选格式会返回 `Ok(false)`，表示正文未变。宿主可读 `visual_typing()` 更新工具栏；随后的文字插入才发文档事件。切换编辑面应清理待输入格式。
+- **可视化输入**：`Editor::can_format` 与 `Editor::format` 使用同一安全规划；空选区预选格式会返回 `Ok(false)`，表示正文未变。宿主可读 `visual_typing()` 更新工具栏；随后的文字插入才发文档事件。切换编辑面应清理待输入格式。可视键盘结构用 `VisualDocument::apply_visual_input` 和 `VisualInput`，与普通插入、剪贴板分开；成功的结构编辑是一笔撤销事务。
 - **文档事件**：`Editor::state()` 读取修订号、选区、未保存与历史状态。成功操作只发一次事件，可同时包含修改字节和选区变化；无变化、被锁定或过期操作不发文档修改事件。首次安装监听器不发事件。保存成功后用 `mark_saved_at(revision)` 确认，避免误把后来输入的内容标记为已保存。
 - **剪贴板与历史**：`copy_selection` 按 `ClipboardSurface::Source` 复制原 Markdown，或按 `Visual` 复制屏幕上显示的文字；独立预览区用 `copy_rendered_selection` 传入它自己的选区。宿主负责剪贴板：粘贴调用 `paste_text`，剪切先 `prepare_cut`，系统写入成功才 `commit_cut`，失败便丢弃快照。旧文档、旧修订、已变更选区或只读状态都不会删除文字；复杂范围或超出撤销预算的剪切会在写剪贴板前拒绝。只支持纯文本，不写 HTML 或富文本格式。`Editor::select_all` 在源码和可视化编辑中均可用，独立预览使用 `VisualDocument::all_rendered_selection`；撤销和重做分别用 `undo`、`redo`，可通过 `can_undo`、`can_redo` 决定按钮状态。
 - **视图事件**：可选的 `EditorViewUpdates` 由宿主在真实呈现后发布视图、独立只读状态、逻辑焦点及实际可见窗偏移；相同快照不重复通知。它不会改变正文、抢焦点或主动滚动。大纲 ID 属于当前解析文档，切换文档后应拒绝旧 ID。

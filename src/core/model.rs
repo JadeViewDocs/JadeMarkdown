@@ -103,6 +103,8 @@ pub(crate) struct Marker {
     pub ordinal: Option<u64>,
     pub checked: Option<bool>,
     pub position: usize,
+    #[cfg(feature = "editor")]
+    pub(crate) source_single_line: bool,
     count: Arc<AtomicUsize>,
 }
 
@@ -124,6 +126,8 @@ impl ListState {
             ordinal,
             checked: None,
             position: self.count.fetch_add(1, Ordering::Relaxed) + 1,
+            #[cfg(feature = "editor")]
+            source_single_line: false,
             count: Arc::clone(&self.count),
         }
     }

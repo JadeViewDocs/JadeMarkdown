@@ -109,7 +109,7 @@ impl App {
 
     fn context_pointer_focus(&mut self, target: Target) {
         let hit = self.hit(target);
-        let raw = hit.and_then(|p| self.text_at(target, p, false));
+        let raw = hit.and_then(|p| self.pointer_text_at(target, p));
         let inside = self
             .menu_selection(target)
             .is_some_and(|selection| match selection {

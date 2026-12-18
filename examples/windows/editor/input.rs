@@ -10,7 +10,7 @@ use jade_markdown::{
     TextPosition,
     editor::{
         ClipboardSurface, Editor, FormatSurface, MarkdownCommand, Selection, VisualDocument,
-        VisualPosition, adjacent_grapheme,
+        VisualInput, VisualPosition, adjacent_grapheme,
         context_menu::{ContextMenuTrigger, EditorAction},
     },
     platform::windows::clipboard,
@@ -67,6 +67,15 @@ impl App {
         match target {
             Target::Source => self.source_page.as_ref()?.projection.source_at(p, trailing),
             Target::Rich => self.page.as_ref()?.projection.source_at(p, trailing),
+        }
+    }
+
+    pub(super) fn pointer_text_at(&self, target: Target, hit: TextPosition) -> Option<usize> {
+        if target == Target::Rich && self.mode == Mode::Visual {
+            let p = VisualPosition::from_reader(hit, 0)?;
+            self.page.as_ref()?.projection.editable_source_hit(p, false)
+        } else {
+            self.text_at(target, hit, false)
         }
     }
 
@@ -229,7 +238,7 @@ impl App {
                     self.preview_selection = Some((hit, hit));
                     self.drag = Some(Drag::Preview(hit));
                 }
-            } else if let Some(source) = self.text_at(target, hit, false) {
+            } else if let Some(source) = self.pointer_text_at(target, hit) {
                 self.point_source(target, source);
             } else if self.mode == Mode::Visual {
                 self.blocked = self
@@ -468,6 +477,18 @@ impl App {
         let projection = self.ensure_visual_projection();
         let result = action(&projection, &mut self.editor);
         self.result(result);
+    }
+
+    fn structural_input(&mut self, action: VisualInput) {
+        if self.editing_source() {
+            match action {
+                VisualInput::Enter | VisualInput::SoftBreak => self.insert("\n"),
+                VisualInput::Backspace => self.delete(false),
+                VisualInput::Outdent => {}
+            }
+        } else {
+            self.visual_edit(|p, editor| p.apply_visual_input(editor, action));
+        }
     }
 
     pub(super) fn insert(&mut self, text: &str) {
@@ -758,6 +779,15 @@ impl App {
                 })
                 .and_then(|page| {
                     if whole {
+                        let eof = self.editor.source().len();
+                        if end
+                            && page
+                                .projection
+                                .trailing_blank_slot(&self.editor, eof)
+                                .is_some()
+                        {
+                            return Some(eof);
+                        }
                         return page.projection.document_edge(end);
                     }
                     let line = self.rich_caret(self.editor.selection().focus)?;
@@ -1033,13 +1063,24 @@ impl App {
             return;
         }
         match key {
-            Key::Named(NamedKey::Backspace) if !ctrl => self.delete(false),
+            Key::Named(NamedKey::Backspace) if !ctrl && !self.mods.alt_key() => {
+                self.structural_input(VisualInput::Backspace)
+            }
             Key::Named(NamedKey::Delete) if !ctrl => self.delete(true),
             Key::Named(NamedKey::Backspace | NamedKey::Delete) if self.editing_source() => {
                 self.delete_source_word(key == Key::Named(NamedKey::Delete))
             }
-            Key::Named(NamedKey::Enter) if !ctrl => self.insert("\n"),
+            Key::Named(NamedKey::Enter) if !ctrl && !self.mods.alt_key() => {
+                self.structural_input(if shift {
+                    VisualInput::SoftBreak
+                } else {
+                    VisualInput::Enter
+                });
+            }
             Key::Named(NamedKey::Tab) if self.editing_source() && !ctrl => self.insert("\t"),
+            Key::Named(NamedKey::Tab) if shift && !ctrl && !self.mods.alt_key() => {
+                self.structural_input(VisualInput::Outdent);
+            }
             Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight) => {
                 self.horizontal(key == Key::Named(NamedKey::ArrowRight), ctrl, shift)
             }

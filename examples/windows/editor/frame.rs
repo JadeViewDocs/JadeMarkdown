@@ -1,10 +1,9 @@
 use super::{
     App, Mode, Presented, Target,
-    split_scroll::scroll_max,
     view::{self, Page, PaintFrame, Pane, Viewport},
 };
 use jade_markdown::{
-    Layout, Renderer, TextPosition,
+    Renderer, TextPosition,
     editor::{EditorViewFocus, EditorViewState, Selection, SourceDocument, VisualPosition},
     skia::Rect,
 };
@@ -19,11 +18,10 @@ pub(super) fn positions(
     ))
 }
 
-fn advance<P>(page: &mut Page<P>, renderer: &Renderer, area: Rect, scroll: &mut f32, short: bool) {
-    let desired = *scroll + area.height() + 28.;
+fn advance<P>(page: &mut Page<P>, renderer: &Renderer, area: Rect, scroll: f32, short: bool) {
+    let desired = scroll + area.height() + 28.;
     let early = short && page.layout().is_none_or(|l| l.content_bottom() < desired);
     page.advance(renderer, desired, early);
-    *scroll = scroll.min(page.layout().map_or(0., |l| scroll_max(l, area.height())));
 }
 
 fn reveal_y(scroll: &mut f32, height: f32, y: f32) {
@@ -113,28 +111,50 @@ impl App {
         layout.selection_caret_line(p.reader_position(0)?, false)
     }
 
+    /// Virtual insertable rows after all rendered blocks. Never use a
+    /// progressive prefix or an old revision as the base for a tail caret.
+    pub(super) fn visual_tail_caret(&self, byte: usize) -> Option<Rect> {
+        let page = self.page.as_ref().filter(|p| {
+            self.mode == Mode::Visual
+                && p.ready()
+                && p.projection.revision() == self.editor.revision()
+        })?;
+        let row = page.projection.trailing_blank_slot(&self.editor, byte)?;
+        let line = page.theme.body.line;
+        let bottom = (page.layout()?.content_bottom() + 18.).max(line + 4.) + row as f32 * line;
+        let x = page.theme.margin;
+        Some(Rect::from_ltrb(x, bottom - line, x, bottom))
+    }
+
     pub(super) fn rich_caret(&self, byte: usize) -> Option<Rect> {
-        let page = self.page.as_ref()?;
+        let page = self
+            .page
+            .as_ref()
+            .filter(|p| p.projection.revision() == self.editor.revision())?;
         page.projection
             .position_at(byte)
             .and_then(|p| {
                 page.layout()?
                     .selection_caret_line(p.reader_position(0)?, false)
             })
+            .or_else(|| self.visual_tail_caret(byte))
             .or_else(|| {
-                (page.projection.accepts_text(&self.editor)
-                    && page.ready()
-                    && byte == self.editor.source().len())
-                .then(|| {
-                    let bottom = (page.layout().map_or(0., Layout::content_bottom) + 18.)
-                        .max(page.theme.body.line + 4.);
-                    Rect::from_ltrb(
-                        page.theme.margin,
-                        bottom - page.theme.body.line,
-                        page.theme.margin,
-                        bottom,
-                    )
-                })
+                if !page.projection.is_detached_blank_line(&self.editor, byte) {
+                    return None;
+                }
+                let layout = page.layout()?;
+                let next = page.projection.block_at_source(byte)?;
+                let top = next
+                    .checked_sub(1)
+                    .and_then(|prev| layout.block_bounds(prev).map(|row| row.end))
+                    .unwrap_or(0.)
+                    + 1.;
+                let bottom = (top + page.theme.body.line).min(layout.block_top(next)? - 1.);
+                if bottom <= top {
+                    return None;
+                }
+                let x = page.theme.margin;
+                Some(Rect::from_ltrb(x, top, x, bottom))
             })
     }
 
@@ -168,11 +188,12 @@ impl App {
         self.prepare(v);
         let short = self.editor.source().len() < 64 * 1024;
         if let Some((area, page)) = v.source.zip(self.source_page.as_mut()) {
-            advance(page, &self.renderer, area, &mut self.source_scroll, short);
+            advance(page, &self.renderer, area, self.source_scroll, short);
         }
         if let Some(page) = self.page.as_mut() {
-            advance(page, &self.renderer, v.area, &mut self.rich_scroll, short);
+            advance(page, &self.renderer, v.area, self.rich_scroll, short);
         }
+        self.clamp_measured_scrolls(v);
         if let Some(at) = self.reveal {
             match self.active {
                 Target::Source => {
@@ -192,6 +213,16 @@ impl App {
                 Target::Rich if self.mode == Mode::Visual => {
                     let page = self.page.as_ref().unwrap();
                     let y = self.rich_caret(at).map(|p| p.bottom).or_else(|| {
+                        // The document end has no real Reader block. Wait for
+                        // the complete layout instead of revealing its nearest
+                        // measured block and dropping the pending tail reveal.
+                        if page
+                            .projection
+                            .trailing_blank_slot(&self.editor, at)
+                            .is_some()
+                        {
+                            return None;
+                        }
                         let block = page.projection.block_at_source(at)?;
                         Some(page.layout()?.block_top(block)? + 14.)
                     });

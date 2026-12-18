@@ -26,7 +26,7 @@ pub use offsets::{
     view_to_source,
 };
 pub use presentation::EditorPresentation;
-pub use projection::{Format, VisualDocument, VisualPosition};
+pub use projection::{Format, VisualDocument, VisualInput, VisualPosition};
 pub use scroll::{ScrollAnchor, ScrollSpan, synchronized_edge};
 pub use scrollbar::{EditorScrollbar, EditorScrollbarStyle};
 pub use source::SourceDocument;
