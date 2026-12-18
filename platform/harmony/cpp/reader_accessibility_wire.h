@@ -46,6 +46,7 @@ enum JmA11yWindowFlags : uint32_t {
     JmA11yContinueBefore = 1U << 0,
     JmA11yContinueAfter = 1U << 1,
     JmA11yHasFocusTarget = 1U << 2,
+    JmA11yScrolled = 1U << 3,
 };
 struct JmA11yWindow {
     uint64_t document;

@@ -1,4 +1,5 @@
 import { accessibility } from '@kit.AccessibilityKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { FrameCallback, UIContext } from '@kit.ArkUI';
 
 class AfterVirtualLayout extends FrameCallback {
@@ -10,6 +11,21 @@ class AfterVirtualLayout extends FrameCallback {
   }
 
   onIdle(_remainingNanos: number): void { this.run(); }
+}
+
+// Send the system scroll notification after the committed virtual viewport is laid out.
+export function scrollAfterVirtualLayout(context: UIContext, stillCurrent: () => boolean): void {
+  const bundleName: string = context.getHostContext()?.applicationInfo.name ?? '';
+  if (!bundleName) { return; }
+  context.postFrameCallback(new AfterVirtualLayout((): void => {
+    if (!stillCurrent()) { return; }
+    const event: accessibility.EventInfo = { type: 'scroll', bundleName: bundleName, triggerAction: 'common' };
+    accessibility.sendAccessibilityEvent(event).then((): void => {
+      hilog.debug(0x0000, 'JadeMarkdownA11y', 'System accepted reader scroll event.');
+    }).catch((): void => {
+      hilog.debug(0x0000, 'JadeMarkdownA11y', 'System rejected reader scroll event.');
+    });
+  }));
 }
 
 // The Rust surface has presented and the next ArkUI layout has completed.

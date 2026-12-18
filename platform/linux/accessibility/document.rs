@@ -5,7 +5,7 @@ use crate::{
     Layout, ReaderDocument, Theme, ViewportAnchor,
 };
 use accesskit::{Action, Node, NodeId, Rect, Role, Toggled, TreeId, Uuid};
-use std::{collections::BTreeMap, sync::atomic::{AtomicU64, Ordering}};
+use std::{collections::BTreeMap, sync::{Arc, atomic::{AtomicU64, Ordering}}};
 use unicode_segmentation::UnicodeSegmentation;
 
 pub(super) const DOCUMENT: NodeId = NodeId(0);
@@ -25,6 +25,8 @@ pub enum Navigation {
 pub enum Command {
     Focus(TreeId, AccessibilityId),
     Reveal(TreeId, AccessibilityId),
+    RevealReading(TreeId, ViewportAnchor),
+    FocusDocument(TreeId),
     Click(TreeId, AccessibilityId),
     Navigate(Navigation),
 }
@@ -32,7 +34,7 @@ pub enum Command {
 /// Host integration at the boundary of one actually painted frame. Positions
 /// are in drawable logical coordinates; factor maps them into the X11 client.
 pub struct Presented<'a> {
-    pub source: &'a ReaderDocument,
+    pub source: &'a Arc<ReaderDocument>,
     pub layout: &'a Layout,
     pub first_block: usize,
     pub scroll: f32,
@@ -50,6 +52,8 @@ pub struct Frame {
     pub(super) document: TreeId,
     pub(super) nodes: BTreeMap<NodeId, Node>,
     pub(super) focus: NodeId,
+    pub(super) source: Arc<ReaderDocument>,
+    pub(super) theme: Theme,
 }
 
 pub struct DocumentAccess {
@@ -173,6 +177,16 @@ impl DocumentAccess {
             return None;
         }
         let (target, focus) = match command {
+            Command::FocusDocument(document) if document == self.document => {
+                self.focus = None;
+                self.cancel_reveal();
+                self.invalidate();
+                return Some(None);
+            }
+            Command::RevealReading(document, anchor) if document == self.document => {
+                self.cancel_reveal();
+                return Some(Some(anchor));
+            },
             Command::Focus(document, id) | Command::Reveal(document, id)
                 if document == self.document && self.exposed.contains_key(&id) =>
             {
@@ -182,10 +196,13 @@ impl DocumentAccess {
                 let current = self.pending.map(|pending| pending.target).or(self.focus);
                 let forward = matches!(direction, Navigation::Next | Navigation::NextHeading);
                 let id = match direction {
-                    Navigation::Next | Navigation::Previous => match current {
-                        Some(id) => source.accessibility_neighbor_with_theme(id, forward, theme),
-                        None => self.visible_edges[if forward { 0 } else { 1 }]
-                            .or_else(|| source.accessibility_edge_with_theme(forward, theme)),
+                    Navigation::Next | Navigation::Previous => {
+                        let candidate = match current {
+                            Some(id) => source.accessibility_neighbor_with_theme(id, forward, theme),
+                            None => self.visible_edges[if forward { 0 } else { 1 }]
+                                .or_else(|| source.accessibility_edge_with_theme(forward, theme)),
+                        };
+                        sequential_reader_stop(source, theme, candidate, forward)
                     },
                     Navigation::NextHeading | Navigation::PreviousHeading => {
                         source.accessibility_heading(current.or(self.visible_edges[0]), forward)
@@ -338,6 +355,7 @@ impl DocumentAccess {
         }
         let mut root = Node::new(Role::Document);
         root.set_label("Markdown document");
+        root.add_action(Action::Focus);
         root.set_bounds(Rect::new(
             0.0, 0.0, f64::from(view.viewport[0]) * f64::from(view.factor),
             f64::from(view.viewport[1]) * f64::from(view.factor),
@@ -359,8 +377,26 @@ impl DocumentAccess {
         key.focus = self.focus;
         key.pending = self.pending;
         self.key = Some(key);
-        Some(Frame { stamp, document: self.document, nodes: result, focus })
+        Some(Frame { stamp, document: self.document, nodes: result, focus, source: view.source.clone(), theme: view.theme.clone() })
     }
+}
+
+fn sequential_reader_stop(
+    source: &ReaderDocument,
+    theme: &Theme,
+    candidate: Option<AccessibilityId>,
+    forward: bool,
+) -> Option<AccessibilityId> {
+    let mut id = candidate?;
+    // Keep table structure in AT-SPI, but the pinned adapter has no Table
+    // interface. Orca treats its unnamed container as layout-only and silent.
+    // The reader's next/previous command should visit its actual cells.
+    while source.accessibility_read(id).is_some_and(|node| {
+        matches!(node.role, AccessibilityRole::Table { .. })
+    }) {
+        id = source.accessibility_neighbor_with_theme(id, forward, theme)?;
+    }
+    Some(id)
 }
 
 fn native_id(id: AccessibilityId) -> Option<NodeId> {
@@ -381,6 +417,17 @@ pub(super) fn source_id(NodeId(id): NodeId) -> Option<AccessibilityId> {
     })
 }
 
+pub(super) fn action_source_id(action: Action, id: NodeId) -> Option<AccessibilityId> {
+    // AT-SPI ScrollSubstringTo targets the internal text run, whose semantic
+    // owner provides the actual source anchor (including a table cell).
+    let id = if action == Action::ScrollIntoView {
+        NodeId(id.0 & !TEXT_RUN)
+    } else {
+        id
+    };
+    source_id(id)
+}
+
 fn semantic_node(view: &Presented<'_>, item: &AccessibilityNode<'_>, bounds: Option<Rect>) -> Node {
     let role = match item.role {
         AccessibilityRole::Paragraph => Role::Paragraph,
@@ -396,7 +443,7 @@ fn semantic_node(view: &Presented<'_>, item: &AccessibilityNode<'_>, bounds: Opt
         AccessibilityRole::CodeBlock => Role::Code,
         AccessibilityRole::CodeTitle => Role::Label,
         AccessibilityRole::CodeCopy => Role::Button,
-        AccessibilityRole::Separator => Role::Separator,
+        AccessibilityRole::Separator => Role::Splitter,
         _ => Role::GenericContainer,
     };
     let mut node = Node::new(role);
@@ -519,6 +566,33 @@ mod tests {
         assert_eq!(source_id(native), Some(id));
         assert_eq!(source_id(DOCUMENT), None);
         assert_eq!(source_id(NodeId(native.0 | TEXT_RUN)), None);
+    }
+
+    #[test]
+    fn only_text_scroll_actions_resolve_to_the_runs_semantic_owner() {
+        let cell = AccessibilityId { block: 12, part: 2_000_001 };
+        let native = native_id(cell).unwrap();
+        let text = NodeId(native.0 | TEXT_RUN);
+        assert_eq!(action_source_id(Action::ScrollIntoView, text), Some(cell));
+        assert_eq!(action_source_id(Action::ScrollIntoView, native), Some(cell));
+        assert_eq!(action_source_id(Action::ScrollIntoView, NodeId(TEXT_RUN)), None);
+        assert_eq!(action_source_id(Action::Focus, text), None);
+        assert_eq!(action_source_id(Action::Click, text), None);
+    }
+
+    #[test]
+    fn sequential_navigation_reads_cells_without_stopping_on_silent_table_container() {
+        let source = ReaderDocument::parse(
+            "Before.\n\n| Heading |\n| --- |\n| Cell |\n\nAfter.",
+        );
+        let theme = Theme::light();
+        let before = source.accessibility_edge(true).unwrap();
+        let table = source.accessibility_neighbor_with_theme(before, true, &theme).unwrap();
+        assert!(matches!(source.accessibility_read(table).unwrap().role, AccessibilityRole::Table { .. }));
+        let forward = sequential_reader_stop(&source, &theme, Some(table), true).unwrap();
+        assert!(matches!(source.accessibility_read(forward).unwrap().role, AccessibilityRole::TableCell { header: true, .. }));
+        let backward = sequential_reader_stop(&source, &theme, Some(table), false).unwrap();
+        assert_eq!(before, backward);
     }
 
     #[test]

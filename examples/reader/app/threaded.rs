@@ -241,7 +241,8 @@ impl Host {
         let size = window.inner_size();
         self.width = size.width;
         self.window = Some(window.clone());
-        if visible {
+        let probe_uia = trace_only && std::env::var_os("JADE_READER_TEST_WINDOW_UIA").is_some();
+        if visible || probe_uia {
             let proxy = self.proxy.clone();
             let window_id = window.id();
             // SAFETY: winit just created this hidden HWND on the main thread.
@@ -251,6 +252,8 @@ impl Host {
                     let _ = proxy.send_event(Wake::Accessibility { window: window_id, request });
                 })
             });
+        }
+        if visible {
             window.set_visible(true);
         }
         let display_target = self.display_target(hwnd, size);
@@ -552,9 +555,9 @@ impl ApplicationHandler<Wake> for Host {
             }
             Wake::AccessibilityFrame => {
                 if let (Some(provider), Some(update)) =
-                    (&mut self.accessibility, self.accessibility_pending.take())
+                    (&mut self.accessibility, self.accessibility_pending.take_frame())
                 {
-                    provider.submit(update);
+                    provider.submit_frame(update);
                 }
             }
             Wake::Finished(result) => self.finish(el, result),

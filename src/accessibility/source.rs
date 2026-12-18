@@ -321,7 +321,8 @@ impl ReaderDocument {
             ),
             ReaderBlock::Table(table) => {
                 let (row, column, child) = cell_parts(table, id)?;
-                let body = table.rows.get(row)?.get(column)?.block(self.options);
+                let cell = table.rows.get(row)?.get(column)?;
+                let body = cell.block(self.options);
                 let text = body.display_text().as_ref();
                 if child == 0 {
                     make(
@@ -330,7 +331,7 @@ impl ReaderDocument {
                         Role::TableCell {
                             row,
                             column,
-                            header: row == 0,
+                            header: cell.header(),
                         },
                         text,
                         Place::Cell { row, column },

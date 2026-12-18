@@ -192,6 +192,7 @@ pub(super) fn publish(
     theme: &Theme,
     toolbar_font: Option<&Font>,
     focus: Option<FocusReceipt>,
+    scrolled: bool,
     emit: Emit,
     context: *mut c_void,
 ) -> bool {
@@ -315,7 +316,8 @@ pub(super) fn publish(
         height: geometry.height,
         flags: u32::from(has_before)
             | (u32::from(has_after) << 1)
-            | (u32::from(requested_focus.is_some()) << 2),
+            | (u32::from(requested_focus.is_some()) << 2)
+            | (u32::from(scrolled) << 3),
     };
     // No borrowed slice escapes; the callback interns unchanged owned labels.
     unsafe { emit(context, &frame) }

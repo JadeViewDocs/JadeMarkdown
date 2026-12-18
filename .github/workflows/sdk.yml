@@ -1,0 +1,191 @@
+name: Developer SDKs
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_BUILD_JOBS: "2"
+  RUSTUP_TOOLCHAIN: "1.100.1"
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      label: ${{ steps.version.outputs.label }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Generate version notes and Rust source SDK
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/release/test_changelog.py
+          version=preview
+          label="preview-${GITHUB_SHA:0:12}"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            version="$GITHUB_REF_NAME"
+            label="$version"
+          fi
+          python3 tools/release/changelog.py --ref "$GITHUB_SHA" --version "$version" --output dist/CHANGELOG.md
+          cat dist/CHANGELOG.md >> "$GITHUB_STEP_SUMMARY"
+          git archive --format=zip --prefix=JadeMarkdown/ --output="dist/JadeMarkdown-Rust-$label.zip" "$GITHUB_SHA" \
+            Cargo.toml Cargo.lock src platform/mod.rs platform/windows platform/linux platform/android/native LICENSE LICENSE.marknative README.md docs/developer-sdk.md
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then echo "tag=$version" >> "$GITHUB_OUTPUT"; fi
+          echo "label=$label" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: JadeMarkdown-source-and-notes-${{ steps.version.outputs.label }}
+          path: dist/
+          if-no-files-found: error
+
+  rust:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      actions: read
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: JadeMarkdown-source-and-notes-${{ needs.version.outputs.label }}
+          path: jade-sdk-download
+      - name: Install Ubuntu Skia system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfontconfig1-dev libfreetype-dev
+      - name: Verify a downstream Cargo consumer against the actual source archive
+        shell: bash
+        run: |
+          work="$(mktemp -d)"
+          python -m zipfile -e jade-sdk-download/JadeMarkdown-Rust-*.zip "$work"
+          manifest_dir="$work/jade-consumer"
+          mkdir -p "$manifest_dir/src"
+          features='"prebuilt-only"'
+          if [[ "$RUNNER_OS" == Linux ]]; then features+=', "linux-accessibility"'; fi
+          cat > "$manifest_dir/Cargo.toml" <<EOF
+          [package]
+          name = "jade-sdk-smoke"
+          version = "0.0.0"
+          edition = "2021"
+          [dependencies]
+          jade-markdown = { path = "../JadeMarkdown", features = [$features] }
+          EOF
+          cat > "$manifest_dir/src/main.rs" <<'EOF'
+          fn main() {
+              let _ = jade_markdown::Renderer::default();
+              #[cfg(target_os = "windows")]
+              {
+                  use jade_markdown::{accessibility, platform, windows};
+                  let _: accessibility::windows::Mailbox = platform::windows::accessibility::Mailbox::default();
+                  let _: fn(isize, &str) -> std::io::Result<()> = platform::windows::clipboard::copy_text;
+                  assert!(std::ptr::fn_addr_eq(
+                      windows::clipboard::copy_text as fn(isize, &str) -> std::io::Result<()>,
+                      platform::windows::clipboard::copy_text as fn(isize, &str) -> std::io::Result<()>,
+                  ));
+              }
+              #[cfg(target_os = "linux")]
+              {
+                  use jade_markdown::{accessibility, platform};
+                  let _: Option<accessibility::linux::Bridge> = None::<platform::linux::accessibility::Bridge>;
+              }
+          }
+          EOF
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          cargo run --manifest-path "$manifest_dir/Cargo.toml"
+
+  windows:
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86
+            runner: windows-2022
+          - arch: x64
+            runner: windows-2022
+          - arch: arm64
+            runner: windows-11-arm
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Compile and package the Windows C SDK
+        env:
+          SDK_ARCH: ${{ matrix.arch }}
+          SDK_LABEL: ${{ needs.version.outputs.label }}
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./tools/release/windows.ps1 -Architecture $env:SDK_ARCH -Label $env:SDK_LABEL
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: JadeMarkdown-Windows-${{ matrix.arch }}-${{ needs.version.outputs.label }}
+          path: dist/JadeMarkdown-Windows-${{ matrix.arch }}-${{ needs.version.outputs.label }}.zip
+          if-no-files-found: error
+
+  android:
+    needs: version
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/android.yml
+    with:
+      mode: sdk
+      artifact_name: JadeMarkdown-Android-${{ needs.version.outputs.label }}
+
+  apple:
+    needs: version
+    runs-on: macos-15
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+      IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build and check local Swift SDK
+        env:
+          SDK_LABEL: ${{ needs.version.outputs.label }}
+        run: bash tools/release/apple.sh "$SDK_LABEL"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: JadeMarkdown-Apple-${{ needs.version.outputs.label }}
+          path: dist/JadeMarkdown-Apple-${{ needs.version.outputs.label }}.zip
+          if-no-files-found: error
+
+  harmony:
+    needs: version
+    # The protected tag and runner group are maintained in the upstream repository.
+    if: github.repository == 'JadeViewDocs/JadeMarkdown' && needs.version.outputs.tag != '' && vars.JADE_HARMONY_RELEASE_RUNNER == 'true'
+    runs-on: [self-hosted, Windows, X64, jade-harmony-sdk]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build the HarmonyOS native SDK without the example HAP
+        env:
+          SDK_LABEL: ${{ needs.version.outputs.label }}
+        shell: pwsh
+        run: ./tools/release/harmony.ps1 -Label $env:SDK_LABEL
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: JadeMarkdown-HarmonyOS-${{ needs.version.outputs.label }}
+          path: dist/JadeMarkdown-HarmonyOS-${{ needs.version.outputs.label }}.zip
+          if-no-files-found: error

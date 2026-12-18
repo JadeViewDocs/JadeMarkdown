@@ -5,6 +5,9 @@
 use super::{model::ListState, Block, Face, ImageSpec, Kind, Marker, Run, Script};
 use pulldown_cmark::Alignment;
 
+mod table;
+pub(super) use table::standalone_table;
+
 /// 丢弃标签及其内部内容的外部元素。
 const DROPPED: &[&str] = &[
     "script", "style", "iframe", "object", "embed", "noscript", "template", "svg",
@@ -117,7 +120,10 @@ pub(crate) fn safe_href(raw: &str) -> Option<String> {
 
 /// 把一段 HTML 块转译为文档模型中的块列表。
 pub(crate) fn blocks(html: &str, quotes: usize) -> Vec<Block> {
-    let nodes = tree(tokenize(html));
+    render_blocks(&tree(tokenize(html)), quotes)
+}
+
+fn render_blocks(nodes: &[Node], quotes: usize) -> Vec<Block> {
     let mut renderer = HtmlRenderer {
         out: Vec::new(),
         current: None,
@@ -129,7 +135,7 @@ pub(crate) fn blocks(html: &str, quotes: usize) -> Vec<Block> {
         pending_space: false,
         next_link_start: false,
     };
-    renderer.render(&nodes, &Style::default());
+    renderer.render(nodes, &Style::default());
     renderer.flush();
     renderer.out
 }
@@ -796,6 +802,18 @@ impl HtmlRenderer {
                     marker,
                     ..Block::default()
                 });
+            }
+            // Unsupported tables remain readable in source order. Separate
+            // neighboring cells and rows rather than concatenating labels.
+            "table" | "tr" | "caption" => {
+                self.flush();
+                self.render(children, style);
+                self.flush();
+            }
+            "th" | "td" => {
+                self.pending_space = true;
+                self.render(children, style);
+                self.pending_space = true;
             }
             "details" => {
                 self.flush();

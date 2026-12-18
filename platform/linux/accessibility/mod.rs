@@ -7,6 +7,7 @@
 //! this adapter, including to clients that never invoke an action.
 mod document;
 mod native;
+mod reading;
 
 pub use document::{Command, DocumentAccess, Frame, Navigation, Presented};
 pub use native::{Bridge, Demand, Dispatch, NativeEvent, WindowRect};

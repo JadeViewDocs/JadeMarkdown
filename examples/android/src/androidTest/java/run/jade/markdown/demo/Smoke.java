@@ -14,10 +14,13 @@ import android.os.Bundle;
 import android.os.SystemClock;
 import android.os.ParcelFileDescriptor;
 import android.util.Log;
+import android.view.Choreographer;
 import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityNodeProvider;
 import android.view.accessibility.AccessibilityWindowInfo;
 import java.lang.reflect.Field;
 import java.io.File;
@@ -65,6 +68,7 @@ public final class Smoke extends Instrumentation {
             verifyInput();
             verifyResizeAndResume();
             verifyBackground();
+            verifyColdAccessibility();
             check(error == null, error);
             result.putString("jade", "PASS");
             finish(Activity.RESULT_OK, result);
@@ -380,6 +384,94 @@ public final class Smoke extends Instrumentation {
                 + " retainedBitmap=" + b.bitmapBytes);
         check(a.idle && b.idle && a.callbacks == b.callbacks && a.paints == b.paints
                 && a.presented == b.presented, "Unexpected idle activity: " + phase);
+    }
+
+    private void verifyColdAccessibility() throws Exception {
+        android.app.UiAutomation ui = getUiAutomation();
+        AtomicReference<AccessibilityNodeInfo> tree = new AtomicReference<>();
+        AtomicReference<String> firstQuery = new AtomicReference<>();
+        runOnMainSync(() -> {
+            reader = new JadeMarkdownView(activity);
+            activity.setContentView(reader);
+        });
+        await("new reader Surface", () -> onUi(() -> reader.getHolder().getSurface().isValid()));
+        ui.setOnAccessibilityEventListener(event -> {
+            if (event.getEventType() == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+                    && (event.getContentChangeTypes() & AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE) != 0
+                    && "android.widget.ScrollView".equals(String.valueOf(event.getClassName()))) {
+                AccessibilityNodeInfo source = event.getSource();
+                if (source != null && source.getChildCount() > 0) tree.set(source);
+            }
+        });
+        try {
+            StringBuilder document = new StringBuilder("# Readable heading\n\n"
+                    + "| [Cell link](https://example.invalid/table) | Other |\n"
+                    + "| --- | --- |\n| Left | Right |\n\n");
+            for (int i = 0; i < 120; i++) document.append("Readable paragraph ").append(i).append(".\n\n");
+            runOnMainSync(() -> {
+                reader.setMarkdown(document.toString());
+                // Queued just after FramePump's callback in the same VSYNC phase: the worker's
+                // completion cannot run on the UI thread yet and the first frame has no client.
+                Choreographer.getInstance().postFrameCallback(time -> {
+                    FrameStats v = reader.frameStats();
+                    AccessibilityNodeProvider provider = reader.getAccessibilityNodeProvider();
+                    AccessibilityNodeInfo host = provider == null ? null
+                            : provider.createAccessibilityNodeInfo(AccessibilityNodeProvider.HOST_VIEW_ID);
+                    boolean cold = v.callbacks == 1 && v.presented == 0 && host != null
+                            && host.getChildCount() == 0;
+                    firstQuery.set(!cold ? "Expected a cold query while the renderer is in flight"
+                            : host.isFocusable() || host.isClickable()
+                                    || (host.getActions() & AccessibilityNodeInfo.ACTION_CLICK) != 0
+                            ? "The empty drawing Surface is not an actionable control" : "ok");
+                });
+            });
+            await("first accessibility search", () -> firstQuery.get() != null);
+            check("ok".equals(firstQuery.get()), firstQuery.get());
+            await("subtree notification without another user interaction", () -> tree.get() != null);
+            check(stats().presented == 1, "A late accessibility request should not repaint the first frame");
+            AccessibilityNodeInfo heading = tree.get().getChild(0);
+            check(heading != null && heading.isHeading() && "Readable heading".equals(String.valueOf(heading.getText()))
+                    && heading.isVisibleToUser() && heading.isImportantForAccessibility(),
+                    "Android accessibility did not see the actual heading");
+            check(heading.performAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS),
+                    "Could not focus the visible heading through the Android accessibility API");
+            AccessibilityNodeInfo focused = ui.findFocus(AccessibilityNodeInfo.FOCUS_ACCESSIBILITY);
+            check(heading.equals(focused), "Android accessibility focus did not reach the heading");
+            Log.i(TAG, "PASS initial accessibility lookup during the first frame, subtree event and heading focus");
+
+            AccessibilityNodeInfo viewport = tree.get();
+            AccessibilityNodeInfo table = viewport.getChild(1);
+            AccessibilityNodeInfo cell = table == null ? null : table.getChild(0);
+            AccessibilityNodeInfo link = cell == null ? null : cell.getChild(0);
+            AccessibilityNodeInfo.CollectionInfo collection = table == null ? null : table.getCollectionInfo();
+            AccessibilityNodeInfo.CollectionItemInfo item = cell == null ? null : cell.getCollectionItemInfo();
+            check(collection != null && collection.getRowCount() == 2 && collection.getColumnCount() == 2
+                    && item != null && item.getRowIndex() == 0 && item.getColumnIndex() == 0 && item.isHeading()
+                    && !cell.isFocusable() && link != null && link.isClickable()
+                    && "Cell link".equals(String.valueOf(link.getText())),
+                    "A link-only table header must keep its collection and cell parent without duplicating speech");
+            verifySemanticScroll(ui, viewport, AccessibilityNodeInfo.ACTION_SCROLL_FORWARD, 1);
+            check(viewport.refresh() && !heading.equals(viewport.getChild(0)),
+                    "Forward event did not publish the scrolled document");
+            verifySemanticScroll(ui, viewport, AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD, -1);
+            check(viewport.refresh() && heading.equals(viewport.getChild(0)),
+                    "Backward event did not return to the first heading");
+            Log.i(TAG, "PASS Android scroll actions, signed renderer displacement and updated accessible viewport");
+        } finally {
+            ui.setOnAccessibilityEventListener(null);
+        }
+    }
+
+    private void verifySemanticScroll(android.app.UiAutomation ui, AccessibilityNodeInfo viewport,
+                                      int action, int sign) throws Exception {
+        check(viewport.isScrollable(), "Reader is not exposed as a scrollable viewport");
+        AccessibilityEvent event = ui.executeAndWaitForEvent(
+                () -> check(viewport.performAction(action), "Accessibility scroll action did not queue"),
+                e -> e.getEventType() == AccessibilityEvent.TYPE_VIEW_SCROLLED && viewport.equals(e.getSource()),
+                5000);
+        check(event.isScrollable() && event.getScrollDeltaY() * sign > 0 && event.getScrollDeltaX() == 0,
+                "Scroll event did not carry the actual signed vertical displacement");
+        event.recycle();
     }
 
     private Bitmap screenshot(String name) throws Exception {

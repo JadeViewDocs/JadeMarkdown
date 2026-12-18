@@ -1,15 +1,16 @@
 //! Bounded, source-addressed reader semantics. System accessibility adapters
 //! own focus, document generations, screen transforms, and platform actions.
 pub(crate) mod linear;
+#[cfg(any(windows, all(target_os = "linux", feature = "linux-accessibility"), test))]
+pub(crate) mod logical_text;
 pub(crate) mod source;
 
+// Keep the earlier integration paths available without compiling the adapters twice.
 #[cfg(target_os = "windows")]
-#[path = "../platform/windows/accessibility/mod.rs"]
-pub mod windows;
+pub use crate::platform::windows::accessibility as windows;
 
 #[cfg(all(target_os = "linux", feature = "linux-accessibility"))]
-#[path = "../platform/linux/accessibility/mod.rs"]
-pub mod linux;
+pub use crate::platform::linux::accessibility as linux;
 
 /// Maximum nodes returned by one layout window, including its nearby margin.
 pub const ACCESSIBILITY_MAX_NODES: usize = 128;

@@ -80,7 +80,8 @@ public:
             readyTarget_ = raw.flags & JmA11yHasFocusTarget
                 ? std::optional<JmA11yKey>(raw.requestedFocus) : std::nullopt;
         }
-        // Keep an acknowledgement across ordinary redraws until Take consumes it.
+        // Preserve actual scroll/focus completions across ordinary redraws until Take consumes them.
+        scrolled_ |= (raw.flags & JmA11yScrolled) != 0;
         dirty_ = true;
         return true;
     }
@@ -120,7 +121,7 @@ public:
             !std::equal(current_.begin(), current_.end(), sent_.begin(), [](const Row& a, const Row& b) {
                 return SameSemantics(a, b);
             });
-        if (!changed && !readySequence_ && SameOptional(before_, sentBefore_) &&
+        if (!changed && !readySequence_ && !scrolled_ && SameOptional(before_, sentBefore_) &&
             SameOptional(after_, sentAfter_) &&
             std::equal(current_.begin(), current_.end(), sent_.begin(),
                 [](const Row& a, const Row& b) { return a.rect == b.rect; })) { return std::nullopt; }
@@ -152,6 +153,10 @@ public:
         out += ']';
         AppendKey(out, "before", before_);
         AppendKey(out, "after", after_);
+        if (scrolled_) {
+            out += ",\"scrolled\":true";
+            scrolled_ = false;
+        }
         if (readySequence_) {
             out += ",\"focusSequence\":\"" + std::to_string(readySequence_) + '"';
             if (readyTarget_ && std::any_of(current_.begin(), current_.end(), [&](const Row& row) {
@@ -266,9 +271,10 @@ private:
         readyTarget_.reset();
         reset_ = true;
         dirty_ = true;
+        scrolled_ = false;
     }
     uint64_t document_ = 0, lease_ = 0;
-    bool dirty_ = false, reset_ = false;
+    bool dirty_ = false, reset_ = false, scrolled_ = false;
     std::vector<Row> current_, sent_;
     std::optional<JmA11yKey> before_, after_, sentBefore_, sentAfter_, readyTarget_;
     uint64_t pendingSequence_ = 0, readySequence_ = 0;

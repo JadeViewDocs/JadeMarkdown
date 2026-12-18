@@ -1,0 +1,5 @@
+"Checked" = "已勾选";
+"Unchecked" = "未勾选";
+"Document block %llu" = "文档第 %llu 块";
+"Empty cell" = "空单元格";
+"Row %u, column %u" = "第 %u 行，第 %u 列";

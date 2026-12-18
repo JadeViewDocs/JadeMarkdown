@@ -128,7 +128,7 @@ impl Page {
     }
 
     #[cfg(feature = "linux-accessibility")]
-    pub fn document(&self) -> &ReaderDocument {
+    pub fn document(&self) -> &Arc<ReaderDocument> {
         &self.source
     }
 

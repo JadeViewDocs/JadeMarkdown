@@ -1,5 +1,5 @@
 //! Width-independent table cells, shared by live and full layouts.
-use super::{Document, Face, ParseOptions, SharedBlock};
+use super::{Block, Document, Face, ParseOptions, SharedBlock};
 use pulldown_cmark::{Alignment, Event, Tag, TagEnd};
 use std::{
     collections::HashMap,
@@ -27,8 +27,24 @@ impl TableCell {
         }
     }
 
+    pub(super) fn from_html(block: Block, header: bool) -> Arc<Self> {
+        Arc::new(Self {
+            source: Box::default(),
+            header,
+            parsed: OnceLock::from(Self::style_block(block, header)),
+        })
+    }
+
+    pub(crate) fn header(&self) -> bool {
+        self.header
+    }
+
     pub(crate) fn source_len(&self) -> usize {
-        self.source.len()
+        if self.source.is_empty() {
+            self.parsed.get().map_or(0, |block| block.display_text().len())
+        } else {
+            self.source.len()
+        }
     }
 
     pub(crate) fn block(&self, options: ParseOptions) -> &SharedBlock {
@@ -41,12 +57,16 @@ impl TableCell {
     }
 
     fn parse_block(&self, options: ParseOptions) -> SharedBlock {
-        let mut block = Document::parse_with_options(&self.source, options)
+        let block = Document::parse_with_options(&self.source, options)
             .blocks
             .into_iter()
             .next()
             .unwrap_or_default();
-        if self.header {
+        Self::style_block(block, self.header)
+    }
+
+    fn style_block(mut block: Block, header: bool) -> SharedBlock {
+        if header {
             for run in &mut block.runs {
                 run.face = Face { bold: true, ..run.face };
             }

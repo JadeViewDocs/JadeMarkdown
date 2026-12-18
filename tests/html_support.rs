@@ -58,24 +58,30 @@ fn html_preview_translates_whitelist_and_drops_unsafe_content() {
         ".ignored",
         "color: red",
     ] {
-        assert!(layout.find(dropped).is_empty(), "should be dropped: {dropped}");
+        assert!(
+            layout.find(dropped).is_empty(),
+            "should be dropped: {dropped}"
+        );
     }
 
     let link_point = center_of(&layout, "HTML 链接");
-    assert_eq!(
-        layout.link_at(link_point),
-        Some("https://example.com")
-    );
+    assert_eq!(layout.link_at(link_point), Some("https://example.com"));
     let first_line = center_of(&layout, "第一行");
     let second_line = center_of(&layout, "第二行用");
     assert!(second_line[1] > first_line[1], "<br> should break the line");
 
     let centered = center_of(&layout, "居中容器");
-    assert!((centered[0] - 300.0).abs() < 12.0, "center alignment: {centered:?}");
+    assert!(
+        (centered[0] - 300.0).abs() < 12.0,
+        "center alignment: {centered:?}"
+    );
     let right = center_of(&layout, "右对齐段落");
     let right_hits = layout.find("右对齐段落");
     let right_rect = layout.match_rects(&right_hits[0])[0];
-    assert!((right_rect.right - 572.0).abs() < 8.0, "right alignment: {right_rect:?}{right:?}");
+    assert!(
+        (right_rect.right - 572.0).abs() < 8.0,
+        "right alignment: {right_rect:?}{right:?}"
+    );
     let details_centered = center_of(&layout, "折叠区域内的居中段落");
     assert!((details_centered[0] - 300.0).abs() < 12.0);
 }
@@ -90,16 +96,19 @@ fn html_preview_code_and_picture_render() {
         .iter()
         .find(|block| block.language == Some("rust"))
         .expect("missing HTML pre code block");
-    assert_eq!(
-        rust.text,
-        "fn main() {\n    println!(\"hello html\");\n}"
-    );
+    assert_eq!(rust.text, "fn main() {\n    println!(\"hello html\");\n}");
 
     let images = pictures(&layout);
     assert_eq!(images.len(), 1, "HTML img should be the only picture");
     let bounds = images[0].bounds;
-    assert!((bounds.width() - 120.0).abs() < 0.5, "width attribute: {bounds:?}");
-    assert!((bounds.center_x() - 300.0).abs() < 1.0, "centered picture: {bounds:?}");
+    assert!(
+        (bounds.width() - 120.0).abs() < 0.5,
+        "width attribute: {bounds:?}"
+    );
+    assert!(
+        (bounds.center_x() - 300.0).abs() < 1.0,
+        "centered picture: {bounds:?}"
+    );
 }
 
 #[test]
@@ -150,4 +159,66 @@ fn inline_html_image_uses_custom_loader() {
     let images = pictures(&layout);
     assert_eq!(images.len(), 1);
     assert_eq!(images[0].image.dimensions(), (10, 8).into());
+}
+
+#[test]
+fn embedded_html_projects_to_native_reader_semantics() {
+    use jade_markdown::AccessibilityRole as Role;
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let document = ReaderDocument::parse(
+        r#"<h2>HTML heading</h2>
+
+<p>Read <a href="https://example.com/">HTML link</a>.</p>
+
+<blockquote><p>HTML quote.</p></blockquote>
+
+<ol><li>HTML step one</li><li>HTML step two</li></ol>
+
+<pre><code class="language-rust">fn html_body() {}</code></pre>
+
+<img src="media/alpha.png" alt="HTML image">
+
+<script>ignoredSecret()</script>"#,
+    );
+    let mut theme = Theme::light();
+    theme.code_toolbar_enabled = true;
+    theme.code_title.enabled = true;
+    theme.code_copy.enabled = true;
+    let layout = Renderer::default().layout_reader(&document, Some(&root), 620.0, &theme);
+    let reading = layout.accessibility_reading_window(&document, 0, 0.0..layout.size()[1], None);
+    let entries: Vec<_> = reading.iter().map(|entry| &entry.node).collect();
+    let marks = [
+        ("HTML heading", Role::Heading { level: 2 }),
+        ("HTML link", Role::Link),
+        ("HTML quote.", Role::BlockQuote { depth: 1 }),
+        (
+            "HTML step two",
+            Role::ListItem {
+                depth: 1,
+                ordinal: Some(2),
+            },
+        ),
+        ("HTML image", Role::Image),
+    ];
+    let positions: Vec<_> = marks
+        .into_iter()
+        .map(|(text, role)| {
+            entries
+                .iter()
+                .position(|node| node.label.trim() == text && node.role == role)
+                .unwrap_or_else(|| {
+                    panic!("missing native semantic node for {text}: {role:?}; roles={entries:?}")
+                })
+        })
+        .collect();
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(entries
+        .iter()
+        .any(|n| n.role == Role::CodeTitle && n.label == "Rust"));
+    assert!(entries.iter().any(|n| n.role == Role::CodeCopy));
+    assert!(entries
+        .iter()
+        .any(|n| n.role == Role::CodeBlock && n.label.contains("fn html_body()")));
+    assert!(entries.iter().all(|n| !n.label.contains("ignoredSecret")));
 }

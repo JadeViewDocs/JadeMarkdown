@@ -8,13 +8,19 @@
 #include <unistd.h>
 #include <cerrno>
 #include <new>
+#include <map>
+#include <mutex>
 
 namespace {
 constexpr int32_t kInvalid = -1;
 constexpr int32_t kFenceNotReady = -2;
 constexpr int32_t kStaleBuffer = -3;
 
+std::mutex gWindowsLock;
+std::map<uint64_t, OHNativeWindow*> gWindows;
+
 struct Surface {
+    bool borrowed = false;
     OHNativeWindow* window = nullptr;
     OHNativeWindowBuffer* active = nullptr;
     OH_NativeBuffer* mapped = nullptr; // borrowed from active; map/unmap only
@@ -48,7 +54,10 @@ struct Surface {
     ~Surface()
     {
         if (active != nullptr) { Finish(false); }
-        if (window != nullptr) { OH_NativeWindow_DestroyNativeWindow(window); }
+        if (window != nullptr) {
+            if (borrowed) { OH_NativeWindow_NativeObjectUnreference(window); }
+            else { OH_NativeWindow_DestroyNativeWindow(window); }
+        }
     }
 };
 
@@ -65,12 +74,28 @@ bool WaitAndCloseFence(int fence)
 }
 }
 
+extern "C" void jm_oh_xcomponent_surface(uint64_t id, void* raw)
+{
+    if (!id) { return; }
+    std::lock_guard lock(gWindowsLock);
+    if (raw) { gWindows[id] = static_cast<OHNativeWindow*>(raw); }
+    else { gWindows.erase(id); }
+}
+
 extern "C" void* jm_oh_surface_open(uint64_t surfaceId)
 {
     if (!surfaceId) { return nullptr; }
     auto* target = new (std::nothrow) Surface;
     if (!target) { return nullptr; }
-    auto result = OH_NativeWindow_CreateNativeWindowFromSurfaceId(surfaceId, &target->window);
+    {
+        std::lock_guard lock(gWindowsLock);
+        if (auto found = gWindows.find(surfaceId); found != gWindows.end() &&
+            OH_NativeWindow_NativeObjectReference(found->second) == 0) {
+            target->borrowed = true;
+            target->window = found->second;
+        }
+    }
+    auto result = target->borrowed ? 0 : OH_NativeWindow_CreateNativeWindowFromSurfaceId(surfaceId, &target->window);
     if (result == 0 && target->window) {
         result = OH_NativeWindow_NativeWindowHandleOpt(target->window, SET_FORMAT,
             static_cast<int32_t>(NATIVEBUFFER_PIXEL_FMT_RGBA_8888));

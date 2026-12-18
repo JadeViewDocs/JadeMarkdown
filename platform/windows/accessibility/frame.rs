@@ -2,7 +2,7 @@
 use super::{measured_text::WindowsText, State, TreeUpdate};
 use accesskit::Rect;
 use crate::{skia::Font, AccessibilityId, AccessibilityRole, Layout, ReaderDocument, TextPosition, Theme};
-use std::ops::Range;
+use std::{collections::HashSet, ops::Range};
 
 /// Map logical layout coordinates to physical pixels in the HWND's client area.
 /// AccessKit adds the current screen position when a system client queries a node.
@@ -14,6 +14,11 @@ pub struct Projection {
     pub factor: f32,
     pub scroll_max: f32,
 }
+
+// One additional viewport and a small admission cap are enough to cross
+// a page boundary without projecting the whole document. The shared text
+// geometry scan still enforces its total cluster/run budget.
+const FOLLOWING_NODES: usize = 48;
 
 impl Projection {
     fn visible_y(self) -> Range<f32> {
@@ -30,14 +35,20 @@ impl Projection {
         )
     }
 
-    pub(super) fn bounds(self, b: [f32; 4]) -> Option<Rect> {
-        let viewport = self.viewport();
+    pub(super) fn text_bounds(self, b: [f32; 4]) -> Option<Rect> {
         let x = |v: f32| f64::from((v - self.offset[0]) * self.factor + self.origin[0]);
         let y = |v: f32| f64::from((v - self.offset[1]) * self.factor + self.origin[1]);
-        let (x0, y0) = (x(b[0]).max(viewport.x0), y(b[1]).max(viewport.y0));
-        let (x1, y1) = (x(b[2]).min(viewport.x1), y(b[3]).min(viewport.y1));
-        (b.iter().all(|v| v.is_finite()) && x0 < x1 && y0 < y1)
+        let (x0, y0, x1, y1) = (x(b[0]), y(b[1]), x(b[2]), y(b[3]));
+        ([x0, y0, x1, y1].into_iter().all(f64::is_finite) && x0 < x1 && y0 < y1)
             .then(|| Rect::new(x0, y0, x1, y1))
+    }
+
+    pub(super) fn bounds(self, b: [f32; 4]) -> Option<Rect> {
+        let view = self.viewport();
+        let raw = self.text_bounds(b)?;
+        let (x0, y0) = (raw.x0.max(view.x0), raw.y0.max(view.y0));
+        let (x1, y1) = (raw.x1.min(view.x1), raw.y1.min(view.y1));
+        (x0 < x1 && y0 < y1).then(|| Rect::new(x0, y0, x1, y1))
     }
 }
 
@@ -124,13 +135,41 @@ impl State {
         });
         let [x, y] = projection.offset;
         let [width, height] = projection.extent;
+        let bottom = y + height;
+        let limit = if view.first_block == 0 && projection.scroll_max > 0.0 {
+            (bottom + height).min(view.layout.content_bottom())
+        } else {
+            bottom
+        };
+        if limit > bottom {
+            let mut ids: HashSet<_> = items.iter().map(|item| item.id).collect();
+            let following = view.layout.accessibility_window(
+                view.document, view.first_block, bottom..limit,
+            );
+            items.extend(following.into_iter().filter(|item| {
+                // Toolbars are never invented outside the physical viewport;
+                // only source text is admitted to the continuation.
+                matches!(item.role, AccessibilityRole::Paragraph | AccessibilityRole::Heading { .. }
+                    | AccessibilityRole::ListItem { .. } | AccessibilityRole::Task { .. }
+                    | AccessibilityRole::BlockQuote { .. } | AccessibilityRole::CodeBlock
+                    | AccessibilityRole::Table { .. } | AccessibilityRole::TableCell { .. })
+                    && ids.insert(item.id)
+            }).take(FOLLOWING_NODES));
+            items.sort_unstable_by_key(|item| view.document.accessibility_order(item.id));
+        }
         let runs = view.layout.accessibility_text_geometry(
-            view.document, view.first_block, &items, [x, y, x + width, y + height],
+            view.document, view.first_block, &items, [x, y, x + width, limit.max(bottom)],
         );
-        self.project_snapshot(
+        let update = self.project_snapshot(
             document_revision, title, projection, items,
             WindowsText { runs, selection, selectable: view.theme.selection.enabled },
             view.document,
-        )
+        );
+        // A temporary slice may have local, not document, scroll coordinates.
+        // Do not turn a native reveal into a jump to an unrelated document offset.
+        self.text_scroll = (view.first_block == 0
+            && projection.scroll_max.is_finite() && projection.scroll_max > 0.0)
+            .then_some(projection);
+        update
     }
 }

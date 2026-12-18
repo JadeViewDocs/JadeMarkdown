@@ -38,13 +38,15 @@ final class RenderWorker {
         final float density, textScale, delta;
         final boolean dark, toolbar;
         final long semantics;
+        final boolean reportScroll;
         final long epoch;
         final Drag drag;
         final FontProfile fonts;
         final int pressedCopy;
 
         Frame(Source source, int width, int height, float density, float textScale, float delta,
-              boolean dark, boolean toolbar, long epoch, Drag drag, FontProfile fonts, long semantics, int pressedCopy) {
+              boolean dark, boolean toolbar, long epoch, Drag drag, FontProfile fonts, long semantics,
+              boolean reportScroll, int pressedCopy) {
             this.source = source;
             this.width = width;
             this.height = height;
@@ -57,6 +59,7 @@ final class RenderWorker {
             this.drag = drag;
             this.fonts = fonts;
             this.semantics = semantics;
+            this.reportScroll = reportScroll;
             this.pressedCopy = pressedCopy;
         }
     }
@@ -69,7 +72,8 @@ final class RenderWorker {
 
     interface Client {
         void frameFinished(RenderWorker worker, long epoch, int directions,
-                           SelectionChrome.Frame handles, String semantics, float[] copy, String failure);
+                           SelectionChrome.Frame handles, String semantics, int scrollDelta,
+                           float[] copy, String failure);
         void hitFinished(RenderWorker worker, long epoch, String action, String failure);
         void fontsFinished(RenderWorker worker, FontProfile profile, String error);
     }
@@ -89,6 +93,7 @@ final class RenderWorker {
     private static final int HAS_SELECTION = 4;
     private final float[] selection = new float[4];
     private final float[] copyTargets = new float[1 + CodeCopyTouch.MAX_TARGETS * CodeCopyTouch.FIELDS];
+    private final int[] scrollDelta = new int[1];
     private Bitmap bitmap;
     private SelectionChrome.Frame selectionFrame;
     private Source opened;
@@ -131,11 +136,12 @@ final class RenderWorker {
                 }
             }
             final String resultSnapshot = snapshot, failure = error;
+            final int appliedScroll = request.reportScroll && snapshot != null ? scrollDelta[0] : 0;
             int fields = result < 0 ? 0 : (int)copyTargets[0];
             final float[] copy = fields > 0 && fields < copyTargets.length
                     ? java.util.Arrays.copyOfRange(copyTargets, 1, 1 + fields) : null;
             main.post(() -> client.frameFinished(this, request.epoch, result, handles,
-                    semanticDemand.accepts(request.semantics) ? resultSnapshot : null, copy, failure));
+                    semanticDemand.accepts(request.semantics) ? resultSnapshot : null, appliedScroll, copy, failure));
         });
     }
 
@@ -156,9 +162,11 @@ final class RenderWorker {
         }
         paints++;
         Drag drag = r.drag;
+        scrollDelta[0] = 0;
         int directions = NativeBridge.paint(bitmap, r.density, r.textScale, r.delta, r.dark, r.toolbar,
                 drag == null ? 0 : drag.serial, drag != null && drag.start,
-                drag == null ? 0 : drag.x, drag == null ? 0 : drag.y, selection, r.pressedCopy, copyTargets);
+                drag == null ? 0 : drag.x, drag == null ? 0 : drag.y, selection, r.pressedCopy, copyTargets,
+                r.reportScroll && semanticDemand.accepts(r.semantics) ? scrollDelta : null);
         if (r.epoch != epoch) return -1;
         // lockCanvas serializes the blit with surface replacement. Never hold this lock
         // while parsing, shaping text, allocating the bitmap or waiting for another thread.
@@ -248,11 +256,11 @@ final class RenderWorker {
         });
     }
 
-    void postSemanticReveal(long id, long token, long block, long part, boolean forward, SelectionDone done) {
+    void postSemanticReveal(long id, long token, long block, long part, long fragment, boolean forward, SelectionDone done) {
         worker.post(() -> {
             String target = null, failure = null;
             try {
-                if (epoch == id && semanticDemand.accepts(token)) target = NativeBridge.accessibilityReveal(block, part, forward);
+                if (epoch == id && semanticDemand.accepts(token)) target = NativeBridge.accessibilityReveal(block, part, fragment, forward);
             } catch (RuntimeException | LinkageError | OutOfMemoryError ex) {
                 failure = ex.toString();
             }
@@ -264,12 +272,12 @@ final class RenderWorker {
         });
     }
 
-    void postSemanticSelection(long id, long token, long block, long part, int start, int end, SelectionDone done) {
+    void postSemanticSelection(long id, long token, long block, long part, long fragment, int start, int end, SelectionDone done) {
         worker.post(() -> {
             int code = 0;
             String failure = null;
             try {
-                if (epoch == id && semanticDemand.accepts(token)) code = NativeBridge.accessibilitySetSelection(block, part, start, end);
+                if (epoch == id && semanticDemand.accepts(token)) code = NativeBridge.accessibilitySetSelection(block, part, fragment, start, end);
             } catch (RuntimeException | LinkageError | OutOfMemoryError ex) {
                 failure = ex.toString();
             }

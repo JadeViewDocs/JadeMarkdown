@@ -70,48 +70,68 @@ export class HarmonyReaderInput {
 
   mouse(event: MouseEvent, focusDocument: () => void): void {
     // ArkUI x/y are already local to the XComponent in vp, including floating windows.
-    if (event.action === MouseAction.Press && event.button === MouseButton.Left) {
+    const left = event.button === MouseButton.Left;
+    const action = event.action === MouseAction.Move ? 0 :
+      left && event.action === MouseAction.Press ? 1 :
+      left && event.action === MouseAction.Release ? 2 : -1;
+    this.mouseSample(action, event.x, event.y, event.timestamp, focusDocument,
+      event.pressedButtons?.includes(MouseButton.Left));
+  }
+
+  nativeMouse(raw: string, focusDocument: () => void): void {
+    try {
+      const values = JSON.parse(raw) as number[];
+      if (values.length !== 4) { return; }
+      if (values[0] === 3) { this.cancelMouse(); }
+      else if (values[0] === 4) { this.hover(false); }
+      else { this.mouseSample(values[0], values[1], values[2], values[3], focusDocument); }
+    } catch (_error) { /* Ignore an incomplete platform sample. */ }
+  }
+
+  private mouseSample(action: number, x: number, y: number, timestamp: number,
+    focusDocument: () => void, pressedLeft?: boolean): void {
+    if (action === 1) {
       focusDocument();
       this.mouseDown = true;
       this.mouseLeftSurface = false;
-      this.mousePressX = event.x;
-      this.mousePressY = event.y;
-      this.mousePressTime = event.timestamp;
+      this.mousePressX = x;
+      this.mousePressY = y;
+      this.mousePressTime = timestamp;
       this.mouseMoved = false;
-      this.pointer(1, event.x, event.y);
-    } else if (event.action === MouseAction.Release && event.button === MouseButton.Left) {
-      const duration = event.timestamp - this.mousePressTime;
+      this.pointer(1, x, y);
+    } else if (action === 2) {
+      const duration = timestamp - this.mousePressTime;
       const click = this.mouseDown && !this.mouseMoved && duration >= 0 && duration <= 400000000 &&
-        this.nearMousePoint(event.x, event.y, this.mousePressX, this.mousePressY);
+        this.nearMousePoint(x, y, this.mousePressX, this.mousePressY);
       this.mouseDown = false;
       this.mouseLeftSurface = false;
-      this.pointer(2, event.x, event.y);
+      this.pointer(2, x, y);
       // ArkUI event timestamps use nanoseconds; use viewport units for travel.
-      const interval = event.timestamp - this.lastClickTime;
+      const interval = timestamp - this.lastClickTime;
       if (click && this.lastClickTime >= 0 && interval > 0 && interval <= 500000000 &&
-        this.nearMousePoint(event.x, event.y, this.lastClickX, this.lastClickY)) {
+        this.nearMousePoint(x, y, this.lastClickX, this.lastClickY)) {
         this.lastClickTime = -1;
-        this.pointer(14, event.x, event.y);
+        this.pointer(14, x, y);
       } else {
-        this.lastClickTime = click ? event.timestamp : -1;
-        this.lastClickX = event.x;
-        this.lastClickY = event.y;
+        this.lastClickTime = click ? timestamp : -1;
+        this.lastClickX = x;
+        this.lastClickY = y;
       }
-    } else if (event.action === MouseAction.Move) {
+    } else if (action === 0) {
       // Wheel-adjacent moves can omit Left. Recover a missed release only
       // after leaving the reader, not during a drag inside the document.
-      if (this.mouseDown && this.mouseLeftSurface && event.x >= 0 && event.x < this.areaW &&
-        event.y >= 0 && event.y < this.areaH) {
-        if (event.pressedButtons && !event.pressedButtons.includes(MouseButton.Left)) {
+      if (this.mouseDown && this.mouseLeftSurface && x >= 0 && x < this.areaW &&
+        y >= 0 && y < this.areaH) {
+        if (pressedLeft === false) {
           this.cancelMouse();
         } else {
           this.mouseLeftSurface = false;
         }
       }
-      if (this.mouseDown && !this.nearMousePoint(event.x, event.y, this.mousePressX, this.mousePressY)) {
+      if (this.mouseDown && !this.nearMousePoint(x, y, this.mousePressX, this.mousePressY)) {
         this.mouseMoved = true;
       }
-      this.pointer(0, event.x, event.y);
+      this.pointer(0, x, y);
     }
   }
 

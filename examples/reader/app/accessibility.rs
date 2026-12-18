@@ -33,6 +33,12 @@ impl Reader {
             }
             Effect::Page(by) => self.scroll_page(by),
             Effect::ScrollTo(y) => self.request_scroll(y),
+            Effect::RevealSource(anchor, top) => {
+                if let Some(y) = self.index_layout().and_then(|layout| layout.measured_viewport_offset(anchor)) {
+                    let inset = if top { 0.0 } else { (self.viewport()[1] - self.theme.body.size).max(0.0) };
+                    self.request_scroll(y - inset);
+                }
+            }
             Effect::Execute(id, action) => {
                 if action == AccessibilityAction::Copy
                     && !self.accessibility_view().is_some_and(|view| view.can_copy(id))
@@ -60,6 +66,7 @@ impl Reader {
             return None;
         }
         let mut state = std::mem::take(&mut self.accessibility);
+        state.bind_document_source(self.revision.document, self.document().clone(), &self.theme);
         let update = (|| {
             let view = self.accessibility_view()?;
             let title = self.file.as_deref().and_then(std::path::Path::file_name)

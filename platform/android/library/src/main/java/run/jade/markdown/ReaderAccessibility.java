@@ -18,8 +18,10 @@ import java.util.Map;
 /** UI-thread adapter for the renderer's bounded semantic viewport. */
 final class ReaderAccessibility extends AccessibilityNodeProvider {
     static final int NONE = Integer.MIN_VALUE;
-    static final int LIMIT = 128;
-    enum Role { TEXT, HEADING, LINK, IMAGE, LIST_ITEM, TABLE, TABLE_CELL, CODE, CODE_TITLE, COPY, TASK, QUOTE }
+    // Up to 128 shared reader stops plus at most one non-speaking cell owner per stop.
+    static final int LIMIT = 256;
+    private static final String SCROLL_CLASS = "android.widget.ScrollView";
+    enum Role { TEXT, HEADING, LINK, IMAGE, LIST_ITEM, TABLE, TABLE_CELL, TABLE_CELL_GROUP, CODE, CODE_TITLE, COPY, TASK, QUOTE }
 
     static final class Node {
         final int id, parent;
@@ -29,6 +31,8 @@ final class ReaderAccessibility extends AccessibilityNodeProvider {
         final boolean checked, actionable, movable;
         final String listOrdinal;
         final int listPosition, listSize, listDepth, quoteDepth;
+        final int tableRows, tableColumns, cellRow, cellColumn;
+        final boolean cellHeader;
 
         Node(int id, int parent, Role role, String text, Rect bounds, boolean checked,
                 boolean actionable, boolean movable, String listOrdinal, int listPosition,
@@ -42,12 +46,20 @@ final class ReaderAccessibility extends AccessibilityNodeProvider {
             this.actionable = actionable;
             this.movable = movable;
             this.listOrdinal = listOrdinal;
-            this.listPosition = listPosition;
-            this.listSize = listSize;
-            this.listDepth = listDepth;
+            boolean table = role == Role.TABLE, cell = isCell();
+            this.tableRows = table ? listPosition : 0;
+            this.tableColumns = table ? listSize : 0;
+            this.cellRow = cell ? listPosition : -1;
+            this.cellColumn = cell ? listSize : -1;
+            this.cellHeader = cell && listDepth != 0;
+            this.listPosition = table || cell ? 0 : listPosition;
+            this.listSize = table || cell ? 0 : listSize;
+            this.listDepth = table || cell ? 0 : listDepth;
             this.quoteDepth = quoteDepth;
         }
         boolean clickable() { return actionable; }
+        boolean isCell() { return role == Role.TABLE_CELL || role == Role.TABLE_CELL_GROUP; }
+        boolean isFocusTarget() { return role != Role.TABLE && role != Role.TABLE_CELL_GROUP; }
     }
 
     interface Host {
@@ -93,7 +105,9 @@ final class ReaderAccessibility extends AccessibilityNodeProvider {
         ready = true;
         Map<Integer, Node> next = new LinkedHashMap<>();
         for (Node node : snapshot) {
-            if (node.id <= 0 || node.text == null || node.text.isEmpty() || node.bounds.isEmpty()) continue;
+            if (node.id <= 0 || node.text == null || node.bounds.isEmpty()) continue;
+            if (node.text.isEmpty() && node.role != Role.TABLE
+                    && !node.isCell() && node.role != Role.TASK) continue;
             if (next.size() == LIMIT) break;
             next.putIfAbsent(node.id, node);
         }
@@ -113,6 +127,9 @@ final class ReaderAccessibility extends AccessibilityNodeProvider {
                         || !old.listOrdinal.equals(node.listOrdinal)
                         || old.listPosition != node.listPosition || old.listSize != node.listSize
                         || old.listDepth != node.listDepth || old.quoteDepth != node.quoteDepth
+                        || old.tableRows != node.tableRows || old.tableColumns != node.tableColumns
+                        || old.cellRow != node.cellRow || old.cellColumn != node.cellColumn
+                        || old.cellHeader != node.cellHeader
                         || old.checked != node.checked || old.actionable != node.actionable || old.movable != node.movable || !old.bounds.equals(node.bounds)
                         || !old.text.equals(node.text)) {
                     changed = true;
@@ -153,10 +170,28 @@ final class ReaderAccessibility extends AccessibilityNodeProvider {
             if (!ready) requestIfActive();
             AccessibilityNodeInfo info = AccessibilityNodeInfo.obtain(view);
             view.onInitializeAccessibilityNodeInfo(info);
+            // TalkBack identifies auto-scroll containers by role as well as the scroll flag.
+            info.setClassName(SCROLL_CLASS);
+            // The Surface hosts gestures, but only its semantic children are controls.
+            // In particular, do not let TalkBack land on an unlabeled clickable host while loading.
+            info.setClickable(false);
+            info.setFocusable(false);
+            if (Build.VERSION.SDK_INT >= 28) info.setScreenReaderFocusable(false);
+            info.removeAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK);
+            info.removeAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_FOCUS);
+            info.removeAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLEAR_FOCUS);
+            info.removeAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_ACCESSIBILITY_FOCUS);
+            info.removeAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLEAR_ACCESSIBILITY_FOCUS);
             addChildren(info, HOST_VIEW_ID);
             info.setScrollable(directions != 0);
-            if ((directions & 1) != 0) info.addAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD);
-            if ((directions & 2) != 0) info.addAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD);
+            if ((directions & 1) != 0) {
+                info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD);
+                info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP);
+            }
+            if ((directions & 2) != 0) {
+                info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD);
+                info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN);
+            }
             return info;
         }
         Node node = nodes.get(id);
@@ -169,7 +204,9 @@ final class ReaderAccessibility extends AccessibilityNodeProvider {
         info.setPackageName(view.getContext().getPackageName());
         info.setClassName(node.role == Role.COPY ? "android.widget.Button"
                 : node.role == Role.IMAGE ? "android.widget.ImageView"
-                : node.role == Role.TASK ? "android.widget.CheckBox" : "android.widget.TextView");
+                : node.role == Role.TASK ? "android.widget.CheckBox"
+                : node.role == Role.TABLE ? "android.widget.TableLayout"
+                : node.role == Role.TABLE_CELL_GROUP ? "android.view.ViewGroup" : "android.widget.TextView");
         if (node.role == Role.IMAGE) info.setContentDescription(node.text);
         else info.setText(node.text);
         semantics(info, node);
@@ -182,9 +219,10 @@ final class ReaderAccessibility extends AccessibilityNodeProvider {
             if (focused == id) info.setTextSelection(Math.min(base, cursor), Math.max(base, cursor));
         }
         info.setEnabled(view.isEnabled());
-        info.setFocusable(true);
+        info.setImportantForAccessibility(true);
+        info.setFocusable(node.isFocusTarget());
         info.setAccessibilityFocused(focused == id);
-        if (Build.VERSION.SDK_INT >= 28) info.setHeading(node.role == Role.HEADING);
+        if (Build.VERSION.SDK_INT >= 28) info.setHeading(node.role == Role.HEADING || node.cellHeader);
         if (node.role == Role.TASK) {
             info.setCheckable(true);
             info.setChecked(node.checked);
@@ -193,9 +231,14 @@ final class ReaderAccessibility extends AccessibilityNodeProvider {
             info.setClickable(true);
             info.addAction(AccessibilityNodeInfo.ACTION_CLICK);
         }
-        info.addAction(focused == id ? AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS
-                : AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS);
-        info.setBoundsInParent(node.bounds);
+        if (node.isFocusTarget()) {
+            info.addAction(focused == id ? AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS
+                    : AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS);
+        }
+        Rect inParent = new Rect(node.bounds);
+        Node parentNode = nodes.get(parent);
+        if (parentNode != null) inParent.offset(-parentNode.bounds.left, -parentNode.bounds.top);
+        info.setBoundsInParent(inParent);
         Rect screen = new Rect(node.bounds);
         int[] origin = new int[2];
         view.getLocationOnScreen(origin);
@@ -208,6 +251,13 @@ final class ReaderAccessibility extends AccessibilityNodeProvider {
     }
 
     private void semantics(AccessibilityNodeInfo info, Node node) {
+        if (node.role == Role.TABLE) {
+            info.setCollectionInfo(AccessibilityNodeInfo.CollectionInfo.obtain(
+                    node.tableRows, node.tableColumns, false));
+        } else if (node.isCell()) {
+            info.setCollectionItemInfo(AccessibilityNodeInfo.CollectionItemInfo.obtain(
+                    node.cellRow, 1, node.cellColumn, 1, node.cellHeader));
+        }
         Bundle extras = info.getExtras();
         // Match the role-description metadata used by Chromium. Do not add a
         // URLSpan: the one explicit Android ACTION_CLICK uses the host policy.
@@ -246,13 +296,19 @@ final class ReaderAccessibility extends AccessibilityNodeProvider {
     @Override public boolean performAction(int id, int action, Bundle arguments) {
         if (!active()) return false;
         if (id == HOST_VIEW_ID) {
-            if (action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) return (directions & 2) != 0 && host.scroll(true);
-            if (action == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD) return (directions & 1) != 0 && host.scroll(false);
-            return view.performAccessibilityAction(action, arguments);
+            if (action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+                    || action == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.getId()) {
+                return (directions & 2) != 0 && host.scroll(true);
+            }
+            if (action == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+                    || action == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.getId()) {
+                return (directions & 1) != 0 && host.scroll(false);
+            }
+            return false;
         }
         Node node = nodes.get(id);
         if (node == null) return false;
-        if (action == AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS && focused != id) {
+        if (node.isFocusTarget() && action == AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS && focused != id) {
             if (focused != NONE) event(focused, AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED);
             focused = id;
             cursor = base = 0;
@@ -372,7 +428,7 @@ final class ReaderAccessibility extends AccessibilityNodeProvider {
         int hit = NONE;
         if (action != MotionEvent.ACTION_HOVER_EXIT) {
             for (Node node : nodes.values()) {
-                if (node.bounds.contains((int)event.getX(), (int)event.getY())) {
+                if (node.isFocusTarget() && node.bounds.contains((int)event.getX(), (int)event.getY())) {
                     hit = node.id;
                     if (node.clickable()) break;
                 }
@@ -394,17 +450,33 @@ final class ReaderAccessibility extends AccessibilityNodeProvider {
     }
 
     private void event(int id, int type) {
+        event(id, type, 0);
+    }
+
+    void scrolled(int delta) {
+        event(HOST_VIEW_ID, AccessibilityEvent.TYPE_VIEW_SCROLLED, delta);
+    }
+
+    private void event(int id, int type, int scrollDelta) {
         if (!active()) return;
         ViewParent parent = view.getParent();
         if (parent == null) return;
         AccessibilityEvent event = AccessibilityEvent.obtain(type);
         event.setPackageName(view.getContext().getPackageName());
-        event.setClassName(view.getClass().getName());
+        event.setClassName(id == HOST_VIEW_ID ? SCROLL_CLASS : view.getClass().getName());
         event.setSource(view, id);
         Node node = nodes.get(id);
         if (node != null) event.getText().add(node.text);
         if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
             event.setContentChangeTypes(AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE);
+        } else if (type == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
+            // The bounded layout has no exact document-wide height or absolute offset.
+            event.setScrollable(true);
+            event.setEnabled(view.isEnabled());
+            if (Build.VERSION.SDK_INT >= 28) {
+                event.setScrollDeltaX(0);
+                event.setScrollDeltaY(scrollDelta);
+            }
         }
         parent.requestSendAccessibilityEvent(view, event);
     }

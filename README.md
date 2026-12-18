@@ -1,192 +1,113 @@
-# JadeMarkdown
+<p align="center">
+  <img src="docs/assets/jademarkdown-banner.svg" alt="JadeMarkdown 横幅：Windows、Linux、Android、HarmonyOS 和 Apple（macOS、iOS、iPadOS）的平台标识围绕 JadeMarkdown" width="100%">
+</p>
 
-JadeMarkdown 是一个通过 Rust API 使用的原生 Markdown 渲染器。它用 Skia 排版和绘制，专注小字号和中英混排的清晰度，不依赖浏览器、WebView 或 ImGui。
+<h1 align="center">JadeMarkdown</h1>
 
-## 示例阅读器（Windows）
+<p align="center"><strong>同一份 Markdown，换台设备也一样好读。</strong></p>
 
-`examples/reader` 是渲染器的 Windows 示例宿主，不是完整阅读器。
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-395aec" alt="MIT 许可证"></a>
+  <a href="docs/developer-sdk.md"><img src="https://img.shields.io/badge/SDK-开发者指南-b93663" alt="开发者 SDK 指南"></a>
+</p>
 
-Windows x64 精简发布默认使用 [Skia 精简构建](docs/skia-build.md)：先准备一次缓存，
-再执行 `./tools/build-windows-reader.ps1 -SkiaSource $skia`。
-普通 Cargo 开发版仍可直接运行：
+<p align="center"><strong>简体中文</strong> · <a href="README.en.md" lang="en">English</a></p>
 
-```powershell
-cargo run --release --example reader -- README.md
-```
+<p align="center">
+  <a href="#快速上手">快速上手</a> ·
+  <a href="#平台验证">平台验证</a> ·
+  <a href="docs/reader-guide.md">使用与集成</a> ·
+  <a href="docs/developer-sdk.md">开发者 SDK</a>
+</p>
 
-阅读器默认使用 CPU。Windows x64 如需用硬件显卡绘制，可另行构建并明确开启：
+JadeMarkdown 是面向应用开发者的**原生 Markdown 渲染库**。它用 Rust 和 Skia 排版、绘制文档，不依赖浏览器或 WebView。可嵌入笔记、文档阅读器、开发工具或知识库，提供可读、可查找、可选取和复制的 Markdown 正文。
 
-```powershell
-cargo run --release --features reader-d3d12 --example reader -- --backend=d3d12 README.md
-```
+## 核心特性
 
-同一构建不加参数或指定 `--backend=cpu` 仍使用 CPU。选用 D3D12 时先显示可操作的 CPU 首屏，显卡准备好后再切换。显卡不可用时保留或回到 CPU，并提示原因。
-这个开关只改变绘制和显示，Markdown 解析、排版、搜索和命中规则不变。
+- **一套核心，多平台复用。** 标题、表格、列表、引用、代码和图片使用同一套解析与排版规则。使用相同主题、字体和视口宽度时，目标是保持布局和样式一致；系统字体、Emoji 和抗锯齿仍可能有差异。
+- **大文档先读眼前。** 优先布局当前视口，后续排版和语法高亮可在后台完成；窗口改宽时按原文位置保留阅读锚点。
+- **正文直接接入系统无障碍。** 标题、段落、链接、图片替代文字和表格共享同一份文档语义；系统读屏按需读取正文和坐标，无须宿主另建一份正文。适配和实测范围见下表。
+- **渲染器处理文档，宿主掌控界面。** 可配置字体、主题、间距、选区与代码工具栏；渲染器负责命中、选区和文档事件，宿主负责窗口、链接打开和图片预览。
 
-右侧 **Debug tools** 默认显示，可用 `F12` 隐藏。支持输入缩放百分比、切换主题、自动换行、文字选择、代码工具栏、HTML 渲染和链接下划线，并可调整正文字号或恢复默认。窄窗口优先保留文档空间。
+## 快速上手
 
+在 Windows 或 Linux 上，安装 Rust（最低 1.89）和对应的[平台构建依赖](docs/reader-guide.md)，再从源码运行桌面示例：
 
-- `Ctrl+O` 打开 Markdown，也支持拖入文件；`Ctrl+F` 搜索，`Enter` / `F3` 跳到下一项。
-- 鼠标拖选或双击选词，双击后在同一个词上快速单击选中整段（代码块只选源代码行；右上角 Copy 复制整块），`Ctrl+C` 复制。点击 HTTP(S) 链接时，才交给系统浏览器打开。
-- `Ctrl++` / `Ctrl+-` 缩放，`Ctrl+0` 恢复，`Alt+Z` 切换自动换行，`Alt+H` 切换 HTML 渲染。关掉换行后用 `Shift+滚轮` 横向滚动。
-- 支持标题、列表、引用、只读任务标记、代码块、表格、分割线、同目录图片和系统字体的彩色 emoji。默认不加载远程图片。
-
-## 示例阅读器（Linux x86_64 / X11）
-
-Linux 示例沿用同一个 Skia 渲染器，以 CPU 绘制，用 winit 和 softbuffer 显示，
-不需要 WebView 或显卡。支持 X11 会话（Wayland 桌面需有 XWayland），不包含原生 Wayland 或 D3D12。
-
-准备 Rust（版本见 Cargo.toml）、C/C++ 工具链、FreeType 与 fontconfig 的开发包，
-以及 X11、XCB 和 xkbcommon 的运行库。建议安装 Noto CJK 与 Noto Color Emoji 字体。
-使用发行版的软件包即可，不需要为示例单独编译 GPU 驱动。
-
-```bash
+```sh
+git clone https://github.com/JadeViewDocs/JadeMarkdown.git
+cd JadeMarkdown
 cargo run --locked --release --example reader -- examples/markdown-preview.md
-cargo run --locked --release --bin jade-render -- examples/markdown-preview.md 880 preview.png
 ```
 
-命令行指定 Markdown 文件，或把文件拖入窗口。可用鼠标滚轮、方向键、Page Up / Page Down
-滚动，拖动选择文字，Ctrl++ / Ctrl+- 缩放，Ctrl+0 恢复。窗口改宽按当前阅读位置重排，
-可显示本地图片、表格、代码与文档链接；点击 HTTP(S) 链接时由 `xdg-open` 打开。
-代码块默认显示语言，未标语言的显示「纯文本」。有可用的 X11 剪贴板时，点 Copy 可复制当前代码块正文，
-不含 Markdown 围栏。导出的 PNG 不包含交互按钮。Linux 示例暂不提供 Windows 的工具面板、原生打开对话框或搜索。
+[预览文档](examples/markdown-preview.md)包含中英文、Emoji、表格、图片和代码块。Linux 示例需要 X11 或 XWayland；构建选项和平台限制见[使用与集成指南](docs/reader-guide.md)。
 
-默认在后台线程渲染，首屏只排版当前视区，正文出现后可以操作，其余文档分片继续排版。
-改变窗口宽度时立即重排当前视区，阅读位置不变；窗口稳定后再补足离屏坐标。
-使用 `--no-render-thread` 可以切换到同步模式。
+如需嵌入 Rust 应用，在宿主的 `Cargo.toml` 中引用本地源码：
 
-坐标热缓存默认关闭。需要加快大文档在指定位置重新打开时，可传
-`--navigation-cache <绝对目录> --navigation-font-key <字体版本> --at-y <文档坐标>`；
-用 `--navigation-cache-read-only` 只读。只保存坐标，而且在后台读写，不会缓存文本或图片；
-图片文档不参与。字体或回退配置变化时请更新字体版本。`--at-y` 是排版坐标，不是行号，
-并且不会自动保存阅读位置。详见 [坐标缓存](docs/navigation-cache.md)。
-
-## Android 原生视图
-
-`platform/android/library` 提供可嵌入的 `JadeMarkdownView`，使用相同的 Rust/Skia 核心和 Android 系统字体，
-不创建 WebView。滑动、双指缩放、长按取词、点击复制和本地图片均由原生视图处理。静止时不连续刷新。
-目标为 API 26+ 的 x86_64 和 arm64-v8a；模拟器测试和 ARM64 编译是不同级别的验证。
-
-在仓库根目录运行 `gradle -p platform/android :library:assembleRelease :demo:assembleDebug`。
-准备工具链、安装 APK、宿主回调、当前边界及能耗测试见 [Android 接入与验证](docs/android.md)。
-
-## 鸿蒙原生示例（手机、平板和 PC）
-
-在 DevEco Studio 中打开 [examples/harmony](examples/harmony/README.md)。示例沿用仓库的 Rust/Skia 核心，系统接入使用 ArkUI，不包含 WebView。鸿蒙手机读屏、折叠和 PC 交互的验证范围见示例说明。
-
-## 嵌入 Rust 宿主
+```toml
+[dependencies]
+jade-markdown = { path = "../JadeMarkdown" }
+```
 
 ```rust
 use jade_markdown::{ReaderDocument, Renderer, Theme};
 
-let document = ReaderDocument::parse("# Title\n\nNative **Markdown**");
+let document = ReaderDocument::parse("# Hello\n\n这是应用里的 Markdown 正文。");
 let renderer = Renderer::default();
-let mut theme = Theme::dark();
-theme.wrap = true;
-theme.selection.enabled = false;
-
-let layout = renderer.layout_reader(&document, None, 605.0, &theme);
-// layout.paint(canvas, scroll_y..scroll_y + viewport_height, &theme);
-let scroll_width = layout.content_width();
+let theme = Theme::light();
+let layout = renderer.layout_reader(&document, None, 680.0, &theme);
+// 把 layout 绘制到宿主画布，并将输入交给渲染器处理。
 ```
 
-模块负责排版、测量、绘制、选区和链接命中。宿主决定窗口、滚动条、DPI 和怎么处理链接。宽度或布局配置改变时重新排版；滚动时复用布局。
+目前从源码集成，尚未发布到 crates.io。Windows C/C++、Android、HarmonyOS 和 Apple 的接入方法见[开发者 SDK 指南](docs/developer-sdk.md)。HarmonyOS 示例可在 DevEco Studio 中打开 [examples/harmony](examples/harmony/README.md)。
 
-## 事件与通知
+## 平台验证
 
-用 `Renderer::with_event_handler` 注册回调后，`Layout` 的点击命中、布局通知和宿主主动通知都会走同一个回调：
+| 平台 | 完整验证 | 系统无障碍 |
+| --- | :---: | :---: |
+| Windows | ✅ | ✅ |
+| Linux | ◐ | ✅ |
+| Android | ◐ | ✅ |
+| HarmonyOS 手机与折叠屏 | ✅ | ✅ |
+| HarmonyOS 平板 | ✅ | ✅ |
+| HarmonyOS PC | ✅ | ✅* |
+| macOS | ○ | ○ |
+| iOS / iPadOS | ○ | ○ |
 
-```rust
-use jade_markdown::{Event, NoticeStatus, ReaderDocument, Renderer, Theme};
+✅ 已验证　◐ 部分验证　○ 未验证。
 
-let renderer = Renderer::default().with_event_handler(|event| match event {
-    Event::LinkClick { url, .. } => { /* 打开链接 */ }
-    Event::ImageClick { index, .. } => { /* 选中或复制图片 */ }
-    Event::CodeCopy { text, .. } => { /* 写剪贴板 */ }
-    Event::TaskClick { checked, .. } => { /* 处理任务项 */ }
-    Event::Notice { status, message } => { /* 显示成功、失败或错误信息 */ }
-});
-let layout = renderer.layout_reader(&ReaderDocument::parse("# Hi"), None, 605.0, &Theme::dark());
-if let Some(event) = layout.click([40.0, 40.0]) {
-    // 事件已同时派发给回调；这里也可直接处理返回值。
-}
-layout.notify(NoticeStatus::Success, "Copied text");
+- **Android：** TalkBack 已验证，但不等于整个平台都已完成验证。
+- **macOS、iOS / iPadOS：** 已有 Swift 接入与 SDK 构建配置，完整平台验证及 VoiceOver 实测尚未确认。
+- **HarmonyOS PC：** 已验证系统支持的无障碍功能；鸿蒙电脑目前不支持屏幕朗读，见[华为说明](https://consumer.huawei.com/cn/support/content/zh-cn16049585/)。
+
+## 项目结构
+
+JadeMarkdown 是**可独立嵌入的渲染库**。共享核心实现解析与排版，平台适配层接入系统接口；桌面和移动端 Reader 仅用于演示，不是 SDK 的运行依赖。
+
+```text
+JadeMarkdown/
+├── src/                   # Rust 渲染器与公开接口
+│   ├── core/              # Markdown、受支持的 HTML 与文档模型
+│   ├── render/            # 排版、Skia 绘制、视口与命中测试
+│   ├── style/             # 主题、字体与元素样式
+│   └── accessibility/     # 文档语义、阅读顺序与逻辑文本位置
+├── platform/              # 可集成的系统适配，不依赖示例
+│   ├── windows/           # UI Automation 无障碍适配
+│   ├── linux/             # AT-SPI 无障碍适配
+│   ├── android/           # Android View、JNI 与库模块
+│   ├── harmony/           # HarmonyOS 原生桥接与系统交互
+│   └── apple/             # Rust 静态库桥接与 Swift 封装
+├── examples/              # 桌面 Reader、Android / 鸿蒙 / Apple 示例和样例文档
+├── tests/                 # 共享行为、排版与无障碍回归
+├── docs/                  # 构建、集成、架构与 API 使用说明
+└── .github/workflows/     # 自动构建与验证
 ```
 
-- 操作事件：`LinkClick`（Markdown 与 HTML 超链接）、`ImageClick`、`CodeCopy`、`TaskClick`。
-- 渲染通知：`RenderStarted`、`Rendered`、`RenderFailed`、`RenderError`、`ImageLoaded`、`ImageLoadFailed`、`HighlightUpdated`（可视区代码块后台高亮完成，可重绘），以及宿主主动发送的 `Notice`。
-- 可视区渐进渲染：`layout_reader` 先按纯色完成排版；`Layout::paint_overlays` 只同步绘制可视区，并把可见代码块的语法高亮交给后台线程，完成后通过 `HighlightUpdated` 通知宿主重绘。滑出可视区的高亮结果留在有界缓存（最近 48 块）中不参与绘制；高亮片段全局缓存最多 128 项，原文和颜色区间共用 2 MiB 预算，改宽后仍可复用。后台排队和待接收的结果也分别限额，旧布局释放时取消其请求；`Layout::paint` 仍保证同步完整着色。
-- 点击命中按图片、链接、任务标记的顺序判断；`Layout::click` 返回事件并回调一次。
-- 宿主点击代码块复制按钮时，用 `CodeBlock::copy_event()` 构造 `CodeCopy` 并通过 `layout.emit(...)` 派发。
-- 示例阅读器完全通过事件处理链接点击、图片选择、代码复制和状态栏通知。
+## 更多文档
 
-- [架构与依赖](docs/architecture.md)
-- [Windows 精简版 Skia 构建](docs/skia-build.md)
-- [字体、选区、链接和表格配置](docs/style.md)
-- [语法范围](docs/markdown-profile.md)
-- [开发与验收](tests/README.md)
-- [Rust crate 发行](docs/publishing.md)
+- [开发者 SDK](docs/developer-sdk.md) · [Rust 公开接口](src/lib.rs) · [平台适配](platform/) · [桌面 Reader 示例](examples/reader/)
+- [架构](docs/architecture.md) · [样式配置](docs/style.md) · [Markdown 支持范围](docs/markdown-profile.md)
+- [项目路线](docs/roadmap.md) · [开发与验收](tests/README.md)
 
-尚未发布到 crates.io。
+## 许可证
 
-## Optional syntax highlighting
-
-Code block syntax highlighting is enabled by default through the `syntax`
-Cargo feature, so `cargo run --example reader -- README.md` highlights fenced
-code. Developers who do not need it can disable the feature with
-`cargo build --no-default-features --features upstream-cache` (or
-`--no-default-features` when using a custom Skia cache). In that build syntect
-is not compiled and adds no dependency or artifact size. To enable it again in
-a build that starts from `--no-default-features`, add `--features syntax`.
-
-Highlighting uses syntect with grammars and optional themes from Two Face. By
-default code tokens use a built-in semantic palette modeled on desktop IDEs
-(keywords violet, variables warm gold, types cyan, functions orange, strings
-green; a separate palette is used on light backgrounds). The fence language
-(`rust`, `ts`, `python`, `bash`, `json`, `html`, `toml`, etc.) selects the
-grammar; unknown languages stay in the normal code color. `Theme::syntax_theme`
-can also set a Two Face theme name (for example `Monokai Extended`).
-
-## Optional SVG export
-
-SVG export is off by default. Developers can enable it with
-cargo build --features svg-export, then use the CLI:
-cargo run --features svg-export --bin jade-render -- input.md 720 output.svg.
-
-Rust callers use Layout::export_svg(&theme, SvgExportOptions::default()),
-which returns skia_safe::Data; use as_bytes() to save or send it. The
-default turns text into vector outlines. Set text_as_paths to false to
-request SVG text elements instead. Local images are embedded, and host
-toolbars, selection paint, and input are not exported. This uses Skia's
-SVG writer, not the separate SVG image/DOM decoder.
-
-Use the stock cache or the Windows cache that still has the SVG writer
-when svg-export is enabled. The reader-only archive produced by
-tools/trim-svg-export.ps1 deliberately omits that native code and is
-only for builds without svg-export.
-
-In SVG export, a paragraph or table cell that uses color emoji is embedded
-as a transparent raster tile so its colors survive in SVG readers.
-Ordinary text stays vector (or editable text when text_as_paths is false).
-
-### 渲染线程
-
-需要保持界面响应时，用 `RenderExecutor` 提交布局和绘制任务。
-`RenderMode::default()` 使用后台线程；用 `RenderExecutor::with_mode(RenderMode::Inline)` 可切回同步模式。
-现有 `Renderer::layout_reader` 保持同步，适合原来的调用方式。
-Skia 布局留在创建它的线程；宿主可以接收尺寸、像素或其他可跨线程传递的结果。
-
-```rust
-use jade_markdown::{ReaderDocument, RenderExecutor, Theme};
-
-let mut worker = RenderExecutor::new()?;
-let result = worker.request(|renderer, _| {
-    let document = ReaderDocument::parse("# Hello");
-    renderer.layout_reader(&document, None, 600.0, &Theme::dark()).size()
-})?;
-// GUI 在后续事件中用 result.try_recv()，不要在窗口线程调用 recv()。
-# Ok::<(), std::io::Error>(())
-```
-
-需要跨任务复用 `Layout` 时，用 `RenderExecutor::with_state` 在渲染线程上初始化并保留状态。
-Windows 示例默认启用后台线程；传 `--no-render-thread` 可对照同步模式。
+JadeMarkdown 自有代码采用 [MIT 许可证](LICENSE)。第三方代码沿用各自的许可，包括 [MarkNative](LICENSE.marknative)。

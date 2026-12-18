@@ -1,6 +1,7 @@
 //! Skia text shaping, layout, painting and hit testing.
 
 mod accessibility;
+mod code_toolbar;
 mod compact;
 mod document_search;
 mod event;

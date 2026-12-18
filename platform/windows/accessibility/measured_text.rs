@@ -2,7 +2,7 @@
 use super::Projection;
 use accesskit::{Node, NodeId, Role, TextDirection, TextPosition as NativePoint, TextSelection};
 use crate::{accessibility::AccessibilityTextRun, AccessibilityId, TextPosition};
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 pub(super) struct WindowsText<'doc> {
     pub runs: Vec<AccessibilityTextRun<'doc>>,
@@ -27,7 +27,8 @@ struct RunAnchor {
     key: RunKey,
     start: TextPosition,
     owner_offset: usize,
-    offsets: Vec<usize>,
+    scroll_bounds: [f32; 2],
+    offsets: Arc<[usize]>,
 }
 
 pub(super) struct Measured {
@@ -80,7 +81,7 @@ impl Reading {
         let mut previous = None;
         let mut runs = text.runs.into_iter().peekable();
         while let Some(run) = runs.next() {
-            let Some(bounds) = geometry.bounds(run.bounds) else {
+            let Some(bounds) = geometry.text_bounds(run.bounds) else {
                 previous = None;
                 continue;
             };
@@ -173,7 +174,9 @@ impl Reading {
                 .peek()
                 .filter(|next| same_line(next) && run.end == next.start)
                 .map(|_| (visual_line, run.owner, id));
-            first.get_or_insert(run.start);
+            if geometry.bounds(run.bounds).is_some() {
+                first.get_or_insert(run.start);
+            }
             result
                 .children
                 .entry(run.owner)
@@ -186,7 +189,8 @@ impl Reading {
                     key,
                     start: run.start,
                     owner_offset: run.owner_offset,
-                    offsets,
+                    scroll_bounds: [run.bounds[1], run.bounds[3]],
+                    offsets: offsets.into(),
                 },
             );
         }
@@ -210,6 +214,19 @@ impl Reading {
             }
         }
         result
+    }
+
+    pub(super) fn logical_runs(&self) -> Vec<accesskit_windows::LogicalRun> {
+        self.links.iter().map(|(&node, run)| accesskit_windows::LogicalRun {
+            node,
+            owner: [run.key.owner.block, run.key.owner.part],
+            utf16_base: run.owner_offset,
+            offsets: Arc::clone(&run.offsets),
+        }).collect()
+    }
+
+    pub(super) fn scroll_bounds(&self, node: NodeId) -> Option<[f32; 2]> {
+        self.links.get(&node).map(|run| run.scroll_bounds)
     }
 
     fn native_position(&self, position: TextPosition) -> Option<NativePoint> {

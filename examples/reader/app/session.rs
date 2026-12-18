@@ -332,7 +332,7 @@ mod tests {
 
     #[test]
     fn scroll_intent_waits_for_unmeasured_content() {
-        let mut reader = reader(Arc::new(Mutex::new(Vec::new())));
+        let mut reader = reader(Arc::new(Mutex::new(Vec::new())), Arc::default());
         let renderer = Renderer::default();
         let view = [540., 300.];
         reader.doc = Some(Arc::new(ReaderDocument::parse(

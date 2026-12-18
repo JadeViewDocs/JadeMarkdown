@@ -959,7 +959,7 @@ mod csharp_fence_regression {
 
     #[test]
     fn repository_csharp_fence_has_colored_tokens_and_aliases() {
-        let example = include_str!("../../examples/code-samples.md");
+        let example = include_str!("../../examples/code-samples.md").replace("\r\n", "\n");
         let body = example.split_once("```csharp\n").unwrap().1.split_once("\n```").unwrap().0;
         let syntax = &assets().syntaxes;
         for name in ["csharp", "cs", "C#", "CSharp", "C# linenos"] {

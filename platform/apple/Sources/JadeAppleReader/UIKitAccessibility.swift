@@ -71,6 +71,12 @@ public class JadeAccessibleSurfaceView: UIView {
         }
         return model.page(page) { [weak self] target in
             guard let object = self?.element(target) else { return }
+            // Report only a committed page and request focus last, on its exact target.
+            let position = String.localizedStringWithFormat(
+                NSLocalizedString("Document block %llu", bundle: .module,
+                                  comment: "Position after a VoiceOver scroll"),
+                target.block &+ 1)
+            UIAccessibility.post(notification: .pageScrolled, argument: position)
             UIAccessibility.post(notification: .layoutChanged, argument: object)
         }
     }
@@ -107,7 +113,14 @@ public class JadeAccessibleSurfaceView: UIView {
         if item.accessibilityLabel != semantics.label { item.accessibilityLabel = semantics.label }
         let traits: UIAccessibilityTraits
         switch semantics.role {
-        case .text, .listItem, .task: traits = .staticText
+        case .text, .listItem: traits = .staticText
+        case .task:
+            // UIKit has no checkbox trait. Represent the state without promising activation.
+            if #available(iOS 17.0, *) {
+                traits = [.toggleButton, .notEnabled]
+            } else {
+                traits = [.staticText, .notEnabled]
+            }
         case .heading: traits = [.header, .staticText]
         case .image: traits = .image
         case .link: traits = .link

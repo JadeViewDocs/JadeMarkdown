@@ -8,6 +8,12 @@ mod render;
 pub mod search;
 mod style;
 
+#[path = "../platform/mod.rs"]
+pub mod platform;
+
+#[cfg(target_os = "windows")]
+pub use platform::windows;
+
 pub use accessibility::{AccessibilityAction, AccessibilityContext, AccessibilityId, AccessibilityNode, AccessibilityRole, AccessibilityTextScript, AccessibilityTextStyle, ACCESSIBILITY_MAX_NODES};
 pub use core::{Document, ParseOptions, ReaderDocument, ReaderSelection, TextPosition, TextSelection};
 pub use fonts::{FontConfig, FontConfigError, FontRule, FontSelector, FontSource};

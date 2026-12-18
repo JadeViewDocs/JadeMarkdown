@@ -275,42 +275,83 @@ fn logical_read_and_utf16_selection_need_no_layout() {
 
 #[test]
 fn code_toolbar_labels_follow_render_style_and_keep_ids_across_reflow() {
-    const SOURCE: &str = "Start.\n\n```rs\n  let one = 1;\n\n    // 🌿\n```\n\n```\nlocal text\n```\n\nEnd.";
+    const SOURCE: &str =
+        "Start.\n\n```rs\n  let one = 1;\n\n    // 🌿\n```\n\n```\nlocal text\n```\n\nEnd.";
     let doc = ReaderDocument::parse(SOURCE);
     let mut theme = Theme::light();
     theme.code_toolbar_enabled = true;
     theme.code_title.enabled = true;
     theme.code_title.fallback = "Plain snippet".into();
-    theme.code_title.aliases.push(("rust".into(), "Rust alternate".into()));
-    theme.code_title.aliases.push(("RS".into(), "Rust custom".into()));
+    theme
+        .code_title
+        .aliases
+        .push(("rust".into(), "Rust alternate".into()));
+    theme
+        .code_title
+        .aliases
+        .push(("RS".into(), "Rust custom".into()));
     theme.code_copy.enabled = true;
     theme.code_copy.label = "复制代码".into();
     let renderer = Renderer::default();
     let viewport = renderer.layout_reader(&doc, None, 470.0, &theme);
     let view = |layout: &jade_markdown::Layout| 0.0..layout.size()[1];
     let nodes = viewport.accessibility_window(&doc, 0, view(&viewport));
-    let ids = nodes.iter().filter_map(|n| match n.role {
-        Role::CodeTitle | Role::CodeCopy | Role::CodeBlock => Some(n.id),
-        _ => None,
-    }).collect::<Vec<_>>();
+    let ids = nodes
+        .iter()
+        .filter_map(|n| match n.role {
+            Role::CodeTitle | Role::CodeCopy | Role::CodeBlock => Some(n.id),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
     let first = &nodes[1..4];
-    assert!(matches!([first[0].role, first[1].role, first[2].role],
-        [Role::CodeTitle, Role::CodeCopy, Role::CodeBlock]));
+    assert!(matches!(
+        [first[0].role, first[1].role, first[2].role],
+        [Role::CodeTitle, Role::CodeCopy, Role::CodeBlock]
+    ));
     assert_eq!(first[0].label, "Rust custom");
     assert_eq!(first[1].label, "复制代码");
-    assert_eq!(nodes.iter().filter(|n| n.role == Role::CodeTitle).nth(1).unwrap().label, "Plain snippet");
+    assert_eq!(
+        nodes
+            .iter()
+            .filter(|n| n.role == Role::CodeTitle)
+            .nth(1)
+            .unwrap()
+            .label,
+        "Plain snippet"
+    );
     assert!(first[0].bounds.unwrap()[3] <= first[2].bounds.unwrap()[1]);
     assert!(first.iter().all(|item| item.parent.is_none()));
     assert!(first[0].action.is_none());
     assert!(first[2].action.is_none());
-    assert!(doc.accessibility_action(first[2].id, Action::Copy).is_none());
+    assert!(doc
+        .accessibility_action(first[2].id, Action::Copy)
+        .is_none());
     assert!(doc.accessibility_text(first[0].id).is_none());
     let wide = renderer.layout_reader(&doc, None, 780.0, &theme);
     let after = wide.accessibility_window(&doc, 0, view(&wide));
-    assert_eq!(ids, after.iter().filter(|n| matches!(n.role, Role::CodeTitle | Role::CodeCopy | Role::CodeBlock)).map(|n| n.id).collect::<Vec<_>>());
-    let runs = viewport.accessibility_text_geometry(&doc, 0, &nodes, [0.0,0.0,480.0,viewport.size()[1]]);
-    let lines = runs.iter().filter(|run| run.owner == first[2].id).map(|run|run.line).collect::<std::collections::BTreeSet<_>>();
-    assert!(lines.len() >= 2, "measured line ranges exist; they are not heading/button nodes");
+    assert_eq!(
+        ids,
+        after
+            .iter()
+            .filter(|n| matches!(n.role, Role::CodeTitle | Role::CodeCopy | Role::CodeBlock))
+            .map(|n| n.id)
+            .collect::<Vec<_>>()
+    );
+    let runs = viewport.accessibility_text_geometry(
+        &doc,
+        0,
+        &nodes,
+        [0.0, 0.0, 480.0, viewport.size()[1]],
+    );
+    let lines = runs
+        .iter()
+        .filter(|run| run.owner == first[2].id)
+        .map(|run| run.line)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(
+        lines.len() >= 2,
+        "measured line ranges exist; they are not heading/button nodes"
+    );
 }
 
 #[test]
@@ -318,9 +359,12 @@ fn copy_uses_exact_source_only_when_explicit_and_toolbar_navigation_has_no_ghost
     let queue = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = queue.clone();
     let renderer = Renderer::default().with_event_handler(move |e| {
-        if matches!(e, Event::CodeCopy { .. }) { sink.lock().unwrap().push(e.clone()); }
+        if matches!(e, Event::CodeCopy { .. }) {
+            sink.lock().unwrap().push(e.clone());
+        }
     });
-    let doc = ReaderDocument::parse("```rust\n    let emoji = \"🌱\";\n\n  // final\n```\n\nAfter.");
+    let doc =
+        ReaderDocument::parse("```rust\n    let emoji = \"🌱\";\n\n  // final\n```\n\nAfter.");
     let mut theme = Theme::light();
     theme.code_toolbar_enabled = true;
     theme.code_title.enabled = true;
@@ -336,34 +380,159 @@ fn copy_uses_exact_source_only_when_explicit_and_toolbar_navigation_has_no_ghost
     assert_eq!(nodes[1].role, Role::CodeCopy);
     assert_eq!(nodes[1].label, "Copy");
     assert_eq!(doc.accessibility_edge_with_theme(true, &theme), Some(title));
-    assert_eq!(doc.accessibility_neighbor_with_theme(title, true, &theme), Some(copy));
-    assert_eq!(doc.accessibility_neighbor_with_theme(copy, true, &theme), Some(body));
-    assert_eq!(doc.accessibility_neighbor_with_theme(body, false, &theme), Some(copy));
-    assert_eq!(doc.accessibility_neighbor_with_theme(after, false, &theme), Some(body));
+    assert_eq!(
+        doc.accessibility_neighbor_with_theme(title, true, &theme),
+        Some(copy)
+    );
+    assert_eq!(
+        doc.accessibility_neighbor_with_theme(copy, true, &theme),
+        Some(body)
+    );
+    assert_eq!(
+        doc.accessibility_neighbor_with_theme(body, false, &theme),
+        Some(copy)
+    );
+    assert_eq!(
+        doc.accessibility_neighbor_with_theme(after, false, &theme),
+        Some(body)
+    );
     assert_eq!(doc.accessibility_edge(true), Some(body));
     assert_eq!(doc.accessibility_neighbor(body, true), Some(after));
-    assert!(doc.accessibility_action_with_theme(title, Action::Copy, &theme).is_none());
-    assert!(doc.accessibility_action_with_theme(copy, Action::Activate, &theme).is_none());
-    assert!(queue.lock().unwrap().is_empty(), "focus, reads and navigation must not copy");
-    let event = doc.accessibility_action_with_theme(copy, Action::Copy, &theme).unwrap();
+    assert!(doc
+        .accessibility_action_with_theme(title, Action::Copy, &theme)
+        .is_none());
+    assert!(doc
+        .accessibility_action_with_theme(copy, Action::Activate, &theme)
+        .is_none());
+    assert!(
+        queue.lock().unwrap().is_empty(),
+        "focus, reads and navigation must not copy"
+    );
+    let event = doc
+        .accessibility_action_with_theme(copy, Action::Copy, &theme)
+        .unwrap();
     assert!(matches!(&event, Event::CodeCopy { language, text, .. }
         if language.as_deref() == Some("rust") && text == "    let emoji = \"🌱\";\n\n  // final\n"));
     layout.emit(event);
     assert_eq!(queue.lock().unwrap().len(), 1);
 
     theme.code_copy.enabled = false;
-    assert_eq!(doc.accessibility_neighbor_with_theme(title, true, &theme), Some(body));
-    assert!(doc.accessibility_action_with_theme(copy, Action::Copy, &theme).is_none());
+    assert_eq!(
+        doc.accessibility_neighbor_with_theme(title, true, &theme),
+        Some(body)
+    );
+    assert!(doc
+        .accessibility_action_with_theme(copy, Action::Copy, &theme)
+        .is_none());
     let no_copy = renderer.layout_reader(&doc, None, 390.0, &theme);
     let nc = no_copy.accessibility_window(&doc, 0, 0.0..no_copy.size()[1]);
     assert!(nc.iter().any(|n| n.role == Role::CodeTitle));
-    assert!(nc.iter().all(|n| n.role != Role::CodeCopy && n.action.is_none()));
+    assert!(nc
+        .iter()
+        .all(|n| n.role != Role::CodeCopy && n.action.is_none()));
     theme.code_toolbar_enabled = false;
     theme.code_copy.enabled = true;
     assert_eq!(doc.accessibility_edge_with_theme(true, &theme), Some(body));
-    assert_eq!(doc.accessibility_neighbor_with_theme(body, true, &theme), Some(after));
-    assert!(doc.accessibility_action_with_theme(copy, Action::Copy, &theme).is_none());
+    assert_eq!(
+        doc.accessibility_neighbor_with_theme(body, true, &theme),
+        Some(after)
+    );
+    assert!(doc
+        .accessibility_action_with_theme(copy, Action::Copy, &theme)
+        .is_none());
     let hidden = renderer.layout_reader(&doc, None, 390.0, &theme);
-    assert!(hidden.accessibility_window(&doc, 0, 0.0..hidden.size()[1])
-        .iter().all(|n| !matches!(n.role, Role::CodeTitle | Role::CodeCopy) && n.action.is_none()));
+    assert!(hidden
+        .accessibility_window(&doc, 0, 0.0..hidden.size()[1])
+        .iter()
+        .all(|n| !matches!(n.role, Role::CodeTitle | Role::CodeCopy) && n.action.is_none()));
+}
+
+#[test]
+fn reading_link_joins_touching_runs_without_capturing_next_text_or_wrapped_lines() {
+    let source = "[访问 **JadeView** 项目网站](https://example.org/)（接下来的文字不属于链接）。";
+    let doc = ReaderDocument::parse(source);
+    let renderer = Renderer::default();
+    let theme = Theme::light();
+    for (width, wraps) in [(600.0, false), (110.0, true)] {
+        let layout = renderer.layout_reader(&doc, None, width, &theme);
+        let visible = 0.0..layout.size()[1];
+        let legacy = layout.accessibility_window(&doc, 0, visible.clone());
+        let whole = legacy
+            .iter()
+            .find(|n| n.role == Role::Link)
+            .unwrap()
+            .bounds
+            .unwrap();
+        let reading = layout.accessibility_reading_window(&doc, 0, visible, None);
+        let mut links = reading.iter().filter(|n| n.node.role == Role::Link);
+        let link = links.next().unwrap();
+        assert!(
+            links.next().is_none(),
+            "a wrapping link remains one reading stop"
+        );
+        assert_eq!(link.node.action, Some(Action::Activate));
+        let rect = link.node.bounds.unwrap();
+        if wraps {
+            assert!(
+                rect[3] - rect[1] < whole[3] - whole[1],
+                "one physical line should determine the focus rectangle"
+            );
+        } else {
+            assert!(
+                (rect[0] - whole[0]).abs() < 0.05,
+                "link must cover the first CJK run: {rect:?} vs {whole:?}"
+            );
+            assert!(
+                (rect[2] - whole[2]).abs() < 0.05,
+                "link must cover the last CJK run: {rect:?} vs {whole:?}"
+            );
+            let after = reading
+                .iter()
+                .find(|n| n.node.label.starts_with('（'))
+                .unwrap();
+            assert!(after.node.bounds.unwrap()[0] >= rect[2] - 0.05);
+        }
+    }
+}
+
+#[test]
+fn reading_contract_keeps_tasks_quote_and_following_heading_in_source_order() {
+    let document = ReaderDocument::parse(
+        "- Parent\n  - Nested\n\n- [ ] First task\n- [x] Second task\n\n1. First step\n2. Second step\n\n> The quote must be read once.\n\n## After the quote\n",
+    );
+    let layout = Renderer::default().layout_reader(&document, None, 640.0, &Theme::light());
+    let nodes = layout.accessibility_reading_window(&document, 0, 0.0..layout.size()[1], None);
+    let expected = [
+        "Nested",
+        "First task",
+        "Second task",
+        "First step",
+        "Second step",
+        "The quote must be read once.",
+        "After the quote",
+    ];
+    let matching: Vec<_> = nodes
+        .iter()
+        .map(|entry| &entry.node)
+        .filter(|node| expected.contains(&node.label))
+        .collect();
+    assert_eq!(
+        matching.iter().map(|node| node.label).collect::<Vec<_>>(),
+        expected
+    );
+    assert!(matches!(
+        matching[1].role,
+        Role::Task { checked: false, .. }
+    ));
+    assert!(matches!(matching[2].role, Role::Task { checked: true, .. }));
+    assert!(matches!(
+        matching[4].role,
+        Role::ListItem {
+            ordinal: Some(2),
+            ..
+        }
+    ));
+    assert!(matches!(matching[5].role, Role::BlockQuote { depth: 1 }));
+    assert!(matching[5].bounds.is_some());
+    assert!(matches!(matching[6].role, Role::Heading { level: 2 }));
 }

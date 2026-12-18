@@ -312,6 +312,12 @@ impl ImageLoader for FixtureImage {
     }
 }
 
+type AccessibilityPosition = (usize, u32, u32);
+
+fn accessibility_position(view: &crate::page::View<'_>, x: f32) -> AccessibilityPosition {
+    (view.first, view.scroll.to_bits(), x.to_bits())
+}
+
 struct Reader {
     renderer: Renderer,
     page: Option<Page>,
@@ -328,6 +334,7 @@ struct Reader {
     accessibility_subscription: u64,
     accessibility_document: u64,
     accessibility_focus: Option<FocusReceipt>,
+    accessibility_scroll_from: Option<AccessibilityPosition>,
     accessibility_stamp: Option<(u64, usize, [u32; 4])>,
     pointer: Option<[f32; 2]>,
     dragging: bool,
@@ -410,6 +417,7 @@ impl Reader {
             accessibility_subscription: 0,
             accessibility_document: 0,
             accessibility_focus: None,
+            accessibility_scroll_from: None,
             accessibility_stamp: None,
             pointer: None,
             dragging: false,
@@ -451,12 +459,14 @@ impl Reader {
         if let Some(visible) = work.visible {
             self.visible = visible;
             if !visible {
+                self.accessibility_scroll_from = None;
                 self.publish_chrome(None);
             }
             self.cancel_press();
             geometry = true;
         }
         if let Some(id) = work.surface {
+            self.accessibility_scroll_from = None;
             self.publish_chrome(None);
             self.surface = None;
             if id != 0 {
@@ -478,6 +488,7 @@ impl Reader {
         if let Some((bytes, bundled, generation)) = work.open.take() {
             self.accessibility_document = generation;
             self.accessibility_focus = None;
+            self.accessibility_scroll_from = None;
             self.accessibility_stamp = None;
             self.find.reset();
             if let Some(page) = &mut self.page {
@@ -507,6 +518,7 @@ impl Reader {
         if let Some(subscription) = work.accessibility_mode {
             self.accessibility_subscription = subscription;
             self.accessibility_focus = None;
+            self.accessibility_scroll_from = None;
             self.accessibility_stamp = None;
             self.pending_draw |= subscription & 1 != 0;
         }
@@ -694,7 +706,26 @@ impl Reader {
         self.scroll_x = self.scroll_x.min(max.max(0.0));
     }
 
+    fn accessibility_position(&self) -> Option<AccessibilityPosition> {
+        if self.accessibility_subscription & 1 == 0 {
+            return None;
+        }
+        self.page.as_ref().and_then(Page::view)
+            .map(|view| accessibility_position(&view, self.scroll_x))
+    }
+
+    fn note_accessibility_scroll(&mut self, before: Option<AccessibilityPosition>) {
+        if self.accessibility_scroll_from.is_none() {
+            if let Some(before) = before {
+                if self.accessibility_position().is_some_and(|after| after != before) {
+                    self.accessibility_scroll_from = Some(before);
+                }
+            }
+        }
+    }
+
     fn scroll_input(&mut self, delta: [f32; 2], metrics: Metrics, painted: bool) {
+        let before = self.accessibility_position();
         self.armed_mouse_word = None;
         if !painted {
             self.cancel_press();
@@ -721,6 +752,7 @@ impl Reader {
                 }
             }
         }
+        self.note_accessibility_scroll(before);
         self.pending_draw = true;
     }
 
@@ -739,6 +771,9 @@ impl Reader {
         {
             return;
         }
+        let before = matches!(request.command, accessibility::REVEAL_BEFORE |
+            accessibility::REVEAL_AFTER | accessibility::PAGE_UP | accessibility::PAGE_DOWN)
+            .then(|| self.accessibility_position()).flatten();
         let Some(page) = self.page.as_mut() else {
             return;
         };
@@ -794,6 +829,7 @@ impl Reader {
             }
             _ => {}
         }
+        self.note_accessibility_scroll(before);
     }
 
     fn selection_command(&mut self, action: u32) -> bool {
@@ -1146,7 +1182,14 @@ impl Reader {
                         height.to_bits(),
                     ],
                 );
-                if (self.accessibility_stamp != Some(stamp) || receipt.is_some())
+                // A scroll that returned to its origin before presentation is silent.
+                let scrolled = self.accessibility_scroll_from.is_some_and(|from| {
+                    from != accessibility_position(&view, self.scroll_x)
+                });
+                if !scrolled {
+                    self.accessibility_scroll_from = None;
+                }
+                if (self.accessibility_stamp != Some(stamp) || receipt.is_some() || scrolled)
                     && accessibility::publish(
                         page.document(),
                         self.accessibility_document,
@@ -1164,12 +1207,14 @@ impl Reader {
                         theme,
                         self.toolbar.as_ref(),
                         receipt,
+                        scrolled,
                         self.callback.accessibility,
                         self.callback.data as *mut c_void,
                     )
                 {
                     self.accessibility_stamp = Some(stamp);
                     self.accessibility_focus = None;
+                    self.accessibility_scroll_from = None;
                     if let Some(reply) = receipt {
                         let _ = inbox.accessibility_reveal.compare_exchange(
                             reply.sequence, 0, Ordering::AcqRel, Ordering::Acquire,

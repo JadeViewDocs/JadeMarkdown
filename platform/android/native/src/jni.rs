@@ -5,7 +5,7 @@ use crate::{
     reader::{Action, Reader},
     style::Style,
 };
-use jni_sys::{jboolean, jbyteArray, jclass, jfloat, jfloatArray, jlong, jobject, jstring, JNIEnv};
+use jni_sys::{jboolean, jbyteArray, jclass, jfloat, jfloatArray, jintArray, jlong, jobject, jstring, JNIEnv};
 use std::{
     cell::RefCell,
     ffi::CString,
@@ -232,6 +232,7 @@ pub extern "system" fn Java_run_jade_markdown_NativeBridge_paint(
     selection: jfloatArray,
     pressed_copy: jni_sys::jint,
     copy_targets: jfloatArray,
+    scroll_delta: jintArray,
 ) -> i32 {
     call(env, || {
         PAGE.with(|page| {
@@ -244,14 +245,26 @@ pub extern "system" fn Java_run_jade_markdown_NativeBridge_paint(
             };
             // SAFETY: only RenderWorker creates and uses this mutable bitmap, and its blit
             // is synchronous after this method returns. No local references escape.
+            let mut applied_scroll = 0.0;
             unsafe {
                 pixels::paint(env, bitmap, |size, canvas| {
-                    reader.fit(size, density, style, delta)?;
+                    applied_scroll = reader.fit(size, density, style, delta)?;
                     if drag != 0 {
                         reader.drag_selection(drag, drag_start != 0, x, y);
                     }
                     reader.paint_with_copy(canvas, usize::try_from(pressed_copy).ok())
                 })?;
+            }
+            if !scroll_delta.is_null() {
+                // Only a subscribed accessibility scroll provides this one-element array.
+                let applied = applied_scroll.round() as i32;
+                unsafe {
+                    let api = &**env;
+                    api.SetIntArrayRegion.unwrap()(env, scroll_delta, 0, 1, &applied);
+                    if api.ExceptionCheck.unwrap()(env) != 0 {
+                        return Err("Could not publish accessibility scroll delta");
+                    }
+                }
             }
             let mut targets = [0f32; 1 + 128 * 5];
             let count = reader.code_copy_targets(&mut targets[1..]);
@@ -319,23 +332,27 @@ pub extern "system" fn Java_run_jade_markdown_NativeBridge_accessibilityReveal(
     _: jclass,
     block: jni_sys::jlong,
     part: jni_sys::jlong,
+    fragment: jni_sys::jlong,
     forward: jboolean,
 ) -> jstring {
     call(env, || {
         PAGE.with(|page| {
             let mut page = page.borrow_mut();
             let reader = page.as_mut().ok_or("No Android document")?;
-            let (Ok(block), Ok(part)) =
-                (usize::try_from(block as u64), usize::try_from(part as u64))
+            let (Ok(block), Ok(part), Ok(fragment)) =
+                (usize::try_from(block as u64), usize::try_from(part as u64), usize::try_from(fragment as u64))
             else {
                 return Ok(ptr::null_mut());
             };
-            let Some(id) = reader
-                .accessibility_reveal(jade_markdown::AccessibilityId { block, part }, forward != 0)
+            use jade_markdown::{accessibility::AccessibilityReadingId, AccessibilityId};
+            let Some(id) = reader.accessibility_reveal(
+                AccessibilityReadingId { owner: AccessibilityId { block, part }, fragment },
+                forward != 0,
+            )
             else {
                 return Ok(ptr::null_mut());
             };
-            let result = format!("{}\t{}", id.block, id.part);
+            let result = format!("{}\t{}\t{}", id.owner.block, id.owner.part, id.fragment);
             java_text(env, result.encode_utf16())
         })
     })
@@ -347,6 +364,7 @@ pub extern "system" fn Java_run_jade_markdown_NativeBridge_accessibilitySetSelec
     _: jclass,
     block: jni_sys::jlong,
     part: jni_sys::jlong,
+    fragment: jni_sys::jlong,
     start: jni_sys::jint,
     end: jni_sys::jint,
 ) -> jni_sys::jint {
@@ -354,17 +372,19 @@ pub extern "system" fn Java_run_jade_markdown_NativeBridge_accessibilitySetSelec
         PAGE.with(|page| {
             let mut page = page.borrow_mut();
             let reader = page.as_mut().ok_or("No Android document")?;
-            let (Ok(block), Ok(part), Ok(start), Ok(end)) = (
+            let (Ok(block), Ok(part), Ok(fragment), Ok(start), Ok(end)) = (
                 usize::try_from(block as u64),
                 usize::try_from(part as u64),
+                usize::try_from(fragment as u64),
                 usize::try_from(start),
                 usize::try_from(end),
             ) else {
                 return Ok(0);
             };
+            use jade_markdown::{accessibility::AccessibilityReadingId, AccessibilityId};
             Ok(
                 match reader.accessibility_set_selection(
-                    jade_markdown::AccessibilityId { block, part },
+                    AccessibilityReadingId { owner: AccessibilityId { block, part }, fragment },
                     start,
                     end,
                 ) {

@@ -1,4 +1,5 @@
 //! A moving window of real JadeMarkdown blocks. No bitmap or JNI objects live here.
+mod accessibility_table;
 mod selection;
 
 use crate::style::Style;
@@ -32,7 +33,7 @@ pub(crate) struct Reader {
     button_font: Font,
     view: Option<View>,
     resume: Option<ViewportAnchor>,
-    semantic_target: Option<jade_markdown::AccessibilityId>,
+    semantic_target: Option<jade_markdown::accessibility::AccessibilityReadingId>,
 }
 
 struct View {
@@ -137,7 +138,7 @@ impl Reader {
         density: f32,
         style: Style,
         delta_px: f32,
-    ) -> Result<(), &'static str> {
+    ) -> Result<f32, &'static str> {
         if size.contains(&0)
             || !(0.5..=12.0).contains(&density)
             || !(0.25..=6.0).contains(&style.text_scale)
@@ -166,15 +167,21 @@ impl Reader {
         let view = self.view.as_mut().unwrap();
         view.height = height;
         view.density = density;
+        // This origin is already anchored in the current slice. Comparing to the
+        // previous slice's local scroll coordinate would jump on a window rebase.
+        let origin = view.scroll;
         view.extend(&self.engine, view.scroll + delta);
+        let mut applied = view.scroll - origin;
         // A wide or tall reflow near EOF can expose a gap above a short tail.
         if view.first > 0 && view.window.measured().size()[1] < height {
             let lead = (height / 8.0).ceil().clamp(8.0, 256.0) as usize;
             let mut tail = self.window(width, height, density, style, lead);
+            let anchor = tail.scroll;
             tail.extend(&self.engine, tail.scroll);
+            applied += tail.scroll - anchor;
             self.view = Some(tail);
         }
-        Ok(())
+        Ok(applied * density)
     }
 
     pub fn suspend(&mut self) {
@@ -211,12 +218,20 @@ impl Reader {
         let Some(v) = &self.view else {
             return String::new();
         };
+        let measured = v.window.measured();
+        let visible = v.scroll..v.scroll + v.height;
+        let pieces = measured.accessibility_reading_window(
+            &self.document, v.first, visible.clone(), self.semantic_target,
+        );
+        let mut cells = accessibility_table::SplitCells::measure(
+            &pieces, &self.document, measured, v.first, visible,
+        );
         let mut result = String::new();
-        for n in v.window.measured().accessibility_window(
-            &self.document,
-            v.first,
-            v.scroll..v.scroll + v.height,
-        ) {
+        for (piece, structural_cell) in pieces.into_iter().flat_map(|mut piece| {
+            let parent = cells.attach(&mut piece);
+            parent.into_iter().map(|p| (p, true)).chain(std::iter::once((piece, false)))
+        }) {
+            let n = piece.node;
             let bounds = if n.role == R::CodeCopy {
                 v.window.measured().accessibility_code_copy_bounds(
                     n.id, v.first, v.scroll..v.scroll + v.height, &v.theme, &self.button_font,
@@ -237,6 +252,7 @@ impl Reader {
                 R::ListItem { .. } => "LIST_ITEM",
                 R::Task { .. } => "TASK",
                 R::Table { .. } => "TABLE",
+                R::TableCell { .. } if structural_cell => "TABLE_CELL_GROUP",
                 R::TableCell { .. } => "TABLE_CELL",
                 R::BlockQuote { .. } => "QUOTE",
                 R::CodeBlock => "CODE",
@@ -250,11 +266,7 @@ impl Reader {
                 None => 0,
             };
             // Do not claim movement over a truncated cell/link or a UI-only Copy label.
-            if self
-                .document
-                .accessibility_text(n.id)
-                .is_some_and(|text| text == n.label)
-            {
+            if self.fragment_offset(piece.id, n.label).is_some() {
                 action |= 4;
             }
             let (pb, pp) = n.parent.map_or(("-".to_owned(), "-".to_owned()), |p| {
@@ -270,33 +282,54 @@ impl Reader {
             // Keep display ordinal independent of one-based collection position.
             // No artificial list group is synthesized from the bounded viewport.
             let ordinal = context.list_ordinal.map_or_else(|| "-".to_owned(), |n| n.to_string());
-            let position = context.position_in_set.unwrap_or(0);
-            let size = context.set_size.unwrap_or(0);
-            let list_depth = context.list_depth;
+            // Lists and tables are disjoint roles. Reuse their three integer
+            // metadata fields without increasing the bounded message size.
+            let (position, size, list_depth) = match n.role {
+                R::Table { rows, columns } => (rows, columns, 0),
+                R::TableCell { row, column, header } => (row, column, usize::from(header)),
+                _ => (context.position_in_set.unwrap_or(0), context.set_size.unwrap_or(0), context.list_depth),
+            };
             let quote_depth = context.quote_depth;
             // Tab fields followed by the label. Line separators are not structural text to speak.
             let label = n.label.replace(['\n', '\r'], " ");
-            let _ = writeln!(result, "{}\t{}\t{pb}\t{pp}\t{role}\t{action}\t{checked}\t{left}\t{top}\t{right}\t{bottom}\t{ordinal}\t{position}\t{size}\t{list_depth}\t{quote_depth}\t{label}",
-                n.id.block, n.id.part);
+            let _ = writeln!(result, "{}\t{}\t{pb}\t{pp}\t{role}\t{action}\t{checked}\t{left}\t{top}\t{right}\t{bottom}\t{ordinal}\t{position}\t{size}\t{list_depth}\t{quote_depth}\t{}\t{label}",
+                n.id.block, n.id.part, piece.id.fragment);
         }
         result
     }
 
+    fn fragment_offset(
+        &self,
+        id: jade_markdown::accessibility::AccessibilityReadingId,
+        label: &str,
+    ) -> Option<usize> {
+        if label.is_empty() { return None; }
+        let text = self.document.accessibility_text(id.owner)?;
+        if id.fragment == 0 {
+            return (text == label).then_some(0);
+        }
+        // Shared fragment IDs are one plus the byte offset in the owner.
+        let byte = id.fragment - 1;
+        let prefix = text.get(..byte)?;
+        text.get(byte..)?.starts_with(label).then(|| prefix.encode_utf16().count())
+    }
+
     pub fn accessibility_reveal(
         &mut self,
-        mut at: jade_markdown::AccessibilityId,
+        mut at: jade_markdown::accessibility::AccessibilityReadingId,
         forward: bool,
-    ) -> Option<jade_markdown::AccessibilityId> {
+    ) -> Option<jade_markdown::accessibility::AccessibilityReadingId> {
+        let theme = &self.view.as_ref()?.theme;
         // Character/word traversal is content-only. Title and Copy are
         // separately traversable in the visible tree; never speak them as code.
         for _ in 0..16 {
-            at = self.document.accessibility_neighbor(at, forward)?;
+            at = self.document.accessibility_reading_neighbor(at, forward, theme)?;
             if self
                 .document
-                .accessibility_text(at)
+                .accessibility_text(at.owner)
                 .is_some_and(|text| !text.is_empty())
             {
-                self.resume = Some(self.document.accessibility_anchor(at)?);
+                self.resume = Some(self.document.accessibility_reading_anchor(at)?);
                 self.semantic_target = Some(at);
                 self.view = None;
                 return Some(at);
@@ -307,12 +340,21 @@ impl Reader {
 
     pub fn accessibility_set_selection(
         &mut self,
-        id: jade_markdown::AccessibilityId,
+        id: jade_markdown::accessibility::AccessibilityReadingId,
         start: usize,
         end: usize,
     ) -> Option<bool> {
-        let a = self.document.accessibility_text_position(id, start)?;
-        let b = self.document.accessibility_text_position(id, end)?;
+        let base = if id.fragment == 0 { 0 } else {
+            let v = self.view.as_ref()?;
+            let nodes = v.window.measured().accessibility_reading_window(
+                &self.document, v.first, v.scroll..v.scroll + v.height, Some(id),
+            );
+            let label = nodes.iter().find(|piece| piece.id == id)?.node.label;
+            if start.max(end) > label.encode_utf16().count() { return None; }
+            self.fragment_offset(id, label)?
+        };
+        let a = self.document.accessibility_text_position(id.owner, base.checked_add(start)?)?;
+        let b = self.document.accessibility_text_position(id.owner, base.checked_add(end)?)?;
         Some(
             self.selection
                 .set((a != b).then(|| TextSelection::new(a, b))),
@@ -332,7 +374,7 @@ impl Reader {
                 &self.document,
                 v.first,
                 v.scroll..v.scroll + v.height,
-                self.semantic_target,
+                self.semantic_target.map(|key| key.owner),
             )
             .iter()
             .any(|n| {

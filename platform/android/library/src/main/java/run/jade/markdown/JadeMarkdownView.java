@@ -218,6 +218,10 @@ public final class JadeMarkdownView extends SurfaceView implements SurfaceHolder
         if (semantics != null) semantics.publish(snapshot, edges);
     }
 
+    void semanticScrolled(int delta) {
+        if (semanticClient()) semantics.provider.scrolled(delta);
+    }
+
     @Override public boolean onTouchEvent(MotionEvent event) {
         if (selectionControls.onTouch(event)) return true;
         if (codeCopy.onTouch(event, pump)) return true;

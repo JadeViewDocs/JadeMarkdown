@@ -14,7 +14,10 @@ use crate::{
     search::{SearchHit, SearchRegion},
     ReaderDocument,
 };
-use skia_safe::Rect;
+use skia_safe::{
+    textlayout::{RectHeightStyle, RectWidthStyle},
+    Rect,
+};
 use std::{cell::Cell, ops::Range};
 
 const NEARBY: f32 = 64.0;
@@ -514,6 +517,20 @@ impl<'doc> SemanticWindow<'doc> {
                 let start =
                     visible.utf16_start + text.get(visible.start..from)?.encode_utf16().count();
                 let end = start + text.get(from..to)?.encode_utf16().count();
+                if single_text_rect && source.node.role == AccessibilityRole::Link {
+                    // Skia gives each style/font run its own box. Normalize the
+                    // height to its line before joining touching link runs.
+                    let from = content.layout_offset(start, true);
+                    let to = content.layout_offset(end, false);
+                    let boxes = content.with_text(|p| {
+                        p.get_rects_for_range(from..to.max(from), RectHeightStyle::Max, RectWidthStyle::Tight)
+                    });
+                    if let Some(rect) = widest_link_segment(
+                        boxes.into_iter().filter_map(|b| clip(b.rect.with_offset((origin[0], origin[1])))).collect(),
+                    ) {
+                        return Some(rect);
+                    }
+                }
                 let hit = SearchHit {
                     block: source.node.id.block,
                     region: *region,
@@ -533,6 +550,28 @@ impl<'doc> SemanticWindow<'doc> {
             }
         }
     }
+}
+
+fn widest_link_segment(mut boxes: Vec<Rect>) -> Option<Rect> {
+    boxes.sort_unstable_by(|a, b| a.top.total_cmp(&b.top).then(a.left.total_cmp(&b.left)));
+    let wider = |a: Rect, b: Rect| {
+        if b.width() * b.height() > a.width() * a.height() { b } else { a }
+    };
+    let mut widest = None;
+    let mut current: Option<Rect> = None;
+    for rect in boxes {
+        if let Some(last) = current {
+            // A disconnected rectangle may cover intervening text in a
+            // bidi line. Never bridge those gaps or join separate lines.
+            if last.top == rect.top && last.bottom == rect.bottom && rect.left <= last.right + 0.01 {
+                current = Some(union(last, rect));
+                continue;
+            }
+            widest = Some(widest.map_or(last, |best| wider(best, last)));
+        }
+        current = Some(rect);
+    }
+    current.map(|last| widest.map_or(last, |best| wider(best, last)))
 }
 
 fn union(a: Rect, b: Rect) -> Rect {

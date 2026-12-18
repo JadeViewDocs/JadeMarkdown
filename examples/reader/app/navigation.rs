@@ -398,7 +398,7 @@ mod tests {
         use std::sync::{Arc, Mutex};
         let renderer = Renderer::default();
         let view = [640., 240.];
-        let mut reader = super::super::reader(Arc::new(Mutex::new(Vec::new())));
+        let mut reader = super::super::reader(Arc::new(Mutex::new(Vec::new())), Arc::default());
         let mut source = "An ordinary paragraph.\n\n".repeat(22);
         source.push_str("| Col A | Col B |\n| --- | --- |\n");
         source.push_str(&"| Tall table row | Some words |\n".repeat(140));
@@ -437,7 +437,7 @@ mod tests {
     fn a_late_cache_reply_cannot_override_a_new_scroll_intent() {
         use std::sync::{Arc, Mutex};
         let renderer = Renderer::default();
-        let mut reader = super::super::reader(Arc::new(Mutex::new(Vec::new())));
+        let mut reader = super::super::reader(Arc::new(Mutex::new(Vec::new())), Arc::default());
         let index = renderer
             .layout_reader(reader.document(), None, 640., &reader.theme)
             .navigation_index()

@@ -128,6 +128,7 @@ struct Index {
         onError: (message: string): void => { this.status = message; this.busy = false; },
         onViewport: (width: number): void => { this.compact = width < 520; },
         onFindVisibilityChange: (open: boolean): void => { this.findOpen = open; },
+        experimentalNativeAccessibility: AppStorage.get<boolean>('jadeNativeAccessibilityQa') === true,
         onLinkClick: (url: string): void => { this.openLink(url); },
         onImageClick: (source: string): void => { this.openImage(source); }
       }).width('100%').layoutWeight(1);

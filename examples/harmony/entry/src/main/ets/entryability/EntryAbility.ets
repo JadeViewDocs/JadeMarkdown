@@ -6,7 +6,11 @@ export default class EntryAbility extends UIAbility {
   private metricEpoch: number = 0;
   private readonly onWindowSize = (_size: window.Size): void => this.noteMetrics();
 
-  onCreate(want: Want): void { this.noteProbe(want); }
+  onCreate(want: Want): void {
+    this.noteProbe(want);
+    AppStorage.setOrCreate('jadeNativeAccessibilityQa',
+      this.context.applicationInfo.debug && want.parameters?.['jadeNativeAccessibilityQa'] === true);
+  }
 
   onNewWant(want: Want): void { this.noteProbe(want); }
 

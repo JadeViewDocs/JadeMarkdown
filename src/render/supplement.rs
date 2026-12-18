@@ -67,6 +67,7 @@ pub(crate) enum Extra {
 }
 pub(crate) struct Row {
     pub(super) rect: Rect,
+    header: bool,
     pub(crate) pad: f32,
     pub(crate) cells: Vec<(Rect, Rc<paragraph::Content>)>,
 }
@@ -122,7 +123,7 @@ impl Extra {
                         search.partition_point(|ink| ink.row.is_some_and(|row| row <= i))
                     );
                     search = remaining;
-                    if i == 0 {
+                    if row.header {
                         canvas.draw_rect(row.rect.with_offset((x, y)), &panel);
                     }
                     if i % 2 == 1 {
@@ -186,6 +187,7 @@ pub(crate) fn table_row(
     theme: &Theme,
     options: ParseOptions,
 ) -> Row {
+    let header = row.first().is_some_and(|cell| cell.header());
     let n = source.align.len().max(1);
     let col = width / n as f32;
     let pad = theme.table.cell_padding.clamp(0.0, ((col - 1.0) / 2.0).max(0.0));
@@ -204,7 +206,7 @@ pub(crate) fn table_row(
     for (rect, _) in &mut cells {
         rect.bottom = y + height;
     }
-    Row { rect: Rect::from_xywh(0.0, y, width, height), pad, cells }
+    Row { rect: Rect::from_xywh(0.0, y, width, height), pad, cells, header }
 }
 
 /// 读取文档目录内受限大小的本地图片，缩放与对齐由 `scale_image` 处理。

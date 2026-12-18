@@ -74,3 +74,21 @@
 被选中的操作请求相邻源锚点。仅当渲染帧带回该请求的回执、目标仍位于同一文档的可见虚拟窗口且 ArkUI 下一帧布局已结束，才向系统请求聚焦对应节点。文档更换、页面隐藏、查找打开或请求超时会取消待处理聚焦。极大未定位块等无法提供目标实际矩形时不伪造焦点。
 
 鸿蒙使用共享平铺阅读窗口。正文按真实链接源范围分成前文、独立链接和后文，不在 ArkTS 重解析 Markdown。一个多行链接仍是一个系统焦点，其矩形取真实可见文字片段；平台不会制造覆盖相邻正文的多行大框。链接沿用原有按键激活动作，聚焦不打开链接。原有表格单元格正文读取上限与代码复制逻辑保持不变。
+
+
+### Native accessibility scroll (debug QA only)
+
+The normal demo still uses the ArkTS virtual tree. The debug-only native
+provider uses the same rendered semantic viewport, but lets the system's
+single-finger next action request a real cross-viewport scroll. Only one
+tree is attached. To launch this path on a local test device:
+
+```
+hdc shell aa force-stop run.jade.markdown.harmony
+hdc shell aa start -a EntryAbility -b run.jade.markdown.harmony --pb jadeNativeAccessibilityQa true
+```
+
+To return to the normal demo, stop the app and start it without the
+parameter. Phone-emulator accessibility traversal is verified; the
+experimental native surface has not been qualified for PC/fold lifecycle
+and non-reader input parity. Do not use it as a production default.

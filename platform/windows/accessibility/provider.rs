@@ -1,7 +1,7 @@
 //! Register the AccessKit UIA provider on the window's existing message pump.
-use super::{Request, TreeUpdate};
+use super::{AccessibilityFrame, Request, TreeUpdate};
 use accesskit::{ActionHandler, ActionRequest, ActivationHandler};
-use accesskit_windows::{SubclassingAdapter, HWND};
+use accesskit_windows::{LogicalAction, LogicalProjection, SubclassingAdapter, HWND};
 use std::{num::NonZeroIsize, sync::Arc};
 
 struct Relay(Arc<dyn Fn(Request) + Send + Sync>);
@@ -22,7 +22,7 @@ impl ActionHandler for Relay {
 }
 
 /// UI-thread owner of a native Windows accessibility provider.
-pub struct Provider(SubclassingAdapter);
+pub struct Provider(SubclassingAdapter, Arc<dyn Fn(Request) + Send + Sync>);
 
 impl Provider {
     /// Register discovery before showing/focusing the window. No document is
@@ -41,14 +41,34 @@ impl Provider {
         Self(SubclassingAdapter::new(
             HWND(hwnd.get() as *mut _),
             Relay(Arc::clone(&notify)),
-            Relay(notify),
-        ))
+            Relay(Arc::clone(&notify)),
+        ), notify)
     }
 
     /// Publish a committed snapshot on the HWND thread. The caller must not
     /// hold a host/render lock: raising UIA events can re-enter discovery.
     pub fn submit(&mut self, update: TreeUpdate) {
-        if let Some(events) = self.0.update_if_active(|| update) {
+        self.submit_frame(AccessibilityFrame::plain(update));
+    }
+
+    pub fn submit_frame(&mut self, frame: AccessibilityFrame) {
+        let source = frame.source.map(|(revision, document, runs)| {
+            let notify = self.1.clone();
+            let actions = document.clone();
+            LogicalProjection::new(document, runs, move |action| match action {
+                LogicalAction::Reveal { offset, top } => {
+                    if let Some(anchor) = actions.anchor(offset) {
+                        notify(Request::RevealSource(revision, anchor, top));
+                    }
+                }
+                LogicalAction::Select(span) => {
+                    if let Some((start, end)) = actions.point(span.start).zip(actions.point(span.end)) {
+                        notify(Request::SelectSource(revision, start, end));
+                    }
+                }
+            })
+        });
+        if let Some(events) = self.0.update_if_active_with_source(|| frame.tree, source) {
             events.raise();
         }
     }

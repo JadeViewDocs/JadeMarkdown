@@ -5,6 +5,7 @@ struct JadeAXID: Hashable {
     let generation: UInt64
     let block: UInt64
     let part: UInt64
+    let fragment: UInt64
 }
 
 enum JadeAXRole { case text, heading, image, link, button, task, listItem }

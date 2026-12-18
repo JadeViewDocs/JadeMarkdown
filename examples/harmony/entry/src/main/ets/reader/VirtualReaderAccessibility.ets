@@ -1,7 +1,9 @@
 import { accessibility } from '@kit.AccessibilityKit';
 import { UIContext } from '@kit.ArkUI';
 import bridge from 'libjademarkdown.so';
-import { focusAfterVirtualLayout } from './VirtualReaderFocus';
+import { focusAfterVirtualLayout, scrollAfterVirtualLayout } from './VirtualReaderFocus';
+
+const SCROLL_SETTLE_MS: number = 100;
 
 // Internal bounded projection; the example and ArkTS don't own Markdown or layout.
 enum VirtualRole {
@@ -52,6 +54,7 @@ interface WireFrame {
   afterBlock?: string;
   afterPart?: string;
   afterFragment?: string;
+  scrolled?: boolean;
   focusSequence?: string;
   focusBlock?: string;
   focusPart?: string;
@@ -138,6 +141,8 @@ export class VirtualReaderAccessibility {
   private prefix: string = '';
   private document: string = '';
   private pending?: Continuation;
+  private scrollTimer: number = -1;
+  private scrollDeadline: number = 0;
   private before?: VirtualReaderNode;
   private after?: VirtualReaderNode;
   private sequence: number = 0;
@@ -195,7 +200,10 @@ export class VirtualReaderAccessibility {
     if (!session) { return; }
     const demand = this.visible && (this.reader || this.auxiliary);
     if (demand === this.enabled) { return; }
-    if (!demand) { this.cancelContinuation(); }
+    if (!demand) {
+      this.cancelContinuation();
+      this.cancelScrollEvent();
+    }
     this.enabled = demand;
     const lease: string = bridge.virtualAccessibility(session, demand);
     this.lease = lease;
@@ -256,6 +264,58 @@ export class VirtualReaderAccessibility {
     this.deadline = setTimeout((): void => { this.cancelContinuation(); }, 2000);
   }
 
+  private cancelScrollEvent(): void {
+    if (this.scrollTimer >= 0) {
+      clearTimeout(this.scrollTimer);
+      this.scrollTimer = -1;
+    }
+  }
+
+  private receiveScroll(wire: WireFrame): void {
+    const context = this.context;
+    if (!wire.scrolled || !context) { return; }
+    const document = wire.document;
+    const lease = wire.lease;
+    const stillCurrent = (): boolean => this.enabled && this.visible &&
+      this.context === context && this.document === document && this.lease === lease;
+    if (wire.focusSequence && wire.focusBlock !== undefined) {
+      // Explicit read-next/previous already presented its destination.
+      // Report it alongside the normal focus receipt, not after touch settle.
+      this.cancelScrollEvent();
+      scrollAfterVirtualLayout(context, stillCurrent);
+      return;
+    }
+    this.settleScroll(stillCurrent, (): void => { scrollAfterVirtualLayout(context, stillCurrent); });
+  }
+
+  nativeManualScroll(): void {
+    const session = this.session;
+    const lease = this.lease;
+    if (!session || !this.enabled || !this.visible) { return; }
+    this.settleScroll((): boolean => this.enabled && this.visible && this.session === session && this.lease === lease,
+      (): void => { bridge.nativeScrollComplete(session); });
+  }
+
+  cancelNativeScroll(): void { this.cancelScrollEvent(); }
+
+  private settleScroll(stillCurrent: () => boolean, notify: () => void): void {
+    // Touch and wheel use the same worker and have no shared end signal.
+    // Coalesce committed movements using one trailing timer.
+    this.scrollDeadline = Date.now() + SCROLL_SETTLE_MS;
+    if (this.scrollTimer >= 0) { return; }
+    const settled: () => void = (): void => {
+      this.scrollTimer = -1;
+      if (!stillCurrent()) { return; }
+      const remaining = this.scrollDeadline - Date.now();
+      if (remaining > 0) {
+        this.scrollTimer = setTimeout(settled, remaining);
+      } else {
+        notify();
+      }
+    };
+    this.scrollTimer = setTimeout(settled, SCROLL_SETTLE_MS);
+  }
+
   private receiveFocus(wire: WireFrame): void {
     const pending = this.pending;
     if (!pending || pending.scheduled || pending.document !== wire.document ||
@@ -278,6 +338,7 @@ export class VirtualReaderAccessibility {
     if (wire.lease !== this.lease || wire.rects.length > 128) { return; }
     if (wire.document !== this.document) {
       this.cancelContinuation();
+      this.cancelScrollEvent();
       this.document = wire.document;
       this.setEdges(undefined, undefined);
     }
@@ -298,6 +359,7 @@ export class VirtualReaderAccessibility {
     this.setEdges(this.findNode(wire.beforeBlock, wire.beforePart, wire.beforeFragment),
       this.findNode(wire.afterBlock, wire.afterPart, wire.afterFragment));
     if (wire.replace) { this.update?.(this.nodes); }
+    this.receiveScroll(wire);
     this.receiveFocus(wire);
   }
 

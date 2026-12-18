@@ -1,11 +1,23 @@
 // Official Node-API bridge. No document AST or pixel buffers cross to ArkTS.
 #include <napi/native_api.h>
 #include "reader_virtual_accessibility.h"
+#include "reader_accessibility.h"
+#ifdef JADE_A11Y_TRACE
+#include <hilog/log.h>
+#define JADE_NATIVE_TRACE(...) OH_LOG_Print(LOG_APP, LOG_DEBUG, 0xD000, "JadeNativeA11y", __VA_ARGS__)
+#else
+#define JADE_NATIVE_TRACE(...) ((void)0)
+#endif
+extern "C" void jm_oh_xcomponent_surface(uint64_t, void*);
+#include <arkui/native_node_napi.h>
+#include <native_window/external_window.h>
 #include <algorithm>
 #include <mutex>
+#include <map>
 #include <utility>
 #include <charconv>
 #include <cmath>
+#include <cstdio>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -36,6 +48,39 @@ namespace {
 constexpr size_t kMaxBytes = 16 * 1024 * 1024;
 constexpr napi_type_tag kReaderType{0xa90d463589364787ULL, 0xada09febd956d3bbULL};
 namespace a11y = jade::a11y;
+struct XSurface { OH_NativeXComponent* component = nullptr; uint64_t id = 0;
+    uint64_t width = 0, height = 0;
+};
+void XApply(const std::string& key, const XSurface& surface);
+std::map<std::string, XSurface, std::less<>> gXComponents;
+std::string XKey(OH_NativeXComponent* component)
+{
+    char id[OH_XCOMPONENT_ID_LEN_MAX + 1]{};
+    uint64_t capacity = sizeof(id);
+    return OH_NativeXComponent_GetXComponentId(component, id, &capacity) ==
+        OH_NATIVEXCOMPONENT_RESULT_SUCCESS ? id : "";
+}
+void XChanged(OH_NativeXComponent* component, void* window)
+{
+    uint64_t surface = 0;
+    if (OH_NativeWindow_GetSurfaceId(static_cast<OHNativeWindow*>(window), &surface) == 0) {
+        const auto key = XKey(component);
+        XSurface info{component, surface};
+        OH_NativeXComponent_GetXComponentSize(component, window, &info.width, &info.height);
+        JADE_NATIVE_TRACE("native surface %{public}lu (%{public}lu x %{public}lu)", surface, info.width, info.height);
+        jm_oh_xcomponent_surface(surface, window);
+        gXComponents[key] = info;
+        XApply(key, info);
+    }
+}
+void XDestroyed(OH_NativeXComponent* component, void*)
+{
+    const auto key = XKey(component);
+    if (auto found = gXComponents.find(key); found != gXComponents.end()) { jm_oh_xcomponent_surface(found->second.id, nullptr); }
+    XApply(key, {});
+    gXComponents.erase(key);
+}
+OH_NativeXComponent_Callback gSurfaceCallbacks{XChanged, XChanged, XDestroyed, nullptr};
 
 struct Notice {
     uint32_t tag;
@@ -46,6 +91,15 @@ struct Port {
     std::mutex frames;
     bool queued = false;
     a11y::VirtualWindow tree;
+    a11y::Bridge provider;
+    bool native = false;
+    std::optional<a11y::Window> nativeFrame;
+    Handle* reader = nullptr; // Protected by frames, only used by provider callbacks.
+    uint64_t sequence = 0;
+    bool nativePagePending = false;
+    bool nativeManualScroll = false;
+    uint64_t activeSurface = 0;
+    std::string componentId;
 
     // Called under frames, on the producer or UI thread. If the queue is
     // full, already queued callbacks read the newest pending window too.
@@ -56,6 +110,26 @@ struct Port {
         }
     }
 };
+struct XBinding { std::weak_ptr<Port> port; float density; float font; };
+std::map<std::string, XBinding, std::less<>> gBindings;
+
+void XApply(const std::string& key, const XSurface& surface)
+{
+    auto found = gBindings.find(key);
+    if (found == gBindings.end()) { return; }
+    if (auto port = found->second.port.lock()) {
+        std::lock_guard lock(port->frames);
+        if (!port->reader) { return; }
+        if (port->activeSurface != surface.id) {
+            port->activeSurface = surface.id;
+            jm_oh_reader_surface(port->reader, surface.id);
+        }
+        if (surface.width && surface.height && surface.width <= 8192 && surface.height <= 8192) {
+            jm_oh_reader_size(port->reader, surface.width, surface.height, found->second.density, found->second.font);
+        }
+    }
+}
+
 struct Session {
     std::shared_ptr<Port> port = std::make_shared<Port>();
     Handle* reader = nullptr;
@@ -63,8 +137,12 @@ struct Session {
 
     void Close()
     {
+        port->provider.Detach();
+        gBindings.erase(port->componentId);
         {
             std::lock_guard lock(port->frames);
+            port->native = false;
+            port->reader = nullptr;
             port->tree.SetEnabled(false);
         }
         jm_oh_reader_close(std::exchange(reader, nullptr));
@@ -103,11 +181,22 @@ void OnJs(napi_env env, napi_value callback, void* context, void* data)
     auto* port = static_cast<Port*>(context);
     try {
         std::optional<std::string> frame;
+        std::optional<a11y::Window> nativeFrame;
+        bool nativeManualScroll = false;
         {
             std::lock_guard lock(port->frames);
             port->queued = false;
-            frame = port->tree.Take();
+            if (port->native) {
+                nativeFrame.swap(port->nativeFrame);
+                nativeManualScroll = std::exchange(port->nativeManualScroll, false);
+            }
+            else { frame = port->tree.Take(); }
         }
+        if (nativeFrame) {
+            if (nativeFrame->scrolled) { DeliverNotice(env, callback, 12, ""); }
+            port->provider.Publish(std::move(*nativeFrame));
+        }
+        if (nativeManualScroll) { DeliverNotice(env, callback, 11, ""); }
         if (frame) { DeliverNotice(env, callback, 10, *frame); }
     } catch (...) { /* A malformed or unavailable snapshot must not stop reader events. */ }
     if (event) { DeliverNotice(env, callback, event->tag, event->detail); }
@@ -125,13 +214,119 @@ extern "C" void Push(void* context, uint32_t tag, const uint8_t* bytes, size_t l
         // A dropped clipboard/status event does not corrupt the document or next frame.
     }
 }
+a11y::SourceKey Source(JmA11yKey key) { return {key.block, key.part, key.fragment}; }
+
+a11y::Window NativeWindow(const JmA11yWindow& raw)
+{
+    a11y::Window window;
+    window.document = raw.document;
+    window.width = raw.width;
+    window.height = raw.height;
+    window.canGoBack = (raw.flags & JmA11yContinueBefore) != 0;
+    window.canGoForward = (raw.flags & JmA11yContinueAfter) != 0;
+    window.revealComplete = raw.focusSequence != 0;
+    if (raw.flags & JmA11yHasFocusTarget) { window.requestedFocus = Source(raw.requestedFocus); }
+    window.nodes.reserve(raw.count);
+    for (size_t i = 0; i < raw.count; ++i) {
+        const auto& item = raw.nodes[i];
+        if (item.role > 12 || item.labelLength > 4096 || (item.labelLength && !item.label)) { continue; }
+        a11y::Node node;
+        node.key = Source(item.key);
+        if (item.flags & JmA11yHasParent) { node.parent = Source(item.parent); }
+        if (item.flags & JmA11yHasRect) { node.rect = {item.rect[0], item.rect[1], item.rect[2], item.rect[3]}; }
+        node.role = static_cast<a11y::Role>(item.role);
+        if (item.labelLength) { node.label.assign(reinterpret_cast<const char*>(item.label), item.labelLength); }
+        if (item.flags & JmA11yHasOrdinal) { node.label = std::to_string(item.context.ordinal) + ". " + node.label; }
+        if (node.role == a11y::Role::Quote) { node.description = "引用"; }
+        if (node.role == a11y::Role::Cell) {
+            node.description = ((item.flags & JmA11yTableHeader) ? "表头，第 " : "第 ") +
+                std::to_string(item.context.row + 1) + " 行，第 " + std::to_string(item.context.column + 1) + " 列";
+        }
+        node.headingLevel = item.headingLevel;
+        node.checked = item.checked;
+        if ((item.role == 2 && item.action == 1) || (item.role == 3 && item.action == 2)) {
+            node.action = static_cast<a11y::Action>(item.action);
+        }
+        window.nodes.push_back(std::move(node));
+    }
+    return window;
+}
+
+void DeliverMouse(OH_NativeXComponent* component, int action, float x, float y, int64_t timestamp)
+{
+    const auto found = gBindings.find(XKey(component));
+    if (found == gBindings.end()) { return; }
+    if (const auto port = found->second.port.lock()) {
+        // The native event is component-local physical pixels on the SDK runtime.
+        // Normalize to the same vp units as ArkUI MouseEvent before shared handling.
+        const float density = found->second.density;
+        if (!std::isfinite(density) || density <= 0) { return; }
+        char payload[128];
+        const int size = std::snprintf(payload, sizeof(payload), "[%d,%.9g,%.9g,%lld]",
+            action, static_cast<double>(x / density), static_cast<double>(y / density), static_cast<long long>(timestamp));
+        if (size > 0 && static_cast<size_t>(size) < sizeof(payload)) {
+            Push(port.get(), 13, reinterpret_cast<const uint8_t*>(payload), size);
+        }
+    }
+}
+
+void XMouse(OH_NativeXComponent* component, void* window)
+{
+    OH_NativeXComponent_MouseEvent event{};
+    if (OH_NativeXComponent_GetMouseEvent(component, window, &event) != OH_NATIVEXCOMPONENT_RESULT_SUCCESS ||
+        !std::isfinite(event.x) || !std::isfinite(event.y)) { return; }
+    if (event.action != OH_NATIVEXCOMPONENT_MOUSE_MOVE) {
+        JADE_NATIVE_TRACE("native mouse action=%{public}d button=%{public}d xy=%{public}.1f,%{public}.1f",
+            event.action, event.button, event.x, event.y);
+    }
+    int action = -1;
+    switch (event.action) {
+        case OH_NATIVEXCOMPONENT_MOUSE_MOVE: action = 0; break;
+        case OH_NATIVEXCOMPONENT_MOUSE_PRESS:
+            if (event.button == OH_NATIVEXCOMPONENT_LEFT_BUTTON) { action = 1; }
+            break;
+        case OH_NATIVEXCOMPONENT_MOUSE_RELEASE:
+            if (event.button == OH_NATIVEXCOMPONENT_LEFT_BUTTON) { action = 2; }
+            break;
+        case OH_NATIVEXCOMPONENT_MOUSE_CANCEL: action = 3; break;
+        default: break;
+    }
+    if (action >= 0) { DeliverMouse(component, action, event.x, event.y, event.timestamp); }
+}
+
+void XHover(OH_NativeXComponent* component, bool hovered)
+{
+    if (!hovered) { DeliverMouse(component, 4, 0, 0, 0); }
+}
+OH_NativeXComponent_MouseEvent_Callback gMouseCallbacks{XMouse, XHover};
+
 extern "C" bool PushAccessibility(void* context, const JmA11yWindow* raw)
 {
     auto* port = static_cast<Port*>(context);
     if (!port || !raw) { return false; }
     try {
         std::lock_guard lock(port->frames);
-        if (!port->tree.Accept(*raw)) { return false; }
+        if (port->native) {
+            if (!port->tree.Enabled() || raw->subscription != port->tree.Lease() ||
+                raw->document != port->tree.Document() || raw->count > 128 || (raw->count && !raw->nodes)) {
+                return false;
+            }
+            auto latest = NativeWindow(*raw);
+            // Native ScreenReader needs the same root's completion after its action.
+            latest.scrolled = (latest.revealComplete || port->nativePagePending) && (raw->flags & JmA11yScrolled);
+            if (latest.scrolled) {
+                port->nativePagePending = false;
+                port->nativeManualScroll = false;
+            } else {
+                port->nativeManualScroll |= (raw->flags & JmA11yScrolled) != 0;
+            }
+            if (port->nativeFrame) { latest.scrolled |= port->nativeFrame->scrolled; }
+            if (!latest.revealComplete && port->nativeFrame && port->nativeFrame->revealComplete) {
+                latest.revealComplete = true;
+                latest.requestedFocus = port->nativeFrame->requestedFocus;
+            }
+            port->nativeFrame = std::move(latest);
+        } else if (!port->tree.Accept(*raw)) { return false; }
         port->Wake();
         return true;
     } catch (...) { return false; }
@@ -191,6 +386,7 @@ napi_value Create(napi_env env, napi_callback_info info)
     (void)owner.release();
     napi_unref_threadsafe_function(env, port->queue);
     session->reader = jm_oh_reader_new(port, Push, ReleaseWorker, PushAccessibility);
+    port->reader = session->reader;
     if (!session->reader) { return Fail(env, "Could not start the reader worker."); }
     if (napi_create_object(env, &object) != napi_ok || napi_type_tag_object(env, object, &kReaderType) != napi_ok ||
         napi_wrap(env, object, session.get(), Finalize, nullptr, nullptr) != napi_ok) {
@@ -224,13 +420,96 @@ napi_value Document(napi_env env, napi_callback_info info)
         return Fail(env, "Expected an open reader and at most 16 MiB of UTF-8 Markdown.");
     }
     ++session->document;
+    session->port->provider.SetDocument(session->document);
     {
         std::lock_guard lock(session->port->frames);
         session->port->tree.SetDocument(session->document);
+        session->port->nativeFrame.reset();
+        session->port->nativePagePending = false;
+        session->port->nativeManualScroll = false;
         if (session->port->tree.Enabled()) { session->port->Wake(); }
     }
     if (!jm_oh_reader_document(session->reader, static_cast<const uint8_t*>(data), size, bundled, session->document)) {
         return Fail(env, "Could not open Markdown.");
+    }
+    return Empty(env);
+}
+
+bool NativeAction(Port& port, const a11y::Request& request)
+{
+    std::lock_guard lock(port.frames);
+    if (!port.reader || !port.tree.Enabled() || request.document != port.tree.Document()) { return false; }
+    const auto lease = port.tree.Lease();
+    const auto key = request.key;
+    uint8_t action = 0;
+    uint64_t sequence = 0;
+    switch (request.command) {
+        case a11y::Command::RequestSnapshot: return true;
+        case a11y::Command::Activate: action = 1; break;
+        case a11y::Command::Copy: action = 2; break;
+        case a11y::Command::RevealBefore:
+        case a11y::Command::RevealAfter: {
+            const bool forward = request.command == a11y::Command::RevealAfter;
+            action = forward ? 4 : 3;
+            sequence = ++port.sequence;
+            break;
+        }
+        case a11y::Command::PageUp: action = 5; break;
+        case a11y::Command::PageDown: action = 6; break;
+        case a11y::Command::Focused:
+        case a11y::Command::FocusCleared: return true;
+    }
+    const auto accepted = jm_oh_reader_accessibility(port.reader, request.document, key.block, key.part, key.fragment,
+        action, lease, sequence);
+    if (accepted && (action == 5 || action == 6)) { port.nativePagePending = true; }
+    return accepted;
+}
+
+napi_value NativeAccessibilityHost(napi_env env, napi_callback_info info)
+{
+    napi_value a[7]{};
+    double density = 1, font = 1, x = 0, y = 0;
+    Session* session;
+    char id[128]{};
+    size_t len = 0;
+    if (Args(env, info, 7, a) && (session = Get(env, a[0])) && session->reader &&
+        napi_get_value_string_utf8(env, a[1], id, sizeof(id), &len) == napi_ok && len && len < sizeof(id)-1 &&
+        Number(env, a[3], density) && Number(env, a[4], font) && Number(env, a[5], x) && Number(env, a[6], y)) {
+        ArkUI_NodeHandle node = nullptr;
+        OH_ArkUI_GetNodeHandleFromNapiValue(env, a[2], &node);
+        auto port = session->port;
+        port->provider.SetDocument(session->document);
+        const auto result = port->provider.Attach(std::string(id, len),
+            [weak = std::weak_ptr<Port>(port)](const a11y::Request& request) {
+                auto current = weak.lock();
+                return current && NativeAction(*current, request);
+            }, node, gXComponents.contains(id) ? gXComponents.at(id).component : nullptr);
+        {
+            std::lock_guard lock(port->frames);
+            port->native = result;
+            port->componentId.assign(id, len);
+        }
+        if (result) { port->provider.SetPosition(static_cast<int32_t>(x), static_cast<int32_t>(y)); }
+        gBindings[id] = {port, static_cast<float>(density), static_cast<float>(font)};
+        JADE_NATIVE_TRACE("surface entry %{public}d id=%{public}lu", gXComponents.contains(id), gXComponents.contains(id) ? gXComponents.at(id).id : 0);
+        if (auto found = gXComponents.find(id); found != gXComponents.end() && found->second.id) {
+            XApply(id, found->second);
+            const auto text = std::to_string(found->second.id);
+            napi_value value = nullptr;
+            napi_create_string_utf8(env, text.data(), text.size(), &value);
+            return value;
+        }
+    }
+    return Empty(env);
+}
+
+napi_value NativeScrollComplete(napi_env env, napi_callback_info info)
+{
+    napi_value a = nullptr;
+    if (Args(env, info, 1, &a)) {
+        if (auto* session = Get(env, a); session && session->reader) {
+            session->port->provider.ScrollComplete();
+        }
     }
     return Empty(env);
 }
@@ -250,8 +529,14 @@ napi_value VirtualAccessibility(napi_env env, napi_callback_info info)
         std::lock_guard lock(session->port->frames);
         changed = session->port->tree.SetEnabled(enabled);
         lease = session->port->tree.Lease();
+        if (changed && !enabled) {
+            session->port->nativeFrame.reset();
+            session->port->nativePagePending = false;
+            session->port->nativeManualScroll = false;
+        }
     }
     if (changed) {
+        session->port->provider.SetEnabled(enabled);
         // Commands 0/9 are subscribe/unsubscribe, separate from renderer actions.
         jm_oh_reader_accessibility(session->reader, session->document, 0, 0, 0, enabled ? 0 : 9, lease, 0);
     }
@@ -453,10 +738,21 @@ napi_value SearchColors(napi_env env, napi_callback_info info)
 
 napi_value Init(napi_env env, napi_value exports)
 {
+    napi_value exported = nullptr;
+    OH_NativeXComponent* native = nullptr;
+    if (napi_get_named_property(env, exports, OH_NATIVE_XCOMPONENT_OBJ, &exported) == napi_ok &&
+        napi_unwrap(env, exported, reinterpret_cast<void**>(&native)) == napi_ok && native) {
+        gXComponents[XKey(native)] = {native, 0};
+        OH_NativeXComponent_RegisterCallback(native, &gSurfaceCallbacks);
+        const auto mouseResult = OH_NativeXComponent_RegisterMouseEventCallback(native, &gMouseCallbacks);
+        JADE_NATIVE_TRACE("native mouse registration=%{public}d", mouseResult);
+    }
     napi_property_descriptor properties[] = {
         {"create", nullptr, Create, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"close", nullptr, Close, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"document", nullptr, Document, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"nativeAccessibilityHost", nullptr, NativeAccessibilityHost, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"nativeScrollComplete", nullptr, NativeScrollComplete, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"virtualAccessibility", nullptr, VirtualAccessibility, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"virtualAccessibilityAction", nullptr, VirtualAccessibilityAction, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"virtualAccessibilityReveal", nullptr, VirtualAccessibilityReveal, nullptr, nullptr, nullptr, napi_default, nullptr},

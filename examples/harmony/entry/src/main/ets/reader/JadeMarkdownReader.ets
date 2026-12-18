@@ -12,6 +12,11 @@ import { COPY_HEIGHT, COPY_WIDTH, copyLeft, copyTop, SelectionFrame, SelectionGr
 
 function rawProbe(): boolean { return AppStorage.get<boolean>('jadeClipboardProbe') === true; }
 
+interface NativeReaderSurfaceOptions extends XComponentOptions {
+  id: string;
+  libraryname: string;
+}
+
 let nextFocusId: number = 0;
 
 // Public input to the renderer. Do not move document bytes through reactive
@@ -81,6 +86,7 @@ export class JadeMarkdownController {
 @Component
 export struct JadeMarkdownReader {
   controller: JadeMarkdownController = new JadeMarkdownController();
+  @Prop experimentalNativeAccessibility: boolean = false;
   @Prop @Watch('onTheme') dark: boolean = false;
   /** Unsigned 0xAARRGGBB, or -1 to use the matching Theme color. */
   @Prop @Watch('onSearchColors') searchHighlight: number = -1;
@@ -218,6 +224,18 @@ export struct JadeMarkdownReader {
       }
       return;
     }
+    if (kind === 11) {
+      this.virtualAccessibility.nativeManualScroll();
+      return;
+    }
+    if (kind === 13) {
+      if (this.experimentalNativeAccessibility) { this.readerInput.nativeMouse(text, this.focusDocumentFromPointer); }
+      return;
+    }
+    if (kind === 12) {
+      this.virtualAccessibility.cancelNativeScroll();
+      return;
+    }
     if (kind === 10) {
       this.virtualAccessibility.accept(text, this.rendererSurface.pixels(1));
       return;
@@ -312,6 +330,62 @@ export struct JadeMarkdownReader {
     }.width('100%').height('100%')
   }
 
+  private surfaceOptions(native: boolean): XComponentOptions {
+    if (native) {
+      const options: NativeReaderSurfaceOptions = { id: this.documentFocus, libraryname: 'jademarkdown',
+        type: XComponentType.SURFACE, controller: this.rendererSurface };
+      return options;
+    }
+    return { type: XComponentType.SURFACE, controller: this.rendererSurface };
+  }
+
+  @Builder
+  readerSurfaceView(native: boolean) {
+    XComponent(this.surfaceOptions(native))
+    .width('100%').height('100%')
+    .id(this.documentFocus).focusable(true).defaultFocus(true)
+    .onLoad(() => {
+      if (native && this.session) {
+        const ui = this.getUIContext();
+        const node = ui.getFrameNodeById(this.documentFocus);
+        const surfaceId = bridge.nativeAccessibilityHost(this.session, this.documentFocus,
+          node, ui.vp2px(1), ui.fp2px(1) / ui.vp2px(1),
+          0, 0);
+        if (surfaceId) { this.rendererSurface.onSurfaceCreated(surfaceId); }
+      }
+    })
+    .onKeyEvent((event: KeyEvent) => { this.documentKey(event); })
+    .onBlur(() => { this.readerInput.cancelMouse(); })
+    .onSizeChange((_old: SizeOptions, next: SizeOptions) => {
+      const width = Number(next.width);
+      const height = Number(next.height);
+      this.onViewport(width);
+      if (this.areaW !== width || this.areaH !== height) {
+        this.areaW = width; this.areaH = height;
+        this.readerInput.setArea(width, height);
+        this.selection = new SelectionFrame();
+      }
+      this.rendererSurface.onArea(width, height);
+    })
+    .onTouch((event: TouchEvent) => { this.readerInput.touch(event); })
+    .onMouse((event: MouseEvent) => {
+          if (!native) { this.readerInput.mouse(event, this.focusDocumentFromPointer); }
+        })
+    .onHover((hovered: boolean) => { if (!native) { this.readerInput.hover(hovered); } })
+    .onAxisEvent((event: AxisEvent) => {
+      this.readerInput.wheel(event.getHorizontalAxisValue(), event.getVerticalAxisValue());
+    })
+    .onClick((event: ClickEvent) => { this.readerInput.click(event); })
+    .gesture(GestureGroup(GestureMode.Parallel,
+      PanGesture({ fingers: 1, direction: PanDirection.All, distance: 5 })
+        .allowedTypes([SourceTool.Finger, SourceTool.Pen])
+        .onActionStart((event: GestureEvent) => { this.readerInput.startPan(event); })
+        .onActionUpdate((event: GestureEvent) => { this.readerInput.pan(event); }),
+      LongPressGesture({ repeat: false, duration: 400 })
+        .allowedTypes([SourceTool.Finger, SourceTool.Pen])
+        .onAction((event: GestureEvent) => { this.readerInput.longPress(event); })));
+  }
+
   build() {
     Column() {
       if (this.findOpen) {
@@ -323,39 +397,15 @@ export struct JadeMarkdownReader {
         });
       }
       Stack({ alignContent: Alignment.TopStart }) {
-        Stack({ alignContent: Alignment.TopStart }) {
-        XComponent({ type: XComponentType.SURFACE, controller: this.rendererSurface })
-        .width('100%').height('100%')
-        .id(this.documentFocus).focusable(true).defaultFocus(true)
-        .onKeyEvent((event: KeyEvent) => { this.documentKey(event); })
-        .onBlur(() => { this.readerInput.cancelMouse(); })
-        .onSizeChange((_old: SizeOptions, next: SizeOptions) => {
-          const width = Number(next.width);
-          const height = Number(next.height);
-          this.onViewport(width);
-          if (this.areaW !== width || this.areaH !== height) {
-            this.areaW = width; this.areaH = height;
-            this.readerInput.setArea(width, height);
-            this.selection = new SelectionFrame();
-          }
-          this.rendererSurface.onArea(width, height);
-        })
-        .onTouch((event: TouchEvent) => { this.readerInput.touch(event); })
-        .onMouse((event: MouseEvent) => { this.readerInput.mouse(event, this.focusDocumentFromPointer); })
-        .onHover((hovered: boolean) => { this.readerInput.hover(hovered); })
-        .onAxisEvent((event: AxisEvent) => {
-          this.readerInput.wheel(event.getHorizontalAxisValue(), event.getVerticalAxisValue());
-        })
-        .onClick((event: ClickEvent) => { this.readerInput.click(event); })
-        .gesture(GestureGroup(GestureMode.Parallel,
-          PanGesture({ fingers: 1, direction: PanDirection.All, distance: 5 })
-            .allowedTypes([SourceTool.Finger, SourceTool.Pen])
-            .onActionStart((event: GestureEvent) => { this.readerInput.startPan(event); })
-            .onActionUpdate((event: GestureEvent) => { this.readerInput.pan(event); }),
-          LongPressGesture({ repeat: false, duration: 400 })
-            .allowedTypes([SourceTool.Finger, SourceTool.Pen])
-            .onAction((event: GestureEvent) => { this.readerInput.longPress(event); })));
-        }.width('100%').height('100%').accessibilityVirtualNode(this.virtualDocument)
+        if (this.experimentalNativeAccessibility) {
+          Stack({ alignContent: Alignment.TopStart }) {
+            this.readerSurfaceView(true);
+          }.width('100%').height('100%')
+        } else {
+          Stack({ alignContent: Alignment.TopStart }) {
+            this.readerSurfaceView(false);
+          }.width('100%').height('100%').accessibilityVirtualNode(this.virtualDocument)
+        }
         if (this.selection.start) {
           SelectionGrip({ kind: 7, pointX: this.selection.start.x, pointY: this.selection.start.y,
             viewW: this.selection.width, viewH: this.selection.height,

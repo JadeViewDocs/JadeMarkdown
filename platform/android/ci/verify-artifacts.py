@@ -17,7 +17,11 @@ exports = {"open", "paint", "hit", "suspend", "close",
            "accessibilitySetSelection", "setFonts", "codeCopy"}
 parser = argparse.ArgumentParser()
 parser.add_argument("--smoke-x86", action="store_true", help="Only the emulator APK is built")
-smoke = parser.parse_args().smoke_x86
+parser.add_argument("--aar-only", action="store_true", help="Verify only the dual ABI SDK AAR")
+args = parser.parse_args()
+if args.smoke_x86 and args.aar_only:
+    parser.error("--smoke-x86 and --aar-only are mutually exclusive")
+smoke = args.smoke_x86
 architectures = {"x86_64": 62}
 if not smoke:
     architectures["arm64-v8a"] = 183
@@ -50,7 +54,7 @@ def check_library(blob, abi):
           f"sha256={hashlib.sha256(blob).hexdigest()}")
 
 
-packages = [(root.parent.parent / "examples/android/build/outputs/apk/debug/demo-debug.apk", "lib")]
+packages = [] if args.aar_only else [(root.parent.parent / "examples/android/build/outputs/apk/debug/demo-debug.apk", "lib")]
 if not smoke:
     packages.append((root / "library/build/outputs/aar/library-release.aar", "jni"))
 for package, libdir in packages:
@@ -65,7 +69,7 @@ for package, libdir in packages:
             check_library(z.read(item), architecture)
 
 for triple in (["x86_64-linux-android"] if smoke else ["x86_64-linux-android", "aarch64-linux-android"]):
-    keys = list((root.parent / "target" / triple / "release/build").glob("**/out/skia/key.txt"))
+    keys = list((root.parent.parent / "target" / triple / "release/build").glob("**/out/skia/key.txt"))
     expected = f"-{triple}-jpegd-jpege-pdf-textlayout"
     assert any(key.read_text().strip().endswith(expected) for key in keys), f"missing CPU prebuilt: {triple}"
     print("Skia binary-cache:", ", ".join(key.read_text().strip() for key in keys))

@@ -22,20 +22,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "accesskit_windows"
-version = "0.35.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2cf48dbd04039df6029473f97881c7302010896ff48fa1d967422f312f44a12c"
-dependencies = [
- "accesskit",
- "accesskit_consumer",
- "hashbrown",
- "static_assertions",
- "windows",
- "windows-core",
-]
-
-[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -281,8 +267,8 @@ name = "jade-markdown"
 version = "0.1.0"
 dependencies = [
  "accesskit",
- "accesskit_windows",
  "crc32fast",
+ "jade-markdown-accesskit-windows",
  "md5",
  "pulldown-cmark",
  "regex-syntax",
@@ -290,6 +276,18 @@ dependencies = [
  "syntect",
  "two-face",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "jade-markdown-accesskit-windows"
+version = "0.35.3-jade.1"
+dependencies = [
+ "accesskit",
+ "accesskit_consumer",
+ "hashbrown",
+ "static_assertions",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]

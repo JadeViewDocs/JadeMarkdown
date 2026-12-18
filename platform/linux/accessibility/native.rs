@@ -1,6 +1,8 @@
 //! Only platform-independent document data crosses into this Linux transport.
 //! Never wait for the window or renderer from an AccessKit callback.
-use super::document::{source_id, Command, Frame};
+use super::document::{action_source_id, Command, Frame};
+use super::reading::ReadingText;
+use crate::ViewportAnchor;
 use accesskit::{
     Action, ActionHandler, ActionRequest, ActivationHandler, DeactivationHandler,
     Node, NodeId, Rect, Role, TreeId, TreeInfo, TreeUpdate,
@@ -22,6 +24,7 @@ pub enum NativeEvent {
     Activated(u64),
     Deactivated(u64),
     Action(u64, ActionRequest),
+    RevealReading(u64, TreeId, ViewportAnchor),
 }
 
 #[derive(Clone)]
@@ -53,6 +56,8 @@ pub struct Bridge {
     opt_in: bool,
     demand: Option<Demand>,
     applied: Option<Applied>,
+    reading: Option<Arc<dyn accesskit_unix::DocumentText>>,
+    notify: Notify,
 }
 
 struct Applied {
@@ -121,12 +126,14 @@ impl Bridge {
             adapter: accesskit_unix::Adapter::new(
                 Activate(state.clone(), notify.clone()),
                 HandleAction(state.clone(), notify.clone()),
-                Deactivate(state.clone(), notify),
+                Deactivate(state.clone(), notify.clone()),
             ),
             state,
             opt_in: desktop_opt_in,
             demand: None,
             applied: None,
+            reading: None,
+            notify,
         }
     }
 
@@ -162,8 +169,14 @@ impl Bridge {
             }
             NativeEvent::Deactivated(stamp) if stamp == current => {
                 self.applied = None;
+                self.reading = None;
                 self.demand = None;
                 Some(Dispatch::SetDemand(None))
+            }
+            NativeEvent::RevealReading(stamp, tree, id) if stamp == current
+                && self.applied.as_ref().is_some_and(|frame| frame.document == tree) =>
+            {
+                Some(Dispatch::Command(Command::RevealReading(tree, id)))
             }
             NativeEvent::Action(stamp, request) if stamp == current => {
                 if self.demand.as_ref().is_some_and(|d| d.stamp != stamp) {
@@ -183,8 +196,11 @@ impl Bridge {
                 if request.target_tree != applied.document {
                     return None;
                 }
+                if request.target_node == super::document::DOCUMENT && request.action == Action::Focus {
+                    return Some(Dispatch::Command(Command::FocusDocument(applied.document)));
+                }
                 let data = applied.nodes.get(&request.target_node)?;
-                let source = source_id(request.target_node)?;
+                let source = action_source_id(request.action, request.target_node)?;
                 let command = match request.action {
                     Action::Focus => Command::Focus(applied.document, source),
                     Action::ScrollIntoView => Command::Reveal(applied.document, source),
@@ -216,6 +232,14 @@ impl Bridge {
             // First install the graft, without focusing it until its subtree
             // exists. Detaching an older document cannot rebind stale node IDs.
             previous = None;
+            let notify = self.notify.clone();
+            let tree = frame.document;
+            let reading: Arc<dyn accesskit_unix::DocumentText> = Arc::new(ReadingText::new(
+                frame.source.clone(), frame.theme.clone(),
+                move |id| notify(NativeEvent::RevealReading(stamp, tree, id)),
+            ));
+            self.adapter.set_document_text(&reading);
+            self.reading = Some(reading);
             if !self.apply(stamp, discovery_update(Some(frame.document), false)) {
                 return;
             }
@@ -238,15 +262,13 @@ impl Bridge {
                 return;
             }
         }
-        // Browsing a new viewport alone cannot take keyboard focus. When the
-        // reader committed the first semantic focus, enter the document graft.
-        let had_focus = previous.as_ref().is_some_and(|old| old.focus != super::document::DOCUMENT);
-        let has_focus = frame.focus != super::document::DOCUMENT;
-        if had_focus != has_focus && !self.apply(stamp, TreeUpdate {
+        // Once explicitly enabled, the reader's client area is a real
+        // document focus target; AccessKit still gates it on OS window focus.
+        if fresh && !self.apply(stamp, TreeUpdate {
             nodes: Vec::new(),
             tree: None,
             tree_id: TreeId::ROOT,
-            focus: if has_focus { DOCUMENT } else { WINDOW },
+            focus: DOCUMENT,
         }) {
             return;
         }

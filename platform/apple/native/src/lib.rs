@@ -55,9 +55,12 @@ pub unsafe extern "C" fn jade_apple_create(markdown: *const c_char, root: *const
     let Ok(source) = CStr::from_ptr(markdown).to_str() else { return std::ptr::null_mut(); };
     let root = (!root.is_null()).then(|| CStr::from_ptr(root).to_str().ok().map(PathBuf::from)).flatten();
     let toolbar = FontMgr::new().legacy_make_typeface(None, FontStyle::normal()).map(|face| Font::new(face, 12.0));
+    let mut theme = Theme::light();
+    theme.code_title.enabled = true;
+    theme.code_copy.enabled = toolbar.is_some();
     Box::into_raw(Box::new(Reader {
         doc: Arc::new(ReaderDocument::parse(source)), renderer: Renderer::default(),
-        theme: Theme::light(), root, window: None, first: 0, width: 0.0, height: 0.0,
+        theme, root, window: None, first: 0, width: 0.0, height: 0.0,
         top: 0.0, toolbar, focus: None,
     }))
 }

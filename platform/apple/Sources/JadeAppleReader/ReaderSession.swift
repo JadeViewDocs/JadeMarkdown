@@ -126,9 +126,9 @@ final class ReaderSession: JadeAXSource {
 
     func adjacent(to id: JadeAXID, direction: JadeAXDirection) -> JadeAXID? {
         guard let handle, id.generation == generation else { return nil }
-        var result = JadeKey(block: 0, part: 0)
+        var result = JadeKey(block: 0, part: 0, fragment: 0)
         guard jade_apple_neighbour(handle.native, key(id), direction == .next, &result) else { return nil }
-        return JadeAXID(generation: generation, block: UInt64(truncatingIfNeeded: result.block), part: UInt64(truncatingIfNeeded: result.part))
+        return axID(result)
     }
 
     func reveal(_ id: JadeAXID, completion: @escaping @MainActor (Bool) -> Void) -> Bool {
@@ -153,7 +153,16 @@ final class ReaderSession: JadeAXSource {
 
     func focusChanged(_ id: JadeAXID?) {}
 
-    private func key(_ id: JadeAXID) -> JadeKey { JadeKey(block: Int(truncatingIfNeeded: id.block), part: Int(truncatingIfNeeded: id.part)) }
+    private func axID(_ key: JadeKey) -> JadeAXID {
+        JadeAXID(generation: generation, block: UInt64(truncatingIfNeeded: key.block),
+                 part: UInt64(truncatingIfNeeded: key.part),
+                 fragment: UInt64(truncatingIfNeeded: key.fragment))
+    }
+
+    private func key(_ id: JadeAXID) -> JadeKey {
+        JadeKey(block: Int(truncatingIfNeeded: id.block), part: Int(truncatingIfNeeded: id.part),
+                fragment: Int(truncatingIfNeeded: id.fragment))
+    }
 
     private final class ActionBox { var result: (UInt8, String)? }
     private static let receiveAction: JadeActionSink = { raw, code, bytes, count in
@@ -168,9 +177,15 @@ final class ReaderSession: JadeAXSource {
         guard let raw, let wire = ptr?.pointee, let bytes = wire.label else { return false }
         let box = Unmanaged<SnapshotBox>.fromOpaque(raw).takeUnretainedValue()
         let sourceLabel = String(decoding: UnsafeBufferPointer(start: bytes, count: wire.label_len), as: UTF8.self)
-        let label = wire.ordinal > 0
-            ? String.localizedStringWithFormat(NSLocalizedString("%llu. %@", comment: "Ordered list item"), wire.ordinal, sourceLabel)
-            : sourceLabel
+        let label: String
+        if wire.role == 7 && sourceLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            label = NSLocalizedString("Empty cell", bundle: .module, comment: "Read-only Markdown table cell")
+        } else if wire.ordinal > 0 {
+            label = String.localizedStringWithFormat(
+                NSLocalizedString("%llu. %@", comment: "Ordered list item"), wire.ordinal, sourceLabel)
+        } else {
+            label = sourceLabel
+        }
         let role: JadeAXRole
         switch wire.role {
         case 1: role = .heading
@@ -185,14 +200,14 @@ final class ReaderSession: JadeAXSource {
         let value: String?
         if let checked {
             value = checked
-                ? NSLocalizedString("Checked", comment: "Read-only Markdown task")
-                : NSLocalizedString("Unchecked", comment: "Read-only Markdown task")
+                ? NSLocalizedString("Checked", bundle: .module, comment: "Read-only Markdown task")
+                : NSLocalizedString("Unchecked", bundle: .module, comment: "Read-only Markdown task")
         } else if wire.role == 1 && wire.level > 0 {
             value = String.localizedStringWithFormat(
                 NSLocalizedString("Heading level %d", comment: "Markdown heading level"), Int(wire.level))
         } else if wire.role == 7 {
             value = String.localizedStringWithFormat(
-                NSLocalizedString("Row %u, column %u", comment: "Markdown table coordinates"),
+                NSLocalizedString("Row %u, column %u", bundle: .module, comment: "Markdown table coordinates"),
                 wire.row &+ 1, wire.column &+ 1)
         } else {
             value = nil
@@ -213,8 +228,7 @@ final class ReaderSession: JadeAXSource {
         let box = SnapshotBox()
         jade_apple_snapshot(handle.native, Unmanaged.passUnretained(box).toOpaque(), Self.receiveNode)
         for (key, node) in box.nodes {
-            let id = JadeAXID(generation: generation, block: UInt64(truncatingIfNeeded: key.block),
-                              part: UInt64(truncatingIfNeeded: key.part))
+            let id = axID(key)
             if nodes.updateValue(node, forKey: id) == nil { ids.append(id) }
         }
     }

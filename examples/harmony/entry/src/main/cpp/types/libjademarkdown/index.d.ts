@@ -10,6 +10,8 @@ export const pointer: (reader: object, action: number, x: number, y: number) => 
 export const find: (reader: object, id: number, query: string) => void;
 export const findStep: (reader: object, id: number, direction: number) => void;
 export const searchColors: (reader: object, ordinary: number, active: number) => void;
+export const nativeScrollComplete: (session: object) => void;
+export const nativeAccessibilityHost: (session: object, id: string, node: object | undefined, density: number, font: number, x: number, y: number) => string | undefined;
 export const virtualAccessibility: (reader: object, enabled: boolean) => string;
 export const virtualAccessibilityAction: (reader: object, document: string, lease: string, block: string,
   part: string, fragment: string, action: number) => void;

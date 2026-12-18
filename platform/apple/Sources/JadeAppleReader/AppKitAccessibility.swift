@@ -114,7 +114,7 @@ public class JadeAccessibleSurfaceView: NSView {
                 guard let self else { return }
                 _ = self.accessibilityChildren()
                 guard let object = self.objects[target] else { return }
-                NSAccessibility.post(element: object, notification: .layoutChanged)
+                NSAccessibility.post(element: self, notification: .layoutChanged, userInfo: [.uiElements: [object]])
             } ?? false
         }
     }

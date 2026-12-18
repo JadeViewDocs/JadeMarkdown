@@ -5,7 +5,7 @@
 #include <stddef.h>
 
 typedef struct Reader Reader;
-typedef struct { size_t block, part; } JadeKey;
+typedef struct { size_t block, part, fragment; } JadeKey;
 typedef struct {
     JadeKey key;
     const uint8_t *label;

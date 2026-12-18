@@ -7,7 +7,13 @@ description = "Native Markdown layout and rendering powered by Skia"
 repository = "https://github.com/JadeViewDocs/JadeMarkdown"
 readme = "README.md"
 default-run = "jade-render"
-publish = false
+license = "MIT"
+publish = ["crates-io"]
+include = [
+    "/src/**/*.rs", "/src/core/README.md", "/platform/mod.rs", "/platform/linux/mod.rs", "/platform/linux/accessibility/*.rs",
+    "/platform/windows/mod.rs", "/platform/windows/clipboard.rs", "/platform/windows/accessibility/*.rs",
+    "/examples/code-samples.md", "/README.md", "/LICENSE", "/LICENSE.marknative",
+]
 
 [features]
 # Upstream's smallest Windows Paragraph prebuild includes PDF.
@@ -44,7 +50,7 @@ two-face = { version = "0.5", optional = true, default-features = false, feature
 [target.'cfg(windows)'.dependencies]
 # Native UIA; no windowing crate or accessibility tree is required by the renderer.
 accesskit = "=0.25.2"
-accesskit_windows = "=0.35.3"
+accesskit_windows = { package = "jade-markdown-accesskit-windows", version = "=0.35.3-jade.1", path = "platform/windows/vendor/accesskit_windows" }
 # Match rust-skia's windows-rs ABI for Ganesh backend handles.
 windows = { version = "0.101.0", default-features = false, optional = true, features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
 
@@ -56,7 +62,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphic
 
 [target.'cfg(target_os = "linux")'.dependencies]
 accesskit = { version = "=0.25.2", optional = true }
-accesskit_unix = { version = "=0.24.1", optional = true }
+accesskit_unix = { package = "jade-markdown-accesskit-unix", version = "=0.24.1-jade.1", path = "platform/linux/vendor/accesskit_unix", optional = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # The reference Linux viewer presents CPU pixels through X11 or XWayland.
@@ -66,7 +72,11 @@ bytemuck = "1.24"
 x11-clipboard = "0.9.3"
 
 [workspace]
-members = ["platform/android/native"]
-exclude = ["platform/harmony/native"]
+members = [
+    "platform/android/native",
+    "platform/linux/vendor/accesskit_unix",
+    "platform/windows/vendor/accesskit_windows",
+]
+exclude = ["platform/harmony/native", "platform/apple/native", "platform/windows/sdk"]
 default-members = ["."]
 resolver = "2"

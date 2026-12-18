@@ -339,8 +339,13 @@ impl Reader {
                 self.left_click(down, at);
                 if down && (chrome || self.search.is_some() || self.zoom_edit.is_some()) {
                     self.accessibility.focus_chrome();
-                } else if document && self.pressed.is_some_and(|press| !press.defer_document_focus) {
-                    self.accessibility.focus_text_at(self.pressed.and_then(|press| press.anchor));
+                } else if document && (self.pressed_copy.is_some()
+                    || self.pressed.is_some_and(|press| !press.defer_document_focus))
+                {
+                    self.accessibility.focus_pointer(
+                        self.revision.document, [self.pointer.x, self.pointer.y],
+                        self.pressed.and_then(|press| press.anchor),
+                    );
                 }
             }
             _ => {}

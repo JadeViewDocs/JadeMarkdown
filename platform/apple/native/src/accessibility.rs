@@ -1,15 +1,19 @@
 use super::{send_event, Reader, BLOCK_LOOKBEHIND};
-use jade_markdown::{AccessibilityAction, AccessibilityId, AccessibilityRole};
+use jade_markdown::{accessibility::AccessibilityReadingId, AccessibilityAction, AccessibilityId, AccessibilityRole};
 use std::ffi::c_void;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct JadeKey { block: usize, part: usize }
-impl From<AccessibilityId> for JadeKey {
-    fn from(id: AccessibilityId) -> Self { Self { block: id.block, part: id.part } }
+pub struct JadeKey { block: usize, part: usize, fragment: usize }
+impl From<AccessibilityReadingId> for JadeKey {
+    fn from(id: AccessibilityReadingId) -> Self {
+        Self { block: id.owner.block, part: id.owner.part, fragment: id.fragment }
+    }
 }
-impl From<JadeKey> for AccessibilityId {
-    fn from(id: JadeKey) -> Self { Self { block: id.block, part: id.part } }
+impl From<JadeKey> for AccessibilityReadingId {
+    fn from(id: JadeKey) -> Self {
+        Self { owner: AccessibilityId { block: id.block, part: id.part }, fragment: id.fragment }
+    }
 }
 
 #[repr(C)]
@@ -31,7 +35,8 @@ pub unsafe extern "C" fn jade_apple_snapshot(r: *const Reader, context: *mut c_v
     let band = r.top..r.top + r.height;
     let mut buttons = r.toolbar_buttons(band.start, band.end).peekable();
     let narrow = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
-    for node in w.measured().accessibility_window_with_focus(&r.doc, r.first, band, r.focus.map(Into::into)) {
+    for reading in w.measured().accessibility_reading_window(&r.doc, r.first, band, r.focus.map(Into::into)) {
+        let node = reading.node;
         let mut label = node.label;
         let mut level = 0;
         let (mut row, mut column) = (0, 0);
@@ -66,7 +71,12 @@ pub unsafe extern "C" fn jade_apple_snapshot(r: *const Reader, context: *mut c_v
         let right = full[2].min(r.width);
         let bottom = (full[3] - r.top).min(r.height);
         if !(right > left && bottom > top) { continue; }
-        let list = r.doc.accessibility_context(node.id);
+        // Only the structural fragment owns list position and ordinal metadata.
+        let list = match node.role {
+            AccessibilityRole::Task { .. } | AccessibilityRole::ListItem { .. } =>
+                r.doc.accessibility_context(node.id),
+            _ => Default::default(),
+        };
         let checked = match node.role {
             AccessibilityRole::Task { checked, .. } => if checked { 1 } else { 0 },
             _ => -1,
@@ -77,7 +87,7 @@ pub unsafe extern "C" fn jade_apple_snapshot(r: *const Reader, context: *mut c_v
             None => 0,
         };
         let wire = JadeNode {
-            key: node.id.into(), label: label.as_ptr(), label_len: label.len(),
+            key: reading.id.into(), label: label.as_ptr(), label_len: label.len(),
             left, top, width: right - left, height: bottom - top,
             ordinal: list.list_ordinal.unwrap_or(0), position: list.position_in_set.map_or(0, narrow),
             set_size: list.set_size.map_or(0, narrow), row, column, role, level, checked, action,
@@ -92,9 +102,9 @@ pub unsafe extern "C" fn jade_apple_neighbour(r: *const Reader, key: JadeKey, fo
     let mut current = key.into();
     // Keep this bounded, including long runs of empty-alt images.
     for _ in 0..128 {
-        let Some(id) = r.doc.accessibility_neighbor_with_theme(current, forward, &r.theme) else { return false; };
+        let Some(id) = r.doc.accessibility_reading_neighbor(current, forward, &r.theme) else { return false; };
         current = id;
-        if r.doc.accessibility_read(id).is_some_and(|n| match n.role {
+        if r.doc.accessibility_read(id.owner).is_some_and(|n| match n.role {
             AccessibilityRole::Table { .. } => false,
             AccessibilityRole::Image => !n.label.trim().is_empty(),
             AccessibilityRole::CodeCopy => r.toolbar.is_some(),
@@ -110,7 +120,7 @@ pub unsafe extern "C" fn jade_apple_neighbour(r: *const Reader, key: JadeKey, fo
 #[no_mangle]
 pub unsafe extern "C" fn jade_apple_reveal(r: *mut Reader, key: JadeKey) -> bool {
     let Some(r) = r.as_mut().filter(|r| r.height > 0.0) else { return false; };
-    let Some(anchor) = r.doc.accessibility_anchor(key.into()) else { return false; };
+    let Some(anchor) = r.doc.accessibility_reading_anchor(key.into()) else { return false; };
     r.focus = Some(key);
     r.rebase(Some(anchor), key.block.saturating_sub(BLOCK_LOOKBEHIND));
     // Include a little context above the target. The AX host only accepts focus
@@ -124,11 +134,73 @@ pub unsafe extern "C" fn jade_apple_activate(
     r: *const Reader, key: JadeKey, action: u8, context: *mut c_void, sink: Option<ActionSink>,
 ) -> bool {
     let (Some(r), Some(sink)) = (r.as_ref(), sink) else { return false; };
+    if key.fragment != 0 { return false; }
     let action = match action {
         1 => AccessibilityAction::Activate,
         2 if r.toolbar.is_some() => AccessibilityAction::Copy,
         _ => return false,
     };
-    r.doc.accessibility_action_with_theme(key.into(), action, &r.theme)
+    r.doc.accessibility_action_with_theme(AccessibilityReadingId::from(key).owner, action, &r.theme)
         .is_some_and(|e| send_event(e, context, sink))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{jade_apple_create, jade_apple_draw};
+    use std::{ffi::CString, ptr, slice};
+
+    type Stop = (AccessibilityReadingId, u8, String);
+
+    unsafe extern "C" fn collect(context: *mut c_void, node: *const JadeNode) -> bool {
+        let out = &mut *context.cast::<Vec<Stop>>();
+        let node = &*node;
+        let text = String::from_utf8_lossy(slice::from_raw_parts(node.label, node.label_len));
+        out.push((node.key.into(), node.role, text.into_owned()));
+        true
+    }
+
+    #[test]
+    fn snapshot_and_paging_share_the_same_spoken_stop_ids() {
+        let mut markdown = String::from(
+            "Before [one link](https://example.com) after.\n\n~~~rust\nfn main() {}\n~~~\n",
+        );
+        for i in 0..30 {
+            markdown.push_str(&format!("\nParagraph {i} for cross viewport reading.\n"));
+        }
+        let markdown = CString::new(markdown).unwrap();
+        let mut pixels = vec![0; 380 * 310 * 4];
+        unsafe {
+            let reader = jade_apple_create(markdown.as_ptr(), ptr::null());
+            assert!(!reader.is_null());
+            let mut reader = Box::from_raw(reader);
+            let mut snapshot = |reader: &mut Reader| {
+                assert!(jade_apple_draw(reader, 380.0, 310.0, 1.0, 380, 310,
+                                        pixels.as_mut_ptr(), pixels.len()));
+                let mut stops = Vec::<Stop>::new();
+                jade_apple_snapshot(reader, (&mut stops as *mut Vec<Stop>).cast(), Some(collect));
+                stops
+            };
+            let stops = snapshot(&mut reader);
+            let labels: Vec<_> = stops.iter().map(|(_, _, label)| label.trim()).collect();
+            assert_eq!(&labels[..3], &["Before", "one link", "after."]);
+            assert_eq!(stops.iter().filter(|(_, _, label)| label.contains("one link")).count(), 1);
+            assert!(stops.iter().any(|(_, role, label)| *role == 8 && label == "Rust"));
+            assert!(stops.iter().any(|(_, role, _)| *role == 4));
+
+            let next_stop = |reader: &Reader, from: AccessibilityReadingId| {
+                let mut next = from.into();
+                assert!(jade_apple_neighbour(reader, from.into(), true, &mut next));
+                AccessibilityReadingId::from(next)
+            };
+            assert_eq!(next_stop(&reader, stops[0].0), stops[1].0);
+            assert_eq!(next_stop(&reader, stops[1].0), stops[2].0);
+            assert_ne!(stops[0].0.fragment, stops[2].0.fragment);
+
+            let target = next_stop(&reader, stops.last().unwrap().0);
+            assert!(!stops.iter().any(|(id, _, _)| *id == target));
+            assert!(jade_apple_reveal(&mut *reader, target.into()));
+            assert!(snapshot(&mut reader).iter().any(|(id, _, _)| *id == target));
+        }
+    }
 }

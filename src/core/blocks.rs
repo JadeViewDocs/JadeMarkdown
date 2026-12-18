@@ -1,5 +1,5 @@
 //! Rich reader blocks wrap the shared Markdown parser rather than replace it.
-use super::table::{self, CellSources, Table};
+use super::{html::standalone_table, table::{self, CellSources, Table}};
 use crate::core::{ImageSpec, ParseOptions, SharedBlock};
 use crate::Document;
 use pulldown_cmark::{Alignment, Event, Options, Parser, Tag, TagEnd};
@@ -119,6 +119,7 @@ pub(crate) fn parse(markdown: &str, options: ParseOptions) -> Vec<ReaderBlock> {
     let mut cursor = 0;
     let mut out = Vec::new();
     let mut cells = CellSources::default();
+    let mut nesting = 0usize;
     while let Some((event, range)) = events.next() {
         match event {
             Event::Start(Tag::Table(align)) => {
@@ -152,6 +153,22 @@ pub(crate) fn parse(markdown: &str, options: ParseOptions) -> Vec<ReaderBlock> {
                 }));
                 cursor = range.end;
             }
+            Event::Start(Tag::HtmlBlock) if options.html && nesting == 0 => {
+                if let Some(table) = standalone_table(&markdown[range.clone()]) {
+                    append_basic(&mut out, &markdown[cursor..range.start], options);
+                    out.push(ReaderBlock::Table(table));
+                    cursor = range.end;
+                    for (event, _) in events.by_ref() {
+                        if event == Event::End(TagEnd::HtmlBlock) {
+                            break;
+                        }
+                    }
+                } else {
+                    nesting += 1;
+                }
+            }
+            Event::Start(_) => nesting += 1,
+            Event::End(_) => nesting = nesting.saturating_sub(1),
             _ => {}
         }
     }

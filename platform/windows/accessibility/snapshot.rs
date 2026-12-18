@@ -1,6 +1,6 @@
 //! Bind stable source objects to native UIA roles, text ranges, and focus.
 use super::{measured_text::WindowsText, visible_text, Projection, Slot, State, TreeUpdate, DOCUMENT, ROOT};
-use accesskit::{Action, Node, NodeId, Role, Toggled, TreeId, TreeInfo};
+use accesskit::{Action, ListStyle, Node, NodeId, Role, Toggled, TreeId, TreeInfo};
 use crate::{AccessibilityNode, AccessibilityRole};
 use std::collections::HashMap;
 
@@ -20,17 +20,29 @@ impl State {
         }
         let previous = std::mem::take(&mut self.visible);
         for node in &semantic {
-            let native = previous.get(&node.id).map_or_else(
-                || {
-                    self.counter += 1;
-                    NodeId(self.counter + DOCUMENT.0)
-                },
-                |slot| slot.native,
-            );
+            let prior = previous.get(&node.id);
+            let native = prior.map_or_else(|| self.next_native_id(), |slot| slot.native);
+            // Keep the real quote group and its readable text leaf as separate
+            // native objects. Its label/run IDs stay stable across snapshots.
+            let quote_text = (matches!(node.role, AccessibilityRole::BlockQuote { .. })
+                && !node.label.trim().is_empty())
+                .then(|| prior.and_then(|slot| slot.quote_text).unwrap_or_else(|| self.next_native_id()));
+            let bounds = node.bounds.and_then(|b| geometry.bounds(b));
             let readable_picture = node.role == AccessibilityRole::Image
-                && !node.label.trim().is_empty()
-                && node.bounds.and_then(|b| geometry.bounds(b)).is_some();
-            let slot = Slot { native, action: node.action, picture: readable_picture };
+                && !node.label.trim().is_empty() && bounds.is_some();
+            let pointer_bounds = if matches!(node.role, AccessibilityRole::Task { .. }
+                | AccessibilityRole::Link | AccessibilityRole::TableCell { .. }
+                | AccessibilityRole::CodeTitle | AccessibilityRole::CodeCopy)
+            {
+                bounds
+            } else {
+                None
+            };
+            let scroll_bounds = node.bounds.map(|b| [b[1], b[3]]);
+            let slot = Slot {
+                native, action: node.action, picture: readable_picture,
+                quote_text, scroll_bounds, pointer_bounds,
+            };
             if readable_picture && picture.is_some_and(|(_, block)| block == node.id.block) {
                 self.focus = Some(native);
                 self.chrome_focused = false;
@@ -57,10 +69,10 @@ impl State {
         document.set_read_only();
         document.set_children(children.remove(&DOCUMENT).unwrap_or_default());
         document.add_action(Action::Focus);
-        document.add_action(Action::ScrollUp);
-        document.add_action(Action::ScrollDown);
         self.scroll = (geometry.factor, geometry.scroll_max);
         if geometry.scroll_max > 0.0 {
+            document.add_action(Action::ScrollUp);
+            document.add_action(Action::ScrollDown);
             let pixel = |v: f32| f64::from(v) * f64::from(geometry.factor);
             document.add_action(Action::SetScrollOffset);
             document.set_scroll_y_min(0.0);
@@ -83,11 +95,16 @@ impl State {
         for item in semantic {
             let slot = self.visible[&item.id];
             let mut node = native_node(item.role);
-            node.set_label(item.label);
+            if node.role() == Role::Label {
+                // AccessKit exposes static text from Value, not Label.
+                node.set_value(item.label);
+            } else if slot.quote_text.is_none() {
+                node.set_label(item.label);
+            }
             if matches!(item.role, AccessibilityRole::ListItem { .. } | AccessibilityRole::Task { .. }) {
                 set_list_context(&mut node, source.accessibility_context(item.id));
             }
-            let bounds = item.bounds.and_then(|b| geometry.bounds(b));
+            let bounds = item.bounds.and_then(|b| geometry.text_bounds(b));
             if let Some(bounds) = bounds {
                 node.set_bounds(bounds);
             }
@@ -97,7 +114,10 @@ impl State {
             if slot.action.is_some() {
                 node.add_action(Action::Click);
             }
-            let mut child_ids = if let Some(runs) = measured.remove(&item.id) {
+            if geometry.scroll_max > 0.0 && slot.scroll_bounds.is_some() {
+                node.add_action(Action::ScrollIntoView);
+            }
+            let run_ids = if let Some(runs) = measured.remove(&item.id) {
                 let ids = runs.iter().map(|(id, _)| *id).collect();
                 nodes.extend(runs);
                 ids
@@ -105,6 +125,23 @@ impl State {
                 visible_text::append(slot.native, &item, &mut text_budget, &mut nodes)
             } else {
                 Vec::new()
+            };
+            let mut child_ids = if let Some(text_id) = slot.quote_text {
+                let mut leaf = Node::new(Role::Label);
+                leaf.set_value(item.label);
+                if geometry.scroll_max > 0.0 && slot.scroll_bounds.is_some() {
+                    leaf.add_action(Action::ScrollIntoView);
+                }
+                if let Some(bounds) = bounds {
+                    leaf.set_bounds(bounds);
+                }
+                if !run_ids.is_empty() {
+                    leaf.set_children(run_ids);
+                }
+                nodes.push((text_id, leaf));
+                vec![text_id]
+            } else {
+                run_ids
             };
             child_ids.extend(children.remove(&slot.native).unwrap_or_default());
             if !child_ids.is_empty() {
@@ -153,7 +190,6 @@ fn native_node(role: AccessibilityRole) -> Node {
         Markdown::CodeBlock => Role::Code,
         Markdown::CodeCopy => Role::Button,
         Markdown::Separator => Role::Splitter,
-        _ => Role::Label,
     });
     match role {
         Markdown::Heading { level } => node.set_level(usize::from(level.saturating_sub(1))),
@@ -189,5 +225,10 @@ fn set_list_context(node: &mut Node, context: crate::AccessibilityContext) {
     // Expose the source's printed number as FullDescription, not Name/text.
     if let Some(ordinal) = context.list_ordinal {
         node.set_description(format!("{ordinal}."));
+        node.set_list_style(ListStyle::Numeric);
     }
 }
+
+#[cfg(test)]
+#[path = "snapshot_tests.rs"]
+mod snapshot_tests;

@@ -44,7 +44,7 @@ fn incremental_scroll_rebases_in_both_directions_and_keeps_anchor_on_resize() {
         .collect();
     let mut reader = Reader::new(&text, None).unwrap();
     for _ in 0..40 {
-        reader.fit([720, 980], 2., style(), 332.).unwrap();
+        assert!((reader.fit([720, 980], 2., style(), 332.).unwrap() - 332.).abs() < 0.5);
     }
     let (first, top, _) = reader.position();
     assert!(first > 0 && top > 32 && top - first < 48);
@@ -59,6 +59,25 @@ fn incremental_scroll_rebases_in_both_directions_and_keeps_anchor_on_resize() {
         reader.fit([720, 980], 2., style(), -332.).unwrap();
     }
     assert_eq!(reader.position(), (0, 0, 0.));
+}
+
+#[test]
+fn scroll_reports_applied_physical_delta_at_document_edges() {
+    let text: String = (0..80).map(|i| format!("Readable paragraph {i}.\n\n")).collect();
+    let mut reader = Reader::new(&text, None).unwrap();
+    let size = [720, 420];
+    assert_eq!(reader.fit(size, 2., style(), -300.).unwrap(), 0.);
+    assert_eq!(reader.fit(size, 2., style(), 80.).unwrap(), 80.);
+    assert_eq!(reader.fit(size, 2., style(), -300.).unwrap(), -80.);
+    for _ in 0..100 {
+        let applied = reader.fit(size, 2., style(), 300.).unwrap();
+        assert!((-0.5..=300.5).contains(&applied));
+        if reader.directions() & 2 == 0 {
+            assert_eq!(reader.fit(size, 2., style(), 300.).unwrap(), 0.);
+            return;
+        }
+    }
+    panic!("Never reached the final viewport");
 }
 
 #[test]
@@ -389,6 +408,7 @@ fn accessibility_snapshot_is_bounded_and_routes_real_code_and_link() {
         .lines()
         .any(|line| line.contains("\tHEADING\t") && line.ends_with("安卓")));
     assert!(!snapshot.contains("paragraph 3999"));
+    assert_eq!(snapshot.lines().filter(|row| row.ends_with("\treference")).count(), 1);
     let id = |role: &str| {
         let row: Vec<&str> = snapshot
             .lines()
@@ -401,6 +421,12 @@ fn accessibility_snapshot_is_bounded_and_routes_real_code_and_link() {
         }
     };
     let copy = id("COPY");
+    for role in ["CODE_TITLE", "COPY"] {
+        let record = snapshot.lines().map(|line| line.splitn(18, '\t').collect::<Vec<_>>())
+            .find(|row| row[4] == role).unwrap();
+        assert_eq!(record[5].parse::<u8>().unwrap() & 4, 0, "movement advertised on {role}");
+        assert_eq!(reader.accessibility_set_selection(id(role).into(), 0, 1), None);
+    }
     assert_eq!(
         reader.accessibility_action(copy, AccessibilityAction::Copy),
         Some(('C', "let x = \"文🙂\";\n".to_string()))
@@ -428,17 +454,85 @@ fn accessibility_reveal_rebases_visible_layout_and_keeps_source_selection() {
         .collect::<String>();
     let mut reader = Reader::new(&text, None).unwrap();
     reader.fit([640, 840], 2., style(), 0.).unwrap();
-    let mut id = jade_markdown::AccessibilityId { block: 0, part: 0 };
+    let mut id = jade_markdown::AccessibilityId { block: 0, part: 0 }.into();
     for _ in 0..40 {
         id = reader.accessibility_reveal(id, true).unwrap();
+        reader.fit([640, 840], 2., style(), 0.).unwrap();
     }
-    assert_eq!(id.block, 40);
+    assert_eq!(id.owner.block, 40);
     assert_eq!(reader.accessibility_set_selection(id, 11, 13), Some(true));
     assert_eq!(reader.selected_text(), "🌱");
     reader.fit([640, 840], 2., style(), 0.).unwrap();
     assert!(reader.accessibility_snapshot().contains("Section 40"));
     assert!(!reader.accessibility_snapshot().contains("Section 1023"));
     assert_eq!(reader.selected_text(), "🌱");
+}
+
+#[test]
+fn accessibility_preserves_inline_fragments_and_table_coordinates() {
+    use jade_markdown::{accessibility::AccessibilityReadingId, AccessibilityId};
+    let mut reader = Reader::new(
+        "A \u{1f603} [reference](https://example.invalid) tail\n\n| First | Second |\n|---|---|\n|-left-| Right |",
+        None,
+    ).unwrap();
+    reader.fit([800, 1200], 2., style(), 0.).unwrap();
+    let snapshot = reader.accessibility_snapshot();
+    let rows: Vec<Vec<_>> = snapshot.lines().map(|line| line.splitn(18, '\t').collect()).collect();
+    let get = |label: &str| rows.iter().find(|r| r[17] == label).unwrap();
+    assert_eq!(rows.iter().filter(|r| r[17].contains("reference")).count(), 1);
+    assert_eq!(get("reference")[4], "LINK");
+    let table = rows.iter().find(|r| r[4] == "TABLE").unwrap();
+    assert_eq!(&table[12..15], &["2", "2", "0"]);
+    for cell in rows.iter().filter(|r| r[4] == "TABLE_CELL") {
+        assert_eq!(&cell[2..4], &table[..2], "table cell lost its collection parent");
+    }
+    assert_eq!(&get("Second")[12..15], &["0", "1", "1"]);
+    assert_eq!(&get("Right")[12..15], &["1", "1", "0"]);
+    let tail = get(" tail");
+    let key = AccessibilityReadingId {
+        owner: AccessibilityId { block: tail[0].parse().unwrap(), part: tail[1].parse().unwrap() },
+        fragment: tail[16].parse().unwrap(),
+    };
+    assert_ne!(key.fragment, 0);
+    assert_eq!(reader.accessibility_set_selection(key, 1, 5), Some(true));
+    assert_eq!(reader.selected_text(), "tail");
+    assert_eq!(reader.accessibility_set_selection(key, 1, 6), None);
+    let neighbor = reader.accessibility_reveal(key, false).unwrap();
+    assert_eq!(neighbor.fragment, 0);
+    assert_ne!(neighbor.owner, key.owner);
+}
+
+#[test]
+fn accessibility_keeps_real_cell_ancestry_for_link_only_and_split_cells() {
+    let mut reader = Reader::new(
+        "| [Heading link](https://example.invalid/h) | Second |\n|---|---|\n| [Only link](https://example.invalid/a) | before [Middle link](https://example.invalid/b) after |",
+        None,
+    ).unwrap();
+    reader.fit([1100, 900], 2., style(), 0.).unwrap();
+    let snapshot = reader.accessibility_snapshot();
+    let rows: Vec<Vec<_>> = snapshot.lines().map(|line| line.splitn(18, '\t').collect()).collect();
+    let by_label = |label: &str| rows.iter().find(|row| row[17] == label).unwrap();
+    let table = rows.iter().find(|row| row[4] == "TABLE").unwrap();
+    for (label, position) in [("Heading link", ["0", "0", "1"]),
+                              ("Only link", ["1", "0", "0"]),
+                              ("Middle link", ["1", "1", "0"])] {
+        let link = by_label(label);
+        assert_eq!(link[4], "LINK");
+        assert_eq!(rows.iter().filter(|row| row[17].contains(label)).count(), 1);
+        let cell = rows.iter().find(|row| row[..2] == link[2..4] && row[16] == "0")
+            .unwrap_or_else(|| panic!("Missing true cell parent for {label}: {snapshot}"));
+        assert_eq!(cell[4], "TABLE_CELL_GROUP");
+        assert_eq!(&cell[12..15], &position);
+        assert_eq!(&cell[2..4], &table[..2]);
+        assert!(cell[17].is_empty()); // No extra spoken copy of the link or text.
+    }
+    let middle = by_label("Middle link");
+    for text in ["before ", " after"] {
+        let fragment = by_label(text);
+        assert_eq!(fragment[4], "TEXT");
+        assert_eq!(&fragment[2..4], &middle[2..4]);
+    }
+    assert_eq!(by_label("Second")[4], "TABLE_CELL"); // Ordinary cells unchanged.
 }
 
 #[test]

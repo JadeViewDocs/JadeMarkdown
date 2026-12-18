@@ -4,6 +4,12 @@
 #include <arkui/native_interface_accessibility.h>
 #include <arkui/native_node.h>
 #include <algorithm>
+#ifdef JADE_A11Y_TRACE
+#include <hilog/log.h>
+#define TRACE(...) OH_LOG_Print(LOG_APP, LOG_DEBUG, 0xD000, "JadeNativeA11y", __VA_ARGS__)
+#else
+#define TRACE(...) ((void)0)
+#endif
 #include <atomic>
 #include <limits>
 #include <map>
@@ -30,7 +36,7 @@ struct KeyHash {
     {
         const auto a = std::hash<uint64_t>{}(id.block);
         const auto b = std::hash<uint64_t>{}(id.part);
-        return a ^ (b + 0x9e3779b97f4a7c15ULL + (a << 6) + (a >> 2));
+        return (a ^ (b + 0x9e3779b97f4a7c15ULL + (a << 6) + (a >> 2))) ^ std::hash<uint64_t>{}(id.fragment);
     }
 };
 
@@ -105,11 +111,14 @@ struct Bridge::State {
     ArkUI_AccessibilityProvider* provider = nullptr;
     ArkUI_NodeHandle node = nullptr;
     bool ownsProvider = false;
+    bool enabled = false;
     std::atomic<bool> requested{false};
     uint64_t document = 0;
     ArkUI_IntOffset offset{0, 0};
     bool validOffset = false;
     int32_t focused = -1;
+    int32_t confirmedFocus = -1; // Changed only by actual service focus callbacks.
+    uint64_t focusActionEpoch = 0;
     std::optional<Request> pendingReveal;
     uint64_t frameNumber = 0;
     // Native element/parent/request-focus setters are int32, even though queries receive int64.
@@ -121,14 +130,14 @@ struct Bridge::State {
     Read Peek() const
     {
         std::lock_guard guard(lock);
-        return {validOffset ? frame : nullptr, offset.x, offset.y, focused};
+        return {enabled && validOffset ? frame : nullptr, offset.x, offset.y, focused};
     }
     bool Post(const Request& request)
     {
         PostRequest callback;
         {
             std::lock_guard guard(lock);
-            if (document != request.document || !post) { return false; }
+            if (!enabled || document != request.document || !post) { return false; }
             callback = post;
         }
         // The recipient rechecks the generation after dequeuing.
@@ -154,7 +163,7 @@ int32_t Fill(const Bridge::State::Read& read, const ViewNode& value, ArkUI_Acces
     if (!out || !read.frame) { return kBad; }
     const auto& node = value.node;
     bool root = value.id == kRoot;
-    bool focusable = !root && node.rect && !node.label.empty();
+    bool focusable = !root && node.rect && !node.label.empty() && node.role != Role::Table && node.role != Role::Separator;
     OH_ArkUI_AccessibilityElementInfoSetElementId(out, value.id);
     OH_ArkUI_AccessibilityElementInfoSetParentId(out, value.parent);
     OH_ArkUI_AccessibilityElementInfoSetComponentType(out, root ? "Scroll" : Component(node.role));
@@ -165,7 +174,9 @@ int32_t Fill(const Bridge::State::Read& read, const ViewNode& value, ArkUI_Acces
     OH_ArkUI_AccessibilityElementInfoSetAccessibilityLevel(out, focusable ? "yes" : "no");
     OH_ArkUI_AccessibilityElementInfoSetAccessibilityFocused(out, value.id == read.focus);
     OH_ArkUI_AccessibilityElementInfoSetClickable(out, node.action != Action::None);
-    if (node.role == Role::Heading && node.headingLevel > 0) {
+    if (!node.description.empty()) {
+        OH_ArkUI_AccessibilityElementInfoSetAccessibilityDescription(out, node.description.c_str());
+    } else if (node.role == Role::Heading && node.headingLevel > 0) {
         const auto description = "Heading " + std::to_string(node.headingLevel);
         // ArkUI native does not expose an h1-h6 trait here. Name it without claiming a heading rotor.
         OH_ArkUI_AccessibilityElementInfoSetAccessibilityDescription(out, description.c_str());
@@ -206,6 +217,7 @@ int32_t FindById(const char* instance, int64_t id, ArkUI_AccessibilitySearchMode
 {
     auto state = StateFor(instance);
     if (!state || !list) { return kBad; }
+    TRACE("provider callback");
     state->Demand();
     auto read = state->Peek();
     if (!read.frame) { return kFailed; }
@@ -248,6 +260,7 @@ int32_t FindByText(const char* instance, int64_t root, const char* text, int32_t
 {
     auto state = StateFor(instance);
     if (!state || !text || !list) { return kBad; }
+    TRACE("provider callback");
     state->Demand();
     auto read = state->Peek();
     if (!read.frame || !read.frame->Find(root)) { return kFailed; }
@@ -276,11 +289,38 @@ int32_t FindFocused(const char* instance, int64_t, ArkUI_AccessibilityFocusType 
     return focused ? Fill(read, *focused, out) : kFailed;
 }
 
+bool IsReadingNode(const ViewNode& entry)
+{
+    return entry.id != kRoot && entry.node.rect &&
+        entry.node.role != Role::Table && entry.node.role != Role::Separator && !entry.node.label.empty();
+}
+
+bool Reveal(const std::shared_ptr<Bridge::State>& state, const Bridge::State::Read& read,
+            const ViewNode& edge, bool forward)
+{
+    const Request request{read.frame->document, edge.node.key,
+        forward ? Command::RevealAfter : Command::RevealBefore};
+    {
+        std::lock_guard lock(state->lock);
+        if (state->frame != read.frame || state->pendingReveal) { return false; }
+        state->pendingReveal = request;
+        ++state->focusActionEpoch;
+    }
+    if (state->Post(request)) { return true; }
+    std::lock_guard lock(state->lock);
+    if (state->pendingReveal && state->pendingReveal->document == request.document &&
+        state->pendingReveal->key == request.key && state->pendingReveal->command == request.command) {
+        state->pendingReveal.reset();
+    }
+    return false;
+}
+
 int32_t FindNext(const char* instance, int64_t current, ArkUI_AccessibilityFocusMoveDirection direction,
                  int32_t, ArkUI_AccessibilityElementInfo* out)
 {
     auto state = StateFor(instance);
     if (!state || !out) { return kBad; }
+    TRACE("native next focus %{public}ld direction=%{public}d", current, direction);
     state->Demand();
     auto read = state->Peek();
     if (!read.frame) { return kFailed; }
@@ -291,39 +331,21 @@ int32_t FindNext(const char* instance, int64_t current, ArkUI_AccessibilityFocus
     if (!forward && !backward) { return kFailed; }
     auto* node = read.frame->Find(current);
     if (!node) { return kFailed; }
-    auto usable = [](const ViewNode& entry) {
-        return entry.id != kRoot && entry.node.rect.has_value() && !entry.node.label.empty();
-    };
     const auto& order = read.frame->ordered;
     auto previous = read.frame->byId.at(node->id);
     if (forward) {
         for (size_t i = previous + 1; i < order.size(); ++i) {
-            if (usable(order[i])) { return Fill(read, order[i], out); }
+            if (IsReadingNode(order[i])) { return Fill(read, order[i], out); }
         }
     } else {
         size_t start = node->id == kRoot ? order.size() : previous;
         for (size_t i = start; i > 0; --i) {
-            if (usable(order[i - 1])) { return Fill(read, order[i - 1], out); }
+            if (IsReadingNode(order[i - 1])) { return Fill(read, order[i - 1], out); }
         }
     }
+    TRACE("visible edge id=%{public}d forward=%{public}d", node->id, forward);
     if (node->id != kRoot && (forward ? read.frame->after : read.frame->before)) {
-        const Request request{read.frame->document, node->node.key,
-            forward ? Command::RevealAfter : Command::RevealBefore};
-        {
-            std::lock_guard lock(state->lock);
-            if (state->frame != read.frame || (state->pendingReveal &&
-                state->pendingReveal->key == request.key && state->pendingReveal->command == request.command)) {
-                return kFailed;
-            }
-            state->pendingReveal = request;
-        }
-        if (!state->Post(request)) {
-            std::lock_guard lock(state->lock);
-            if (state->pendingReveal && state->pendingReveal->document == request.document &&
-                state->pendingReveal->key == request.key && state->pendingReveal->command == request.command) {
-                state->pendingReveal.reset();
-            }
-        }
+        Reveal(state, read, *node, forward);
     }
     // An offscreen node is never fabricated; the next presented window requests focus.
     return kFailed;
@@ -340,6 +362,12 @@ int32_t Execute(const char* instance, int64_t id, ArkUI_Accessibility_ActionType
     const auto* node = read.frame ? read.frame->Find(id) : nullptr;
     if (!node) { return kFailed; }
     Request request{read.frame->document, node->node.key, Command::RequestSnapshot};
+    TRACE("native action %{public}ld action=%{public}d", id, action);
+    {
+        std::lock_guard lock(state->lock);
+        if (state->frame != read.frame) { return kFailed; }
+        ++state->focusActionEpoch;
+    }
     switch (action) {
         case ARKUI_ACCESSIBILITY_NATIVE_ACTION_TYPE_CLICK:
         case ARKUI_ACCESSIBILITY_NATIVE_ACTION_TYPE_COPY:
@@ -360,16 +388,36 @@ int32_t Execute(const char* instance, int64_t id, ArkUI_Accessibility_ActionType
         case ARKUI_ACCESSIBILITY_NATIVE_ACTION_TYPE_CLEAR_ACCESSIBILITY_FOCUS:
             return read.focus == node->id ? ClearFocus(instance) : kFailed;
         case ARKUI_ACCESSIBILITY_NATIVE_ACTION_TYPE_SCROLL_FORWARD:
-            if (node->id != kRoot || !read.frame->after) { return kFailed; }
-            request.command = Command::PageDown;
+        case ARKUI_ACCESSIBILITY_NATIVE_ACTION_TYPE_SCROLL_BACKWARD: {
+            const bool forward = action == ARKUI_ACCESSIBILITY_NATIVE_ACTION_TYPE_SCROLL_FORWARD;
+            if (node->id != kRoot || !(forward ? read.frame->after : read.frame->before)) {
+                return kFailed;
+            }
+            const auto& order = read.frame->ordered;
+            const ViewNode* edge = nullptr;
+            if (forward) {
+                const auto found = std::find_if(order.rbegin(), order.rend(), IsReadingNode);
+                if (found != order.rend()) { edge = &*found; }
+            } else {
+                const auto found = std::find_if(order.begin(), order.end(), IsReadingNode);
+                if (found != order.end()) { edge = &*found; }
+            }
+            if (edge && edge->id == read.focus) {
+                TRACE("root scroll from semantic edge %{public}d", edge->id);
+                return Reveal(state, read, *edge, forward) ? kOk : kFailed;
+            }
+            request.command = forward ? Command::PageDown : Command::PageUp;
             break;
-        case ARKUI_ACCESSIBILITY_NATIVE_ACTION_TYPE_SCROLL_BACKWARD:
-            if (node->id != kRoot || !read.frame->before) { return kFailed; }
-            request.command = Command::PageUp;
-            break;
+        }
         default: return kFailed;
     }
-    if (state->Post(request)) { return kOk; }
+    if (state->Post(request)) {
+        if (request.command == Command::Focused) {
+            std::lock_guard lock(state->lock);
+            if (state->frame == read.frame && state->focused == node->id) { state->confirmedFocus = node->id; }
+        }
+        return kOk;
+    }
     if (request.command == Command::Focused) {
         std::lock_guard lock(state->lock);
         if (state->frame == read.frame && state->focused == node->id) { state->focused = read.focus; }
@@ -388,6 +436,8 @@ int32_t ClearFocus(const char* instance)
         std::lock_guard lock(state->lock);
         if (state->frame != read.frame || state->focused != read.focus) { return kFailed; }
         state->focused = -1;
+        state->confirmedFocus = -1;
+        ++state->focusActionEpoch;
     }
     if (state->Post({read.frame->document, node->node.key, Command::FocusCleared})) { return kOk; }
     std::lock_guard lock(state->lock);
@@ -416,15 +466,15 @@ ArkUI_AccessibilityProviderCallbacksWithInstance gCallbacks{
 
 void Sent(int32_t) {}
 
-void Notify(ArkUI_AccessibilityProvider* provider, const Bridge::State::Read& read, const ViewNode* node,
+bool Notify(ArkUI_AccessibilityProvider* provider, const Bridge::State::Read& read, const ViewNode* node,
             ArkUI_AccessibilityEventType type)
 {
-    if (!provider || !node) { return; }
+    if (!provider || !node) { return false; }
     using NodeOwner = std::unique_ptr<ArkUI_AccessibilityElementInfo, decltype(&OH_ArkUI_DestoryAccessibilityElementInfo)>;
     using EventOwner = std::unique_ptr<ArkUI_AccessibilityEventInfo, decltype(&OH_ArkUI_DestoryAccessibilityEventInfo)>;
     NodeOwner element(OH_ArkUI_CreateAccessibilityElementInfo(), OH_ArkUI_DestoryAccessibilityElementInfo);
     EventOwner event(OH_ArkUI_CreateAccessibilityEventInfo(), OH_ArkUI_DestoryAccessibilityEventInfo);
-    if (!element || !event || Fill(read, *node, element.get()) != kOk) { return; }
+    if (!element || !event || Fill(read, *node, element.get()) != kOk) { return false; }
     OH_ArkUI_AccessibilityEventSetEventType(event.get(), type);
     OH_ArkUI_AccessibilityEventSetElementInfo(event.get(), element.get());
     if (type == ARKUI_ACCESSIBILITY_NATIVE_EVENT_TYPE_REQUEST_ACCESSIBILITY_FOCUS) {
@@ -432,34 +482,37 @@ void Notify(ArkUI_AccessibilityProvider* provider, const Bridge::State::Read& re
     }
     // The official API example releases the caller-owned event after submission.
     OH_ArkUI_SendAccessibilityAsyncEvent(provider, event.get(), Sent);
+    return true;
 }
 }  // namespace
 
 Bridge::Bridge() : state_(std::make_shared<State>()) {}
 Bridge::~Bridge() { Detach(); }
 
-bool Bridge::Attach(const std::string& id, PostRequest post)
+bool Bridge::Attach(const std::string& id, PostRequest post, ArkUI_NodeHandle supplied, OH_NativeXComponent* native)
 {
     if (id.empty() || !post) { return false; }
-    ArkUI_NodeHandle node = nullptr;
-    if (OH_ArkUI_NodeUtils_GetAttachedNodeHandleById(id.c_str(), &node) != 0 || !node) {
+    ArkUI_NodeHandle node = supplied;
+    if (!node && (OH_ArkUI_NodeUtils_GetAttachedNodeHandleById(id.c_str(), &node) != 0 || !node)) {
+        TRACE("provider lookup node failed");
         Detach();
         return false;
     }
     if (state_->provider && state_->instance == id && state_->node == node) {
-        RefreshPosition();
+        if (!native) { RefreshPosition(); }
         return true;
     }
     Detach();
     ArkUI_AccessibilityProvider* provider = nullptr;
-    if (auto* component = OH_NativeXComponent_GetNativeXComponent(node)) {
+    if (auto* component = native ? native : OH_NativeXComponent_GetNativeXComponent(node)) {
         if (OH_NativeXComponent_GetNativeAccessibilityProvider(component, &provider) != 0) { provider = nullptr; }
     }
     // Keep the existing ArkTS XComponent's SurfaceId and draw/input lifecycle. For an
     // ArkTS-only XComponent without a legacy native object, API 20 exposes this direct route.
     const bool owned = !provider;
+    TRACE("Attach resolved: owned=%{public}d", owned);
     if (owned) { provider = OH_ArkUI_AccessibilityProvider_Create(node); }
-    if (!provider) { return false; }
+    if (!provider) { TRACE("provider create failed"); return false; }
     {
         std::lock_guard guard(state_->lock);
         state_->post = std::move(post);
@@ -470,14 +523,16 @@ bool Bridge::Attach(const std::string& id, PostRequest post)
         gRegistry[id] = state_;
     }
     if (OH_ArkUI_AccessibilityProviderRegisterCallbackWithInstance(state_->instance.c_str(), provider, &gCallbacks) != kOk) {
+        TRACE("provider callback registration failed");
         Detach();
         if (owned) { OH_ArkUI_AccessibilityProvider_Dispose(provider); }
         return false;
     }
+    TRACE("provider callback registration succeeded");
     state_->provider = provider;
     state_->node = node;
     state_->ownsProvider = owned;
-    RefreshPosition();
+    if (!native) { RefreshPosition(); }
     return true;
 }
 
@@ -493,6 +548,8 @@ void Bridge::Detach()
         state_->post = {};
         state_->frame.reset();
         state_->focused = -1;
+        state_->confirmedFocus = -1;
+        ++state_->focusActionEpoch;
         state_->pendingReveal.reset();
         state_->validOffset = false;
         state_->recent.clear();
@@ -514,19 +571,47 @@ void Bridge::SetDocument(uint64_t generation)
         state_->frame.reset();
         state_->recent.clear();
         state_->focused = -1;
+        state_->confirmedFocus = -1;
+        ++state_->focusActionEpoch;
         state_->pendingReveal.reset();
     }
-    // Keep prior demand; replace the old tree with a valid root until new content is presented.
-    RefreshPosition();
+    // The next accepted viewport republishes the root.
+}
+
+void Bridge::SetEnabled(bool enabled)
+{
+    std::lock_guard lock(state_->lock);
+    state_->enabled = enabled;
+    if (!enabled) {
+        state_->frame.reset();
+        state_->focused = -1;
+        state_->confirmedFocus = -1;
+        ++state_->focusActionEpoch;
+        state_->pendingReveal.reset();
+        state_->requested.store(false, std::memory_order_release);
+    }
+}
+
+void Bridge::ScrollComplete()
+{
+    const auto read = state_->Peek();
+    if (!read.frame) { return; }
+    Notify(state_->provider, read, read.frame->Find(kRoot), ARKUI_ACCESSIBILITY_NATIVE_EVENT_TYPE_SCROLLED);
+}
+
+void Bridge::SetPosition(int32_t x, int32_t y)
+{
+    std::lock_guard lock(state_->lock);
+    state_->offset = {x, y};
+    state_->validOffset = true;
 }
 
 void Bridge::RefreshPosition()
 {
     if (!state_->provider) { return; }
-    ArkUI_NodeHandle node = nullptr;
+    ArkUI_NodeHandle node = state_->node;
     ArkUI_IntOffset offset{};
-    const bool ok = OH_ArkUI_NodeUtils_GetAttachedNodeHandleById(state_->instance.c_str(), &node) == 0 &&
-        node && node == state_->node && OH_ArkUI_NodeUtils_GetPositionWithTranslateInScreen(node, &offset) == 0;
+    const bool ok = node && OH_ArkUI_NodeUtils_GetPositionWithTranslateInScreen(node, &offset) == 0;
     ArkUI_IntSize size{};
     const bool measured = ok && OH_ArkUI_NodeUtils_GetLayoutSize(node, &size) == 0 && size.width > 0 && size.height > 0;
     bool changed;
@@ -556,15 +641,19 @@ void Bridge::RefreshPosition()
 
 void Bridge::Publish(Window input)
 {
-    if (!state_->provider || !Requested() || input.width <= 0 || input.height <= 0) { return; }
+    TRACE("provider render requested=%{public}d nodes=%{public}lu", Requested(), input.nodes.size());
+    if (!state_->provider || input.width <= 0 || input.height <= 0) { return; }
     auto next = std::make_shared<Snapshot>();
     next->document = input.document;
     next->before = input.canGoBack;
     next->after = input.canGoForward;
     int32_t requestedFocus = -1;
+    int32_t geometryFocus = -1;
+    bool explicitViewportScroll = false;
+    uint64_t focusActionEpoch = 0;
     {
         std::lock_guard guard(state_->lock);
-        if (state_->document != input.document) { return; }
+        if (!state_->enabled || state_->document != input.document) { return; }
         ++state_->frameNumber;
         next->ordered.reserve(std::min(kMaxNodes, input.nodes.size()) + 1);
         Node root;
@@ -606,6 +695,32 @@ void Bridge::Publish(Window input)
                 [](const auto& a, const auto& b) { return a.second.lastFrame < b.second.lastFrame; });
             state_->recent.erase(oldest);
         }
+        // On resize/fold, refresh the actual focused source in the accepted projection.
+        // Do not invent a focus or replace an explicit scroll/reveal's target.
+        const auto* oldRoot = state_->frame ? state_->frame->Find(kRoot) : nullptr;
+        const auto* kept = next->Find(state_->confirmedFocus);
+        if (!input.scrolled && !input.revealComplete && !state_->pendingReveal &&
+            oldRoot && oldRoot->node.rect != root.rect && kept && IsReadingNode(*kept) &&
+            kept->id == state_->focused) {
+            geometryFocus = kept->id;
+            focusActionEpoch = state_->focusActionEpoch;
+        }
+        if (input.scrolled && input.revealComplete && requestedFocus > 0 && state_->pendingReveal &&
+            oldRoot && oldRoot->node.rect == root.rect) {
+            // A same-document reveal changes the viewport, not the semantic identity.
+            // A genuine change on any node surviving the scroll still needs the root event.
+            explicitViewportScroll = std::none_of(next->ordered.begin() + 1, next->ordered.end(),
+                [&](const ViewNode& item) {
+                    const auto* previous = state_->frame->Find(item.id);
+                    if (!previous) { return false; }
+                    const auto& a = item.node;
+                    const auto& b = previous->node;
+                    return a.role != b.role || a.label != b.label || a.description != b.description ||
+                        a.checked != b.checked || a.action != b.action || a.headingLevel != b.headingLevel ||
+                        a.parent != b.parent;
+                });
+        }
+        if (input.revealComplete) { state_->pendingReveal.reset(); }
         if (requestedFocus > 0) {
             state_->focused = requestedFocus;
             state_->pendingReveal.reset();
@@ -613,13 +728,39 @@ void Bridge::Publish(Window input)
             state_->focused = -1;
         }
         // Paint-only updates (selection/highlight/cursor) must not wake or re-announce the tree.
-        if (requestedFocus < 0 && state_->frame && state_->frame->before == next->before &&
+        if (!input.scrolled && requestedFocus < 0 && state_->frame && state_->frame->before == next->before &&
             state_->frame->after == next->after && state_->frame->ordered == next->ordered) { return; }
         state_->frame = next;
     }
     const auto read = state_->Peek();
     if (!read.frame) { return; }
-    Notify(state_->provider, read, read.frame->Find(kRoot), ARKUI_ACCESSIBILITY_NATIVE_EVENT_TYPE_PAGE_CONTENT_UPDATE);
+    if (geometryFocus > 0) {
+        std::lock_guard lock(state_->lock);
+        if (state_->frame != next || state_->confirmedFocus != geometryFocus ||
+            state_->focusActionEpoch != focusActionEpoch) { geometryFocus = -1; }
+    }
+    // ArkUI already invalidates the window on a size change. A second root
+    // content update makes ScreenReader restart at the viewport's first node.
+    const bool geometryNotified = geometryFocus > 0 && read.focus == geometryFocus &&
+        Notify(state_->provider, read, read.frame->Find(geometryFocus),
+            ARKUI_ACCESSIBILITY_NATIVE_EVENT_TYPE_REQUEST_ACCESSIBILITY_FOCUS);
+    const auto* currentRoot = read.frame->Find(kRoot);
+    bool scrollNotified = false;
+    if (explicitViewportScroll) {
+        scrollNotified = Notify(state_->provider, read, currentRoot, ARKUI_ACCESSIBILITY_NATIVE_EVENT_TYPE_SCROLLED);
+        if (scrollNotified) { TRACE("native explicit viewport scroll only"); }
+    }
+    if (geometryNotified) {
+        TRACE("native geometry focus retained id=%{public}d", geometryFocus);
+    } else if (!scrollNotified) {
+        Notify(state_->provider, read, currentRoot, ARKUI_ACCESSIBILITY_NATIVE_EVENT_TYPE_PAGE_CONTENT_UPDATE);
+    }
+    if (input.scrolled) {
+        if (!scrollNotified) {
+            Notify(state_->provider, read, currentRoot, ARKUI_ACCESSIBILITY_NATIVE_EVENT_TYPE_SCROLLED);
+        }
+        TRACE("native root scroll completion submitted");
+    }
     if (requestedFocus > 0) {
         Notify(state_->provider, read, read.frame->Find(requestedFocus),
             ARKUI_ACCESSIBILITY_NATIVE_EVENT_TYPE_REQUEST_ACCESSIBILITY_FOCUS);

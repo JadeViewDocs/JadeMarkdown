@@ -1,20 +1,14 @@
-//! The reader draws its own code toolbar. The library only supplies block geometry and text.
+//! Connect the library's code toolbar to the example's input and viewport.
 use super::Reader;
-use jade_markdown::{CodeBlock, CopyButtonState, Layout, Theme};
-use skia_safe::{Canvas, Contains, Font, Point};
+use jade_markdown::{CodeBlock, Layout, Theme};
+use skia_safe::{Canvas, Font};
 use std::ops::Range;
 
 impl Reader {
     pub(super) fn copy_button_at(&self) -> Option<(CodeBlock<'_>, usize)> {
-        if !self.theme.code_toolbar_enabled {
-            return None;
-        }
-        let (layout, view, p) = self.presented_point()?;
+        let (layout, view, point) = self.presented_point()?;
         let font = &self.native.as_ref()?.code_font;
-        let block = layout.code_blocks(p[1]..p[1] + 1.0).find(|b| {
-            self.theme.code_copy.bounds(b.bounds, font)
-                .is_some_and(|r| r.contains(Point::from((p[0], p[1]))))
-        })?;
+        let block = layout.code_copy_at(point, &self.theme, font)?;
         Some((block, block.index + view.first))
     }
 
@@ -48,25 +42,5 @@ pub(super) fn paint(
     theme: &Theme,
     font: &Font,
 ) {
-    let style = &theme.code_copy;
-    if !theme.code_toolbar_enabled || !style.enabled {
-        return;
-    }
-    let pointer = Point::from((point[0], point[1]));
-    for code in layout.code_blocks(visible.clone()) {
-        let Some(r) = style.bounds(code.bounds, font) else {
-            continue;
-        };
-        if r.top >= visible.end || r.bottom <= visible.start {
-            continue;
-        }
-        let state = if !r.contains(pointer) {
-            CopyButtonState::Normal
-        } else if pressed == Some(code.index) {
-            CopyButtonState::Pressed
-        } else {
-            CopyButtonState::Hovered
-        };
-        style.paint(canvas, r, font, state);
-    }
+    layout.paint_code_copy(canvas, visible, point, pressed, theme, font);
 }

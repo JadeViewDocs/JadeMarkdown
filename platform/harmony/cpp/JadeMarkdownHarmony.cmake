@@ -39,9 +39,9 @@ set(JM_ARCHIVE "${JM_CARGO_OUT}/${JM_RUST_TARGET}/release/libjade_markdown_harmo
 string(REPLACE "-" "_" JM_TARGET_ENV "${JM_RUST_TARGET}")
 set(JM_TARGET_CXXFLAGS "CXXFLAGS_${JM_TARGET_ENV}")
 set(JM_OHOS_CXXFLAGS "$ENV{${JM_TARGET_CXXFLAGS}}")
-set(JM_SYSTEM_FONT_FLAG [=[-DSK_FONT_FILE_PREFIX="/system/fonts/"]=])
-string(FIND "${JM_OHOS_CXXFLAGS}" "${JM_SYSTEM_FONT_FLAG}" JM_FONT_FLAG_OFFSET)
-if(JM_FONT_FLAG_OFFSET EQUAL -1)
+# cc-rs shell-parses the flags below; keep the literal quotes around the C string.
+set(JM_SYSTEM_FONT_FLAG [=[-DSK_FONT_FILE_PREFIX='"/system/fonts/"']=])
+if(NOT JM_OHOS_CXXFLAGS MATCHES "(^|[ \t])-DSK_FONT_FILE_PREFIX=")
     string(APPEND JM_OHOS_CXXFLAGS " ${JM_SYSTEM_FONT_FLAG}")
 endif()
 string(STRIP "${JM_OHOS_CXXFLAGS}" JM_OHOS_CXXFLAGS)
@@ -49,7 +49,7 @@ file(GLOB JM_HOST CONFIGURE_DEPENDS "${JM_RUST}/src/*.rs")
 # Cargo tracks the transitive crate content. An always-scheduled custom target
 # delegates incremental work to Cargo instead of comparing one partial glob.
 add_custom_target(jademd_rust
-    COMMAND "${CMAKE_COMMAND}" -E env "ohos_sdk_native=${JM_NDK}" "${JM_TARGET_CXXFLAGS}=${JM_OHOS_CXXFLAGS}" ${JM_RUST_ENV_ARGS}
+    COMMAND "${CMAKE_COMMAND}" -E env "ohos_sdk_native=${JM_NDK}" "${JM_TARGET_CXXFLAGS}=${JM_OHOS_CXXFLAGS}" "CC_SHELL_ESCAPED_FLAGS=1" ${JM_RUST_ENV_ARGS}
             "${JM_CARGO}" build --locked --offline --manifest-path "${JM_RUST}/Cargo.toml"
             --release --target "${JM_RUST_TARGET}" --target-dir "${JM_CARGO_OUT}" ${JM_RUST_FEATURE_ARGS}
     BYPRODUCTS "${JM_ARCHIVE}"
@@ -59,6 +59,7 @@ add_custom_target(jademd_rust
 
 add_library(jademarkdown SHARED
     "${CMAKE_CURRENT_LIST_DIR}/reader_napi.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/reader_accessibility.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/surface.cpp")
 target_compile_features(jademarkdown PRIVATE cxx_std_20)
 target_compile_options(jademarkdown PRIVATE -fexceptions)

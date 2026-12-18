@@ -23,6 +23,7 @@ final class FramePump implements RenderWorker.Client, Choreographer.FrameCallbac
     private long epoch;
     private final SemanticDemand semanticDemand = new SemanticDemand();
     private long readingSemantics;
+    private long pendingSemanticScroll;
     private long requests, callbacks, frames;
     private long dragSerial, dragTime;
     private boolean dragging, dragStart;
@@ -118,6 +119,7 @@ final class FramePump implements RenderWorker.Client, Choreographer.FrameCallbac
     void changed() {
         owner.clearCodeCopy();
         cancelFling();
+        pendingSemanticScroll = 0;
         presented = false;
         if (worker != null) worker.invalidate(++epoch);
         request();
@@ -221,8 +223,11 @@ final class FramePump implements RenderWorker.Client, Choreographer.FrameCallbac
         float fontScale = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 15, metrics)
                 / (15 * metrics.density);
         float textScale = Math.max(.25f, Math.min(6f, fontScale * zoom));
+        long semantics = owner.semanticClient() ? semanticDemand.current() : 0;
+        boolean reportScroll = semantics != 0 && pendingSemanticScroll == semantics;
+        pendingSemanticScroll = 0;
         worker.postFrame(new RenderWorker.Frame(source, width, height, metrics.density, textScale,
-                delta, dark, toolbar, epoch, drag, fontProfile, owner.semanticClient() ? semanticDemand.current() : 0, owner.pressedCodeCopy()));
+                delta, dark, toolbar, epoch, drag, fontProfile, semantics, reportScroll, owner.pressedCodeCopy()));
         if (!dragging) drag = null; // Include the final UP sample once.
         delta = 0;
         dirty = false;
@@ -230,7 +235,8 @@ final class FramePump implements RenderWorker.Client, Choreographer.FrameCallbac
     }
 
     @Override public void frameFinished(RenderWorker origin, long id, int edges,
-                                        SelectionChrome.Frame handles, String semantics, float[] copy, String failure) {
+                                        SelectionChrome.Frame handles, String semantics, int scrollDelta,
+                                        float[] copy, String failure) {
         if (worker != origin) return;
         inFlight = false;
         if (visible && id == epoch) {
@@ -244,7 +250,14 @@ final class FramePump implements RenderWorker.Client, Choreographer.FrameCallbac
                 directions = edges;
                 owner.selectionFrame(handles);
                 owner.presentCodeCopy(copy);
-                owner.semanticFrame(semantics, edges);
+                if (semantics != null) {
+                    owner.semanticFrame(semantics, edges);
+                    if (scrollDelta != 0) owner.semanticScrolled(scrollDelta);
+                } else if (owner.semanticClient()) {
+                    // TalkBack can subscribe while this frame is already in flight.
+                    // It has no semantic snapshot; read the presented layout without repainting.
+                    requestSemanticFrame();
+                }
                 if (!fling.isFinished() && atEdge(fling.getFinalY())) cancelFling();
             }
         }
@@ -272,17 +285,20 @@ final class FramePump implements RenderWorker.Client, Choreographer.FrameCallbac
     }
 
     boolean semanticScroll(boolean forward) {
-        if (!visible || !presented || atEdge(forward ? 1 : -1)) return false;
+        long client = semanticDemand.current();
+        if (client == 0 || !visible || !presented || atEdge(forward ? 1 : -1)) return false;
+        cancelFling();
+        pendingSemanticScroll = client;
         scroll((forward ? 1 : -1) * height * .85f);
         return true;
     }
 
-    boolean semanticReveal(long block, long part, boolean forward, java.util.function.Consumer<String> done) {
+    boolean semanticReveal(long block, long part, long fragment, boolean forward, java.util.function.Consumer<String> done) {
         if (!visible || !presented || inFlight || dirty) return false;
         final RenderWorker origin = worker;
         final long frameEpoch = epoch;
         cancelFling();
-        origin.postSemanticReveal(frameEpoch, semanticDemand.current(), block, part, forward, (changed, target, failure) -> {
+        origin.postSemanticReveal(frameEpoch, semanticDemand.current(), block, part, fragment, forward, (changed, target, failure) -> {
             if (worker != origin || epoch != frameEpoch || !visible) { done.accept(null); return; }
             if (failure != null) owner.failure(failure);
             done.accept(target);
@@ -291,11 +307,11 @@ final class FramePump implements RenderWorker.Client, Choreographer.FrameCallbac
         return true;
     }
 
-    boolean semanticSelection(long block, long part, int start, int end, java.util.function.Consumer<Boolean> done) {
+    boolean semanticSelection(long block, long part, long fragment, int start, int end, java.util.function.Consumer<Boolean> done) {
         if (!visible || !presented || inFlight) return false;
         final RenderWorker origin = worker;
         final long frameEpoch = epoch;
-        origin.postSemanticSelection(frameEpoch, semanticDemand.current(), block, part, start, end, (changed, result, failure) -> {
+        origin.postSemanticSelection(frameEpoch, semanticDemand.current(), block, part, fragment, start, end, (changed, result, failure) -> {
             if (worker != origin || epoch != frameEpoch || !visible) { done.accept(false); return; }
             if (failure != null) owner.failure(failure);
             if (changed) request();
