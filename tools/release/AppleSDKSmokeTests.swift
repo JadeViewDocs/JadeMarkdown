@@ -18,15 +18,17 @@ final class SDKSmokeTests: XCTestCase {
         let fixture = try XCTUnwrap(Bundle.module.url(forResource: "document", withExtension: "md"))
         let source = try String(contentsOf: fixture, encoding: .utf8)
         let bounds = CGRect(x: 0, y: 0, width: 760, height: 900)
+        #if os(macOS)
+        _ = NSApplication.shared
+        #endif
         let view = JadeReaderView(frame: bounds)
         XCTAssertTrue(view.open(source, resourceRoot: fixture.deletingLastPathComponent()))
         let png: Data
         let labels: [String]
         #if os(macOS)
-        _ = NSApplication.shared
         let bitmap = try XCTUnwrap(NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: Int(bounds.width), pixelsHigh: Int(bounds.height),
-            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, colorSpaceName: .deviceRGB,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
             bytesPerRow: 0, bitsPerPixel: 0
         ))
         let context = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: bitmap))
@@ -34,7 +36,7 @@ final class SDKSmokeTests: XCTestCase {
         NSGraphicsContext.current = context
         view.draw(bounds)
         NSGraphicsContext.restoreGraphicsState()
-        png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        png = try XCTUnwrap(bitmap.representation(using: NSBitmapImageRep.FileType.png, properties: [:]))
         labels = (view.accessibilityChildren() ?? []).compactMap {
             ($0 as? NSAccessibilityElement)?.accessibilityLabel()
         }
