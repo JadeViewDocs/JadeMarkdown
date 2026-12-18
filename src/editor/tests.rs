@@ -142,3 +142,72 @@ fn enter_creates_an_editable_trailing_paragraph_and_never_saves_preedit_text() {
     assert!(fresh.insert(&mut e, "下一段").unwrap());
     assert_eq!(e.source(), "# Heading\n\n下一段");
 }
+
+#[test]
+fn source_projection_keeps_literal_syntax_tabs_whitespace_and_each_blank_line() {
+    let text = "\u{feff}\t# **raw**  \r\n\r\n  <b>😀</b>\t \n\n\n";
+    let mut e = Editor::new(text.into());
+    let source = SourceDocument::new(&e);
+    let lines = ["\t# **raw**  ", "", "  <b>😀</b>\t ", "", "", ""];
+    for (i, line) in lines.into_iter().enumerate() {
+        let bytes = source.line_range(i).unwrap();
+        assert_eq!(&e.source()[bytes.clone()], line);
+        assert_eq!(
+            source.position_at(bytes.start).unwrap(),
+            VisualPosition { block: i, utf16: 0 }
+        );
+        let p = source.position_at(bytes.end).unwrap();
+        assert_eq!(p.utf16, line.encode_utf16().count());
+        assert_eq!(source.source_at(p, false), Some(bytes.end));
+    }
+    assert!(source.line_range(lines.len()).is_none());
+    let section = e.source().find("\r\n").unwrap();
+    assert!(source.position_at(section + 1).is_none());
+    e.set_selection(Selection::caret(section)).unwrap();
+    assert!(e.delete_source(true).unwrap());
+    assert_eq!(e.source(), text.replacen("\r\n", "", 1));
+    assert!(e.undo());
+    assert_eq!(e.source(), text);
+    assert!(e.insert_source("\n\t").unwrap());
+    assert!(e.source().contains("  \r\n\t\r\n"));
+}
+
+#[test]
+fn source_and_visual_delete_entire_emoji_sequences_then_restore_them() {
+    for cluster in [
+        "😀",
+        "❤️",
+        "👩🏽‍💻",
+        "🇨🇳",
+        "#️⃣",
+        "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}",
+        "e\u{301}",
+    ] {
+        for forward in [false, true] {
+            let text = format!("A{cluster}Z");
+            let mut e = Editor::new(text.clone());
+            let at = if forward { 1 } else { 1 + cluster.len() };
+            e.set_selection(Selection::caret(at)).unwrap();
+            assert!(e.delete_source(forward).unwrap());
+            assert_eq!(e.source(), "AZ", "{cluster:?}");
+            assert!(e.undo());
+            assert_eq!(e.source(), text);
+            let visual = VisualDocument::new(&e, Default::default());
+            assert!(visual.delete(&mut e, forward).unwrap(), "{cluster:?}");
+            assert_eq!(e.source(), "AZ", "{cluster:?}");
+            assert!(e.undo());
+            assert_eq!(e.source(), text);
+        }
+    }
+    let e = Editor::new("A😀🇨🇳Z".into());
+    let source = SourceDocument::new(&e);
+    let visual = VisualDocument::new(&e, Default::default());
+    let half = VisualPosition { block: 0, utf16: 2 };
+    for (trailing, expected) in [(false, 1), (true, "A😀".len())] {
+        assert_eq!(source.source_at(half, trailing), Some(expected));
+        assert_eq!(visual.source_at(half, trailing), Some(expected));
+    }
+    let internal = "A😀🇨".len();
+    assert_eq!(visual.position_at(internal), None);
+    assert_eq!(visual.nearest_position(internal).unwrap().utf16, 3);
+}

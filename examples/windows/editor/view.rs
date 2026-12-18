@@ -1,14 +1,16 @@
 //! Both modes share the same parsed document and the reader's layout and paint APIs.
 use super::Mode;
 use jade_markdown::{
-    editor::{Editor, VisualDocument},
     skia::{
         surfaces, AlphaType, Canvas, Color, ColorType, Contains, Font, ImageInfo, Paint, Point,
         Rect,
     },
-    Layout, LayoutJob, ParseOptions, Renderer, TextPosition, Theme,
+    Layout, LayoutJob, ReaderDocument, Renderer, TextPosition, Theme,
 };
-use std::{io, num::NonZeroU32, path::PathBuf, time::Duration};
+use std::{io, num::NonZeroU32, path::PathBuf, sync::Arc, time::Duration};
+
+const MIN_PANE_WIDTH: f32 = 168.;
+const DIVIDER_HIT_SLOP: f32 = 5.;
 
 #[derive(Clone, Copy)]
 pub struct Viewport {
@@ -16,13 +18,14 @@ pub struct Viewport {
     pub width: f32,
     pub height: f32,
     pub area: Rect,
+    pub source: Option<Rect>,
 }
 impl Viewport {
-    pub fn new(mode: Mode, width: u32, height: u32, scale: f32) -> Self {
+    pub fn new(mode: Mode, width: u32, height: u32, scale: f32, split: f32) -> Self {
         let width = width as f32 / scale;
         let height = height as f32 / scale;
         let left = if mode == Mode::Split {
-            (width * 0.49).floor()
+            Self::divider_x(width, width * split)
         } else {
             0.
         };
@@ -38,15 +41,32 @@ impl Viewport {
             width,
             height,
             area,
+            source: (mode == Mode::Split).then(|| Rect::from_ltrb(0., top, left - 1., area.bottom)),
         }
     }
-    pub fn document_point(self, pointer: [f32; 2], scroll: f32) -> Option<[f32; 2]> {
-        let [x, y] = pointer;
-        if !self.area.contains(Point::new(x, y)) {
-            return None;
-        }
-        Some([x - self.area.left, y - self.area.top + scroll])
+
+    fn divider_x(width: f32, requested: f32) -> f32 {
+        let minimum = MIN_PANE_WIDTH.min((width - 1.).max(0.) * 0.5);
+        requested
+            .round()
+            .clamp(minimum + 1., (width - minimum).max(minimum + 1.))
     }
+
+    pub fn divider_hit(self, [x, y]: [f32; 2]) -> bool {
+        self.source.is_some()
+            && y >= 46.
+            && y < self.area.bottom
+            && (x - self.area.left).abs() <= DIVIDER_HIT_SLOP
+    }
+
+    pub fn divider_ratio(self, x: f32) -> f32 {
+        Self::divider_x(self.width, x) / self.width.max(1.)
+    }
+}
+
+pub fn document_point(area: Rect, [x, y]: [f32; 2], scroll: f32) -> Option<[f32; 2]> {
+    area.contains(Point::new(x, y))
+        .then_some([x - area.left, y - area.top + scroll])
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,26 +121,25 @@ pub fn button_at(at: [f32; 2], blocked: bool) -> Option<Button> {
         .map(|(b, _, _)| b)
 }
 
-pub struct Page {
-    pub projection: VisualDocument,
+pub struct Page<P> {
+    pub projection: P,
     pub theme: Theme,
     job: Option<LayoutJob>,
     finished: Option<Layout>,
     pub width: f32,
     pub generation: u64,
 }
-impl Page {
+impl<P> Page<P> {
     pub fn new(
-        editor: &Editor,
+        projection: P,
+        document: Arc<ReaderDocument>,
         renderer: &Renderer,
         root: Option<PathBuf>,
         width: f32,
         generation: u64,
+        theme: Theme,
     ) -> Self {
-        let projection = VisualDocument::new(editor, ParseOptions::default());
-        let theme = Theme::light();
-        let job =
-            renderer.start_layout_job(projection.reader().clone(), root, width, theme.clone());
+        let job = renderer.start_layout_job(document, root, width, theme.clone());
         Self {
             projection,
             theme,
@@ -155,17 +174,35 @@ impl Page {
     }
 }
 
-pub struct PaintFrame<'a> {
-    pub viewport: Viewport,
-    pub mode: Mode,
-    pub page: &'a Page,
+pub struct Pane<'a> {
+    pub area: Rect,
+    pub layout: Option<&'a Layout>,
+    pub theme: &'a Theme,
     pub scroll: f32,
     pub selection: Option<(TextPosition, TextPosition)>,
     pub caret: Option<[f32; 2]>,
-    pub preedit: Option<&'a str>,
+    pub preedit: Option<(&'a Layout, f32)>,
+}
+
+pub struct PaintFrame<'a> {
+    pub viewport: Viewport,
+    pub mode: Mode,
+    pub rich: Pane<'a>,
+    pub source: Option<Pane<'a>>,
+    pub editing_source: bool,
     pub status: &'a str,
     pub blocked: bool,
     pub font: &'a Font,
+}
+
+pub fn source_theme() -> Theme {
+    let mut theme = Theme::light();
+    theme.margin = 14.;
+    theme.paragraph_gap = 0.;
+    theme.fonts.body = theme.fonts.code.clone();
+    theme.body.line = 22.;
+    theme.code_toolbar_enabled = false;
+    theme
 }
 
 pub fn solid(color: Color) -> Paint {
@@ -366,7 +403,6 @@ pub fn paint(
             .ok_or_else(|| io::Error::other("Unable to wrap the editor surface"))?;
         let c = raster.canvas();
         let v = frame.viewport;
-        let dark = Color::from_rgb(24, 36, 51);
         let hint = Color::from_rgb(77, 93, 111);
         let blue = Color::from_rgb(29, 91, 175);
         let line = solid(Color::from_rgb(218, 224, 231));
@@ -387,43 +423,25 @@ pub fn paint(
                 Rect::from_xywh(v.area.left - 1., 46., 1., (v.height - 73.).max(1.)),
                 &line,
             );
-            label(c, frame.font, "Markdown source", (12., 64.), hint);
+            label(
+                c,
+                frame.font,
+                "Markdown source",
+                (12., 64.),
+                if frame.editing_source { blue } else { hint },
+            );
             label(
                 c,
                 frame.font,
                 "Read-only preview",
                 (v.area.left + 12., 64.),
-                hint,
+                if frame.editing_source { hint } else { blue },
             );
         }
-        let view = v.area;
-        c.save();
-        c.clip_rect(view, None, false);
-        c.translate((view.left, view.top - frame.scroll));
-        let visible = frame.scroll..frame.scroll + view.height();
-        if let Some(layout) = frame.page.layout() {
-            c.draw_rect(
-                Rect::from_xywh(0., frame.scroll, view.width(), view.height()),
-                &solid(layout.background()),
-            );
-            layout.paint_overlays(c, visible.clone(), &frame.page.theme, &[]);
-            if let Some((a, b)) = frame.selection.filter(|(a, b)| a != b) {
-                layout.paint_selection(c, a, b, visible.clone(), frame.page.theme.selection);
-            }
+        if let Some(source) = &frame.source {
+            paint_pane(c, source, blue);
         }
-        if let Some([x, y]) = frame.caret {
-            c.draw_rect(Rect::from_xywh(x, y - 17., 1.4, 19.), &solid(blue));
-            if let Some(preedit) = frame.preedit {
-                let width = frame.font.measure_str(preedit, None).0.max(12.);
-                c.draw_rect(
-                    Rect::from_xywh(x + 2., y - 18., width + 6., 21.),
-                    &solid(Color::from_rgb(231, 241, 253)),
-                );
-                label(c, frame.font, preedit, (x + 4., y - 2.), dark);
-                c.draw_line((x + 3., y + 1.), (x + width + 6., y + 1.), &solid(blue));
-            }
-        }
-        c.restore();
+        paint_pane(c, &frame.rich, blue);
         c.draw_rect(
             Rect::from_xywh(0., v.height - 27., v.width, 27.),
             &solid(Color::from_rgb(244, 247, 251)),
@@ -434,9 +452,67 @@ pub fn paint(
     surface.present()
 }
 
+fn paint_pane(c: &Canvas, pane: &Pane<'_>, blue: Color) {
+    let view = pane.area;
+    c.save();
+    c.clip_rect(view, None, false);
+    c.translate((view.left, view.top - pane.scroll));
+    let visible = pane.scroll..pane.scroll + view.height();
+    if let Some(layout) = pane.layout {
+        layout.paint_overlays(c, visible.clone(), pane.theme, &[]);
+        if let Some((a, b)) = pane.selection.filter(|(a, b)| a != b) {
+            layout.paint_selection(c, a, b, visible, pane.theme.selection);
+        }
+    }
+    if let Some([x, y]) = pane.caret {
+        c.draw_rect(Rect::from_xywh(x, y - 17., 1.4, 19.), &solid(blue));
+        if let Some((preedit, width)) = pane.preedit {
+            let height = preedit.content_bottom().max(19.);
+            c.draw_rect(
+                Rect::from_xywh(x + 2., y - 18., width + 6., height + 2.),
+                &solid(Color::from_rgb(231, 241, 253)),
+            );
+            c.save();
+            c.translate((x + 5., y - 18.));
+            preedit.paint_overlays(c, 0. ..height, pane.theme, &[]);
+            c.restore();
+            c.draw_line(
+                (x + 3., y - 17. + height),
+                (x + width + 6., y - 17. + height),
+                &solid(blue),
+            );
+        }
+    }
+    c.restore();
+}
+
 #[cfg(test)]
 mod toolbar_tests {
     use super::*;
+
+    #[test]
+    fn divider_respects_both_minimums_and_logical_width() {
+        for scale in [1., 1.25, 2.] {
+            let width = (532. * scale) as u32;
+            let left = Viewport::new(Mode::Split, width, 600, scale, 0.);
+            let right = Viewport::new(Mode::Split, width, 600, scale, 1.);
+            assert_eq!(left.source.unwrap().width(), MIN_PANE_WIDTH);
+            assert_eq!(right.area.width(), MIN_PANE_WIDTH);
+            assert!(left.divider_hit([left.area.left - 4., 70.]));
+            assert!(!left.divider_hit([left.area.left + 6., 70.]));
+            assert!(!left.divider_hit([left.area.left, 20.]));
+        }
+        let changed = Viewport::new(Mode::Split, 1120, 760, 1., 0.60);
+        let resized = Viewport::new(
+            Mode::Split,
+            1000,
+            760,
+            1.,
+            changed.divider_ratio(changed.area.left),
+        );
+        assert_eq!(resized.area.left, 600.);
+        assert!(!Viewport::new(Mode::Visual, 1120, 760, 1., 0.60).divider_hit([672., 80.]));
+    }
 
     #[test]
     fn toolbar_fits_minimum_width_and_uses_painted_hit_regions() {

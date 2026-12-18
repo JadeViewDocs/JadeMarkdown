@@ -5,14 +5,12 @@ mod app;
 #[cfg(windows)]
 mod files;
 #[cfg(windows)]
-mod source_control;
-#[cfg(windows)]
 #[path = "../../reader/app/surface.rs"]
 mod surface;
 #[cfg(windows)]
 mod view;
 #[cfg(windows)]
-use app::{Mode, Wake};
+use app::Mode;
 
 #[cfg(windows)]
 fn main() {

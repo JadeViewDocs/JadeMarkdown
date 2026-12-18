@@ -1,4 +1,4 @@
-use super::{bom, valid_offset};
+use super::{bom, snap_grapheme, valid_offset};
 use std::{borrow::Cow, ops::Range};
 
 /// The source editor's LF-only projection. A source BOM remains in the saved bytes.
@@ -68,6 +68,16 @@ pub fn utf16_to_byte(text: &str, utf16: usize) -> Option<usize> {
         n += c.len_utf16();
     }
     (n == utf16).then_some(text.len())
+}
+
+pub(crate) fn grapheme_at_utf16(text: &str, utf16: usize, trailing: bool) -> Option<usize> {
+    let byte = utf16_to_byte(text, utf16).or_else(|| {
+        // Some shaping backends can place a UTF-16 caret inside an astral character.
+        let before = utf16_to_byte(text, utf16.checked_sub(1)?)?;
+        let c = text.get(before..)?.chars().next()?;
+        (c.len_utf16() == 2).then_some(before + if trailing { c.len_utf8() } else { 0 })
+    })?;
+    snap_grapheme(text, byte, trailing)
 }
 
 pub fn byte_to_utf16(text: &str, byte: usize) -> Option<usize> {

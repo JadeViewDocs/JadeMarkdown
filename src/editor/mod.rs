@@ -1,6 +1,7 @@
 //! Optional Markdown authoring. Original UTF-8 remains the only saved document.
 mod offsets;
 mod projection;
+mod source;
 #[cfg(feature = "editor-toolbar")]
 pub mod toolbar;
 
@@ -9,6 +10,7 @@ pub use offsets::{
     view_to_source,
 };
 pub use projection::{Format, VisualDocument, VisualPosition};
+pub use source::SourceDocument;
 
 use std::{fmt, ops::Range, sync::Arc};
 

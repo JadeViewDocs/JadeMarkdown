@@ -1,7 +1,7 @@
 //! An opt-in sidecar for the reader parse. Never equate a glyph offset to a source byte.
 use super::{
-    adjacent_grapheme, byte_to_utf16, preferred_eol, snap_grapheme, utf16_to_byte, EditError,
-    Editor, Selection,
+    adjacent_grapheme, byte_to_utf16, offsets::grapheme_at_utf16, preferred_eol, snap_grapheme,
+    utf16_to_byte, EditError, Editor, Selection,
 };
 use crate::{
     core::{blocks::ReaderBlock, Kind},
@@ -136,14 +136,16 @@ impl VisualDocument {
     /// A display caret on a formatting edge can use either adjacent source boundary.
     pub fn source_at(&self, p: VisualPosition, toward_end: bool) -> Option<usize> {
         let map = self.blocks.get(p.block)?.map.as_ref()?;
-        let display = snap_grapheme(&map.text, utf16_to_byte(&map.text, p.utf16)?, toward_end)?;
-        map.source_at(display, toward_end)
+        map.source_at(
+            grapheme_at_utf16(&map.text, p.utf16, toward_end)?,
+            toward_end,
+        )
     }
 
     pub fn position_at(&self, source_byte: usize) -> Option<VisualPosition> {
         self.blocks.iter().enumerate().find_map(|(block, info)| {
             let map = info.map.as_ref()?;
-            let display = map.display_at(source_byte)?;
+            let display = map.display_boundary_at(source_byte)?;
             Some(VisualPosition {
                 block,
                 utf16: byte_to_utf16(&map.text, display)?,
@@ -157,19 +159,25 @@ impl VisualDocument {
         }
         let block = self.block_at_source(source_byte)?;
         let map = self.blocks.get(block)?.map.as_ref()?;
-        let edge = map
-            .pieces
-            .iter()
-            .flat_map(|p| {
-                [
-                    (p.raw.start, p.displayed.start),
-                    (p.raw.end, p.displayed.end),
-                ]
-            })
-            .min_by_key(|(source, _)| source.abs_diff(source_byte))?;
+        let edge = if let Some(byte) = map.display_at(source_byte) {
+            snap_grapheme(&map.text, byte, false)?
+        } else {
+            let edge = map
+                .pieces
+                .iter()
+                .flat_map(|p| {
+                    [
+                        (p.raw.start, p.displayed.start),
+                        (p.raw.end, p.displayed.end),
+                    ]
+                })
+                .min_by_key(|(source, _)| source.abs_diff(source_byte))?
+                .1;
+            snap_grapheme(&map.text, edge, false)?
+        };
         Some(VisualPosition {
             block,
-            utf16: byte_to_utf16(&map.text, edge.1)?,
+            utf16: byte_to_utf16(&map.text, edge)?,
         })
     }
 
@@ -543,8 +551,15 @@ impl Map {
             })
     }
 
+    fn display_boundary_at(&self, source: usize) -> Option<usize> {
+        let byte = self.display_at(source)?;
+        (snap_grapheme(&self.text, byte, false)? == byte).then_some(byte)
+    }
+
     fn contains_literal_span(&self, range: &Range<usize>) -> bool {
-        if self.display_at(range.start).is_none() || self.display_at(range.end).is_none() {
+        if self.display_boundary_at(range.start).is_none()
+            || self.display_boundary_at(range.end).is_none()
+        {
             return false;
         }
         let mut end = range.start;

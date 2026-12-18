@@ -1,17 +1,27 @@
-//! Real hidden HWND + Rich Edit + GDI/Skia frame. IME events are injected into the
-//! application path; this does not claim an installed IME's candidate window was tested.
+//! A real hidden Windows HWND, Skia/GDI surface and the app event handler.
+//! Input events here do not move the desktop cursor or test an installed IME's candidate UI.
 use super::*;
-use winit::platform::windows::EventLoopBuilderExtWindows;
+use crate::view::Button;
+use jade_markdown::skia::Rect;
+use std::ops::Range;
+use winit::event::Ime;
+use winit::{
+    dpi::PhysicalPosition, event::DeviceId, platform::windows::EventLoopBuilderExtWindows,
+};
 
 #[test]
-fn native_entry_preserves_source_while_switching_and_composing() {
-    let original = "\u{feff}# 本机验证\r\n\r\n普通😀 **粗体**。\n\n|a|b|\n|-|-|\n|1|2|  \n";
+fn native_entry_uses_one_renderer_for_source_preview_and_visual() {
+    let original = "\u{feff}# 本机验证\r\n\r\n普通😀 **粗体**。\n\n|a|b|\n|-|-|\n|1|2|  \n\n"
+        .to_owned()
+        + &"另外一段 Markdown。\n\n".repeat(90)
+        + "\t缩进和尾空格  \r\n\r\n";
     let el = EventLoop::<Wake>::with_user_event()
         .with_any_thread(true)
         .build()
         .unwrap();
     let mut test = Test {
-        app: App::new(Editor::new(original.into()), None, el.create_proxy()),
+        app: App::new(Editor::new(original.clone()), None, el.create_proxy()),
+        original,
         finished: false,
     };
     el.run_app(&mut test).unwrap();
@@ -20,7 +30,93 @@ fn native_entry_preserves_source_while_switching_and_composing() {
 
 struct Test {
     app: App,
+    original: String,
     finished: bool,
+}
+
+fn event(root: &mut App, el: &ActiveEventLoop, event: WindowEvent) {
+    let id = root.window.as_ref().unwrap().id();
+    root.window_event(el, id, event);
+}
+
+fn point(root: &mut App, el: &ActiveEventLoop, x: f32, y: f32) {
+    let scale = root.viewport().unwrap().scale;
+    event(
+        root,
+        el,
+        WindowEvent::CursorMoved {
+            device_id: DeviceId::dummy(),
+            position: PhysicalPosition::new((x * scale).into(), (y * scale).into()),
+        },
+    );
+}
+
+fn mouse(root: &mut App, el: &ActiveEventLoop, state: ElementState) {
+    event(
+        root,
+        el,
+        WindowEvent::MouseInput {
+            button: MouseButton::Left,
+            state,
+            device_id: DeviceId::dummy(),
+        },
+    );
+}
+
+fn click(root: &mut App, el: &ActiveEventLoop, x: f32, y: f32) {
+    point(root, el, x, y);
+    mouse(root, el, ElementState::Pressed);
+    mouse(root, el, ElementState::Released);
+}
+
+fn glyph(root: &App, target: Target, bytes: Range<usize>) -> Rect {
+    let v = root.viewport().unwrap();
+    let (area, scroll, layout, a, b) = if target == Target::Source {
+        let p = root.source_page.as_ref().unwrap();
+        (
+            v.source.unwrap(),
+            root.source_scroll,
+            p.layout().unwrap(),
+            p.projection.position_at(bytes.start),
+            p.projection.position_at(bytes.end),
+        )
+    } else {
+        let p = root.page.as_ref().unwrap();
+        (
+            v.area,
+            root.rich_scroll,
+            p.layout().unwrap(),
+            p.projection.position_at(bytes.start),
+            p.projection.position_at(bytes.end),
+        )
+    };
+    let a = a.unwrap().reader_position(0).unwrap();
+    let b = b.unwrap().reader_position(0).unwrap();
+    layout
+        .selection_rects(a, b)
+        .into_iter()
+        .next()
+        .unwrap()
+        .with_offset((area.left, area.top - scroll))
+}
+
+fn colors(root: &mut App, rect: Rect) -> usize {
+    let size = root.window.as_ref().unwrap().inner_size();
+    let scale = root.viewport().unwrap().scale;
+    let x = (rect.left * scale).floor().max(0.) as usize..(rect.right * scale).ceil() as usize;
+    let y = (rect.top * scale).floor().max(0.) as usize..(rect.bottom * scale).ceil() as usize;
+    assert!(
+        x.end <= size.width as usize && y.end <= size.height as usize,
+        "{rect:?}"
+    );
+    let pixels = root.surface.as_mut().unwrap().pixels_mut().unwrap();
+    // Emoji's yellow/orange fill, not a one-pixel subpixel text fringe.
+    y.flat_map(|y| x.clone().map(move |x| (y * size.width as usize + x) * 4))
+        .filter(|&p| {
+            let (b, g, r) = (pixels[p] as i16, pixels[p + 1] as i16, pixels[p + 2] as i16);
+            r > 180 && g > 90 && r - g > 17 && g - b > 38
+        })
+        .count()
 }
 
 impl ApplicationHandler<Wake> for Test {
@@ -28,106 +124,211 @@ impl ApplicationHandler<Wake> for Test {
         let root = &mut self.app;
         root.initialize(el, false).unwrap();
         root.draw().unwrap();
-        let control = root.source_control.as_ref().unwrap();
-        assert!(control.shown());
-        let (text, _) = control.read().unwrap();
-        assert_eq!(text, normalized_source(root.editor.source()).as_ref());
-        let new = text.replacen("本机验证", "分栏验证", 1);
-        let index = new.find("\n").unwrap();
-        control.set(&new, Selection::caret(index)).unwrap();
-        assert!(root.sync_source());
-        assert!(root
-            .editor
-            .source()
-            .starts_with("\u{feff}# 分栏验证\r\n\r\n"));
+        assert_eq!(root.mode, Mode::Split);
+        assert_eq!(root.active, Target::Source);
+        let cls: Vec<u16> = "RICHEDIT50W".encode_utf16().chain(Some(0)).collect();
+        assert!(unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::FindWindowExW(
+                root.hwnd as _,
+                std::ptr::null_mut(),
+                cls.as_ptr(),
+                std::ptr::null(),
+            )
+        }
+        .is_null());
+
+        // Both independently shaped panes use color font pixels for the same grapheme.
+        let emoji = self.original.find('😀').unwrap();
+        let span = emoji..emoji + '😀'.len_utf8();
+        let source_emoji = glyph(root, Target::Source, span.clone());
+        let preview_emoji = glyph(root, Target::Rich, span.clone());
+        assert!(colors(root, source_emoji) > 5);
+        assert!(colors(root, preview_emoji) > 5);
+        let v = root.viewport().unwrap();
+        let source = root.source_page.as_ref().unwrap();
+        let a = source.layout().unwrap().block_top(0).unwrap();
+        let blank = source.layout().unwrap().block_top(1).unwrap();
+        let next = source.layout().unwrap().block_top(2).unwrap();
+        assert!((blank - a - source.theme.body.line).abs() <= 1.5);
+        assert!((next - blank - source.theme.body.line).abs() <= 1.5);
+
+        // Actual app mouse path: divider drag changes both layout widths, never text or caret.
+        let saved_selection = root.editor.selection();
+        point(root, el, v.area.left, 102.);
+        mouse(root, el, ElementState::Pressed);
+        assert!(root.divider_drag.is_some());
+        assert!(root.drag.is_none());
+        point(root, el, 80., 102.);
         root.draw().unwrap();
-        assert!(
-            root.page
-                .as_ref()
-                .unwrap()
-                .layout()
-                .unwrap()
-                .content_bottom()
-                > 40.
+        let min = root.viewport().unwrap();
+        assert!(min.source.unwrap().width() < v.source.unwrap().width());
+        assert_eq!(
+            root.source_page.as_ref().unwrap().width,
+            min.source.unwrap().width()
         );
-        root.switch(Mode::Visual);
-        assert!(!root.source_control.as_ref().unwrap().shown());
+        assert_eq!(root.page.as_ref().unwrap().width, min.area.width());
+        point(root, el, v.width + 100., 102.);
         root.draw().unwrap();
-        let first = root.editor.source().find("粗体").unwrap();
-        let second = first + "粗".len();
-        let page = root.page.as_ref().unwrap();
-        let plain = page.projection.reader();
-        let preview = plain.selected_text(plain.full_selection().unwrap());
-        assert!(
-            preview.contains("分栏验证") && preview.contains("粗体") && !preview.contains("**")
+        let max = root.viewport().unwrap();
+        assert!(max.area.width() < v.area.width());
+        assert_eq!(root.editor.selection(), saved_selection);
+        assert_eq!(root.editor.source(), self.original);
+        event(root, el, WindowEvent::Focused(false));
+        assert!(root.divider_drag.is_none());
+        let ratio = root.split_ratio;
+        point(root, el, v.area.left, 102.);
+        assert_eq!(root.split_ratio, ratio);
+        // Restore initial divider using the same drag input, then test unchanged offset in the other pane.
+        point(root, el, max.area.left, 102.);
+        mouse(root, el, ElementState::Pressed);
+        point(root, el, v.area.left, 102.);
+        mouse(root, el, ElementState::Released);
+        root.draw().unwrap();
+        let v = root.viewport().unwrap();
+        point(root, el, v.area.left + 40., 115.);
+        event(
+            root,
+            el,
+            WindowEvent::MouseWheel {
+                device_id: DeviceId::dummy(),
+                delta: MouseScrollDelta::LineDelta(0., -4.),
+                phase: winit::event::TouchPhase::Moved,
+            },
         );
-        let a = page
-            .projection
-            .position_at(first)
-            .unwrap()
-            .reader_position(0)
-            .unwrap();
-        let b = page
-            .projection
-            .position_at(second)
-            .unwrap()
-            .reader_position(0)
-            .unwrap();
-        let box_ = page
-            .layout()
-            .unwrap()
-            .selection_rects(a, b)
-            .into_iter()
-            .next()
-            .unwrap();
-        let bounds = root.viewport().unwrap().area;
-        root.pointer = [
-            bounds.left + box_.center_x() + box_.width() * 0.25,
-            bounds.top + box_.center_y() - root.scroll,
-        ];
-        root.click();
-        assert_eq!(root.editor.selection(), Selection::caret(second));
+        root.draw().unwrap();
+        assert!(root.rich_scroll > 50.);
+        assert_eq!(root.source_scroll, 0.);
+        root.rich_scroll = 0.;
+        root.draw().unwrap();
+
+        // Source and preview selection copy different projections, while the preview cannot mutate.
+        let s = Selection {
+            anchor: self.original.find("**粗体**").unwrap(),
+            focus: self.original.find("**粗体**").unwrap() + "**粗体**".len(),
+        };
+        root.editor.set_selection(s).unwrap();
+        assert_eq!(root.copy_value().as_deref(), Some("**粗体**"));
+        click(root, el, preview_emoji.center_x(), preview_emoji.center_y());
+        assert_eq!(root.active, Target::Rich);
+        event(root, el, WindowEvent::Ime(Ime::Commit("不会写入".into())));
+        assert_eq!(root.editor.source(), self.original);
+        root.select_everything();
+        let copied = root.copy_value().unwrap();
+        assert!(copied.contains("本机验证") && copied.contains("粗体") && !copied.contains("**"));
+
+        // An emoji is hit in the source, stays atomic when deleted, and its IME commit is undoable.
+        let source_emoji = glyph(root, Target::Source, span.clone());
+        click(root, el, source_emoji.right - 0.5, source_emoji.center_y());
+        assert_eq!(root.active, Target::Source);
+        assert_eq!(root.editor.selection(), Selection::caret(span.end));
+        root.delete(false);
+        assert!(!root.editor.source().contains('😀'));
+        root.history(false);
+        assert_eq!(root.editor.source(), self.original);
+        root.draw().unwrap();
         let before = root.editor.source().to_owned();
-        root.ime(Ime::Preedit("テ".into(), Some((0, "テ".len()))));
+        event(
+            root,
+            el,
+            WindowEvent::Ime(Ime::Preedit("テ".into(), Some((0, "テ".len())))),
+        );
         root.draw().unwrap();
         assert_eq!(root.editor.source(), before);
-        root.ime(Ime::Disabled);
+        event(root, el, WindowEvent::Ime(Ime::Disabled));
         assert_eq!(root.editor.source(), before);
-        root.ime(Ime::Preedit("中".into(), None));
-        root.ime(Ime::Commit("中".into()));
-        assert!(root.editor.source().contains("**粗中体**"));
+        event(root, el, WindowEvent::Ime(Ime::Commit("👩‍💻🇨🇳".into())));
+        assert!(root.editor.source().contains("😀👩‍💻🇨🇳"));
+        root.delete(false);
+        assert!(root.editor.source().contains("😀👩‍💻 **"));
+        root.history(false);
+        assert!(root.editor.source().contains("👩‍💻🇨🇳"));
         root.history(false);
         assert_eq!(root.editor.source(), before);
-        root.history(true);
+
+        root.switch(Mode::Visual);
+        root.draw().unwrap();
+        assert!(root.source_page.is_none());
+        let visual_emoji = glyph(root, Target::Rich, span.clone());
+        assert!(colors(root, visual_emoji) > 5);
+        let first = root.editor.source().find("粗体").unwrap();
+        let second = first + "粗".len();
+        let bold = glyph(root, Target::Rich, first..second);
+        click(root, el, bold.right - 0.5, bold.center_y());
+        assert_eq!(root.editor.selection(), Selection::caret(second));
+        event(root, el, WindowEvent::Ime(Ime::Commit("中👩🏽‍💻".into())));
+        assert!(root.editor.source().contains("**粗中👩🏽‍💻体**"));
+        root.delete(false);
         assert!(root.editor.source().contains("**粗中体**"));
+        root.history(false);
+        root.history(false);
+        assert_eq!(root.editor.source(), before);
+
         root.draw().unwrap();
         let table = root.editor.source().find("|a|b|").unwrap();
         let page = root.page.as_ref().unwrap();
         let block = page.projection.block_at_source(table).unwrap();
-        assert!(!page.projection.editable(block));
-        let r = page.layout().unwrap().block_bounds(block).unwrap();
-        let bounds = root.viewport().unwrap().area;
-        root.pointer = [bounds.left + 50., bounds.top + r.start + 8. - root.scroll];
-        root.click();
+        let positions = page.layout().unwrap().block_bounds(block).unwrap();
+        let area = root.viewport().unwrap().area;
+        click(
+            root,
+            el,
+            area.left + 50.,
+            area.top + positions.start + 8. - root.rich_scroll,
+        );
         assert_eq!(root.blocked, Some(table));
-        assert!(!root.source_control.as_ref().unwrap().shown());
         root.button(Button::SourceAt);
-        assert!(root.source_control.as_ref().unwrap().shown());
+        root.draw().unwrap();
+        assert_eq!(root.mode, Mode::Split);
         assert_eq!(root.editor.selection(), Selection::caret(table));
-        let (text, _) = root.source_control.as_ref().unwrap().read().unwrap();
-        assert!(text.contains("**粗中体**"));
+
         let dir = std::env::current_dir()
             .unwrap()
             .join("target/editor-evidence");
         fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(format!("native-probe-{}.md", std::process::id()));
-        // Verify both fresh save and replacing the already existing destination.
+        let path = dir.join(format!("canvas-editor-probe-{}.md", std::process::id()));
         files::save(&path, &before).unwrap();
+        root.insert("原文  ");
+        assert!(root.editor.source().contains("原文  |a|b|"));
         files::save(&path, root.editor.source()).unwrap();
         assert_eq!(fs::read(&path).unwrap(), root.editor.source().as_bytes());
-        assert!(fs::read_to_string(&path)
+        assert!(root
+            .editor
+            .source()
+            .starts_with("\u{feff}# 本机验证\r\n\r\n"));
+        assert!(root.editor.source().ends_with("\t缩进和尾空格  \r\n\r\n"));
+        // The real HWND owns the normal UIA provider; simulate a client request
+        // without invoking or changing the user's installed screen reader.
+        root.accessibility_event(Request::Initialize);
+        root.draw().unwrap();
+        let input_id = root
+            .accessibility
+            .as_ref()
             .unwrap()
-            .starts_with("\u{feff}# 分栏验证\r\n\r\n"));
+            .source_input_id()
+            .unwrap();
+        let saved = root.editor.source().to_owned();
+        let replace = || {
+            Request::Action(accesskit::ActionRequest {
+                action: accesskit::Action::SetValue,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: input_id,
+                data: Some(accesskit::ActionData::Value("无障碍😀\n".into())),
+            })
+        };
+        root.accessibility_event(replace());
+        assert_eq!(root.editor.source(), "\u{feff}无障碍😀\n");
+        root.history(false);
+        assert_eq!(root.editor.source(), saved);
+        root.set_active(Target::Rich);
+        root.draw().unwrap();
+        assert!(root
+            .accessibility
+            .as_ref()
+            .unwrap()
+            .source_input_id()
+            .is_none());
+        root.accessibility_event(replace());
+        assert_eq!(root.editor.source(), saved);
         self.finished = true;
         el.exit();
     }
