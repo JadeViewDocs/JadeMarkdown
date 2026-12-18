@@ -31,6 +31,10 @@ jobs:
           version=preview
           label="preview-${GITHUB_SHA:0:12}"
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            crate_version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+            test "$GITHUB_REF_NAME" = "v$crate_version"
+            git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
+            git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
             version="$GITHUB_REF_NAME"
             label="$version"
           fi
@@ -131,6 +135,9 @@ jobs:
         run: |
           rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:SDK_ARCH -eq 'x86') {
+            $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'j32'
+          }
           ./tools/release/windows.ps1 -Architecture $env:SDK_ARCH -Label $env:SDK_LABEL
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -189,3 +196,50 @@ jobs:
           name: JadeMarkdown-HarmonyOS-${{ needs.version.outputs.label }}
           path: dist/JadeMarkdown-HarmonyOS-${{ needs.version.outputs.label }}.zip
           if-no-files-found: error
+
+  release-draft:
+    name: Stage GitHub Release
+    needs: [version, rust, windows, android, apple, harmony]
+    if: >-
+      ${{ !cancelled() && github.repository == 'JadeViewDocs/JadeMarkdown' &&
+          github.event_name == 'push' && github.ref_type == 'tag' &&
+          needs.version.result == 'success' && needs.rust.result == 'success' &&
+          needs.windows.result == 'success' && needs.android.result == 'success' &&
+          needs.apple.result == 'success' &&
+          (needs.harmony.result == 'success' || needs.harmony.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: JadeMarkdown-*-${{ needs.version.outputs.label }}
+          path: release-artifacts
+      - name: Attach verified SDKs to the release draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          root=release-artifacts
+          source="$root/JadeMarkdown-source-and-notes-$TAG"
+          android="$root/JadeMarkdown-Android-$TAG"
+          mv "$android/library-release.aar" "$android/JadeMarkdown-Android-$TAG.aar"
+          assets=("$source/JadeMarkdown-Rust-$TAG.zip" "$android/JadeMarkdown-Android-$TAG.aar")
+          for sdk in Windows-x86 Windows-x64 Windows-arm64 Apple; do
+            name="JadeMarkdown-$sdk-$TAG"
+            assets+=("$root/$name/$name.zip")
+          done
+          name="JadeMarkdown-HarmonyOS-$TAG"
+          if [[ -f "$root/$name/$name.zip" ]]; then assets+=("$root/$name/$name.zip"); fi
+          notes="$source/CHANGELOG.md"
+          for file in "$notes" "${assets[@]}"; do test -s "$file"; done
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            test "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
+            gh release upload "$TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" \
+              --draft --verify-tag --title "JadeMarkdown $TAG" --notes-file "$notes"
+          fi

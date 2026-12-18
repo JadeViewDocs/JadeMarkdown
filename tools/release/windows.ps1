@@ -43,7 +43,44 @@ if ($LibraryDirectory) {
 } else {
     $build = @('build','--release','--locked','--manifest-path',$manifest,'--target',$triple,'--target-dir',$target)
     # rust-skia 0.159 publishes no 32-bit Windows binary cache. Build that target from source.
-    if ($Architecture -ne 'x86') { $build += @('--features','prebuilt-only') }
+    if ($Architecture -eq 'x86') {
+        # VS prepends its own Clang. Keep the x86 binding compiler, resource
+        # headers and Skia's standalone LLVM in one installation.
+        $llvm = if ($env:LLVM_HOME) { $env:LLVM_HOME } else { Join-Path $env:ProgramFiles 'LLVM' }
+        $llvmBin = Join-Path $llvm 'bin'
+        $clang = Join-Path $llvmBin 'clang.exe'
+        foreach ($file in @($clang, (Join-Path $llvmBin 'clang-cl.exe'), (Join-Path $llvmBin 'libclang.dll'))) {
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
+                throw "Windows x86 SDK source builds need standalone LLVM; set LLVM_HOME. Missing: $file"
+            }
+        }
+        $resource = Invoke-Required $clang -Arguments @('-print-resource-dir')
+        if (-not (Test-Path -LiteralPath (Join-Path $resource 'include/mmintrin.h') -PathType Leaf)) {
+            throw "Missing Clang intrinsic headers in $resource"
+        }
+        $env:LLVM_HOME = $llvm
+        $env:CLANG_PATH = $clang
+        $env:LIBCLANG_PATH = $llvmBin
+        $env:Path = "$llvmBin;$env:Path"
+        $bindgenVar = "BINDGEN_EXTRA_CLANG_ARGS_$triple"
+        $bindgenArgs = [Environment]::GetEnvironmentVariable($bindgenVar)
+        if (-not $bindgenArgs) {
+            $bindgenArgs = [Environment]::GetEnvironmentVariable($bindgenVar.Replace('-','_'))
+        }
+        if (-not $bindgenArgs) { $bindgenArgs = $env:BINDGEN_EXTRA_CLANG_ARGS }
+        $resourceArg = '-resource-dir="{0}"' -f $resource.Replace('\','/')
+        [Environment]::SetEnvironmentVariable($bindgenVar, "$bindgenArgs $resourceArg".Trim())
+
+        # Skia's dependency clones include deep paths to HarfBuzz and SPIR-V fixtures.
+        # This applies to the Git subprocesses only; no machine or user config changes.
+        $gitConfigCount = [int]$env:GIT_CONFIG_COUNT
+        [Environment]::SetEnvironmentVariable("GIT_CONFIG_KEY_$gitConfigCount", 'core.longpaths')
+        [Environment]::SetEnvironmentVariable("GIT_CONFIG_VALUE_$gitConfigCount", 'true')
+        $env:GIT_CONFIG_COUNT = [string]($gitConfigCount + 1)
+        Write-Output "x86 Skia LLVM: $clang; Clang resources: $resource"
+    } else {
+        $build += @('--features','prebuilt-only')
+    }
     Invoke-Required rustup -Arguments @('target','add',$triple)
     Invoke-Required cargo -Arguments $build
     $release = Join-Path $target "$triple/release"
