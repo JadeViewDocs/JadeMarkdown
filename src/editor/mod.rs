@@ -1,5 +1,6 @@
 //! Optional Markdown authoring. Original UTF-8 remains the only saved document.
 mod commands;
+mod events;
 mod offsets;
 mod projection;
 mod source;
@@ -7,6 +8,7 @@ mod source;
 pub mod toolbar;
 
 pub use commands::{FormatSurface, MarkdownCommand};
+pub use events::{EditorEdit, EditorEditKind, EditorEvent, EditorObserver, EditorState};
 pub use offsets::{
     byte_to_utf16, normalized_diff, normalized_source, source_to_view, utf16_to_byte,
     view_to_source,
@@ -82,6 +84,7 @@ pub struct Editor {
     undo: Vec<History>,
     redo: Vec<History>,
     history_bytes: usize,
+    observer: Option<EditorObserver>,
 }
 
 impl Editor {
@@ -97,6 +100,7 @@ impl Editor {
             undo: Vec::new(),
             redo: Vec::new(),
             history_bytes: 0,
+            observer: None,
         }
     }
 
@@ -125,15 +129,88 @@ impl Editor {
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
     }
+    /// Current API-visible state; the host can read it before subscribing.
+    pub fn state(&self) -> EditorState {
+        EditorState {
+            revision: self.revision(),
+            selection: self.selection(),
+            dirty: self.is_dirty(),
+            can_undo: self.can_undo(),
+            can_redo: self.can_redo(),
+        }
+    }
+
+    /// Replace or remove this editor's observer without delivering an initial
+    /// event. Observe a newly constructed editor separately.
+    ///
+    /// A headless host may bridge the callback to any of its own UI events:
+    ///
+    /// ```
+    /// use jade_markdown::editor::{Editor, EditorEditKind, EditorEvent};
+    /// use std::sync::mpsc;
+    ///
+    /// let (send, receive) = mpsc::channel::<EditorEvent>();
+    /// let mut editor = Editor::new("# Draft\n".into());
+    /// editor.set_event_observer(Some(Box::new(move |event, _source| {
+    ///     let _ = send.send(event.clone());
+    /// })));
+    /// editor.insert_source("🍎").unwrap();
+    /// let event = receive.recv().unwrap();
+    /// let delta = event.edit.unwrap();
+    /// assert_eq!(delta.kind, EditorEditKind::Replace);
+    /// assert_eq!(&editor.source()[delta.after_range], "🍎");
+    /// ```
+    pub fn set_event_observer(&mut self, observer: Option<EditorObserver>) {
+        self.observer = observer;
+    }
+
+    fn observed_state(&self) -> Option<EditorState> {
+        self.observer.as_ref().map(|_| self.state())
+    }
+
+    fn notify(&mut self, before: Option<EditorState>, edit: Option<EditorEdit>) {
+        if let Some(before) = before {
+            let after = self.state();
+            if before != after || edit.is_some() {
+                if let Some(observer) = &mut self.observer {
+                    observer(
+                        &EditorEvent {
+                            before,
+                            after,
+                            edit,
+                        },
+                        &self.source,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Mark the current source as persisted. Call only after saving succeeds.
+    /// Asynchronous writers should use [Self::mark_saved_at].
     pub fn mark_saved(&mut self) {
+        let before = self.observed_state();
         self.saved_version = self.version;
+        self.notify(before, None);
+    }
+
+    /// Mark a persisted snapshot as saved only if the source is still at that
+    /// revision. A caret move does not invalidate a pending save.
+    pub fn mark_saved_at(&mut self, expected: u64) -> Result<(), EditError> {
+        if self.revision != expected {
+            return Err(EditError::Stale);
+        }
+        self.mark_saved();
+        Ok(())
     }
 
     pub fn set_selection(&mut self, selection: Selection) -> Result<(), EditError> {
         if !valid_selection(&self.source, selection) {
             return Err(EditError::InvalidBoundary);
         }
+        let before = self.observed_state();
         self.selection = selection;
+        self.notify(before, None);
         Ok(())
     }
 
@@ -158,6 +235,7 @@ impl Editor {
             self.set_selection(selection)?;
             return Ok(false);
         }
+        let observed = self.observed_state();
         let before = self.source[range.clone()].to_owned();
         self.source.replace_range(range.clone(), text);
         if !valid_selection(&self.source, selection) {
@@ -187,6 +265,14 @@ impl Editor {
         while self.undo.len() > MAX_HISTORY_ENTRIES || self.history_bytes > MAX_HISTORY_BYTES {
             self.history_bytes -= self.undo.remove(0).bytes();
         }
+        self.notify(
+            observed,
+            observed.map(|_| EditorEdit {
+                kind: EditorEditKind::Replace,
+                after_range: range.start..range.start + text.len(),
+                before_range: range,
+            }),
+        );
         Ok(true)
     }
 
@@ -198,6 +284,7 @@ impl Editor {
     }
 
     fn travel(&mut self, redo: bool) -> bool {
+        let observed = self.observed_state();
         let entry = if redo {
             self.redo.pop()
         } else {
@@ -224,11 +311,21 @@ impl Editor {
         self.revision = self.revision.wrapping_add(1);
         self.version = version;
         self.selection = selection;
+        let edit = observed.map(|_| EditorEdit {
+            kind: if redo {
+                EditorEditKind::Redo
+            } else {
+                EditorEditKind::Undo
+            },
+            before_range: entry.start..entry.start + before.len(),
+            after_range: entry.start..entry.start + after.len(),
+        });
         if redo {
             self.undo.push(entry);
         } else {
             self.redo.push(entry);
         }
+        self.notify(observed, edit);
         true
     }
 
