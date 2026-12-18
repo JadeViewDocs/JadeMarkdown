@@ -67,32 +67,29 @@ pub enum Button {
 }
 
 fn buttons(blocked: bool) -> Vec<(Button, Rect, &'static str)> {
-    let mut x = 12.;
+    let mut x = 14.;
     let mut list = Vec::new();
-    let mut push = |button, text, w| {
-        list.push((button, Rect::from_xywh(x, 8., w, 29.), text));
-        x += w + 7.;
+    let mut push = |button, text, width, gap| {
+        list.push((button, Rect::from_xywh(x, 10., width, 26.), text));
+        x += width + gap;
     };
-    push(Button::Split, "Source / Preview", 115.);
-    push(Button::Visual, "Visual", 62.);
-    push(Button::Open, "Open", 56.);
-    push(Button::Save, "Save", 56.);
+    push(Button::Split, "Split", 70., 2.);
+    push(Button::Visual, "Visual", 70., 16.);
+    push(Button::Open, "Open", 58., 4.);
+    push(Button::Save, "Save", 56., 16.);
     #[cfg(feature = "editor-toolbar")]
     for command in jade_markdown::editor::toolbar::COMMANDS {
         use jade_markdown::editor::toolbar::Command;
-        push(
-            match command {
-                Command::Undo => Button::Undo,
-                Command::Redo => Button::Redo,
-                Command::Bold => Button::Bold,
-                Command::Italic => Button::Italic,
-            },
-            command.label(),
-            56.,
-        );
+        let (button, gap) = match command {
+            Command::Undo => (Button::Undo, 2.),
+            Command::Redo => (Button::Redo, 8.),
+            Command::Bold => (Button::Bold, 2.),
+            Command::Italic => (Button::Italic, 12.),
+        };
+        push(button, command.label(), 28., gap);
     }
     if blocked {
-        push(Button::SourceAt, "Edit this block in Source", 152.);
+        push(Button::SourceAt, "Edit source", 80., 0.);
     }
     list
 }
@@ -181,6 +178,173 @@ fn label(canvas: &Canvas, font: &Font, text: &str, p: (f32, f32), color: Color) 
     canvas.draw_str(text, p, font, &solid(color));
 }
 
+fn center_label(canvas: &Canvas, font: &Font, text: &str, rect: Rect, color: Color) {
+    let width = font.measure_str(text, None).0;
+    label(
+        canvas,
+        font,
+        text,
+        (rect.center_x() - width / 2., rect.top + 17.),
+        color,
+    );
+}
+
+fn toolbar_icon(canvas: &Canvas, button: Button, x: f32, y: f32, color: Color) {
+    let mut pen = solid(color);
+    pen.set_stroke_width(1.35);
+    pen.set_stroke_cap(jade_markdown::skia::PaintCap::Round);
+    let line = |a: (f32, f32), b: (f32, f32)| {
+        canvas.draw_line((x + a.0, y + a.1), (x + b.0, y + b.1), &pen);
+    };
+    let chain = |p: &[(f32, f32)]| {
+        for edge in p.windows(2) {
+            line(edge[0], edge[1]);
+        }
+    };
+    match button {
+        Button::Open => {
+            chain(&[
+                (1., 4.),
+                (1., 12.),
+                (12., 12.),
+                (14., 6.),
+                (4., 6.),
+                (2., 11.),
+            ]);
+            chain(&[(1., 4.), (5., 4.), (7., 6.)]);
+        }
+        Button::Save => {
+            chain(&[
+                (2., 2.),
+                (11., 2.),
+                (13., 4.),
+                (13., 13.),
+                (2., 13.),
+                (2., 2.),
+            ]);
+            chain(&[(5., 2.), (5., 6.), (10., 6.), (10., 2.)]);
+            chain(&[(5., 13.), (5., 9.), (10., 9.), (10., 13.)]);
+        }
+        #[cfg(feature = "editor-toolbar")]
+        Button::Undo | Button::Redo => {
+            let mirror = |(x, y): (f32, f32)| {
+                if button == Button::Redo {
+                    (14. - x, y)
+                } else {
+                    (x, y)
+                }
+            };
+            let mut path = jade_markdown::skia::PathBuilder::new();
+            let start = mirror((2., 6.));
+            let end = mirror((13., 11.));
+            path.move_to((x + start.0, y + start.1));
+            let c1 = mirror((11.5, 3.));
+            let c2 = mirror((13.5, 5.));
+            path.cubic_to(
+                (x + c1.0, y + c1.1),
+                (x + c2.0, y + c2.1),
+                (x + end.0, y + end.1),
+            );
+            let mut stroke = pen.clone();
+            stroke.set_style(jade_markdown::skia::PaintStyle::Stroke);
+            canvas.draw_path(&path.detach(), &stroke);
+            line(mirror((2., 6.)), mirror((5., 2.8)));
+            line(mirror((2., 6.)), mirror((5.8, 8.)));
+        }
+        #[cfg(feature = "editor-toolbar")]
+        Button::Bold => {
+            let mut p = jade_markdown::skia::PathBuilder::new();
+            p.move_to((x + 4., y + 12.));
+            p.line_to((x + 4., y + 2.));
+            p.line_to((x + 7.8, y + 2.));
+            p.cubic_to((x + 12., y + 2.), (x + 12., y + 7.), (x + 7.8, y + 7.));
+            p.line_to((x + 4., y + 7.));
+            p.move_to((x + 7.8, y + 7.));
+            p.cubic_to((x + 12.7, y + 7.), (x + 12.7, y + 12.), (x + 7.8, y + 12.));
+            p.line_to((x + 4., y + 12.));
+            let mut stroke = pen.clone();
+            stroke.set_style(jade_markdown::skia::PaintStyle::Stroke);
+            stroke.set_stroke_width(1.7);
+            canvas.draw_path(&p.detach(), &stroke);
+        }
+        #[cfg(feature = "editor-toolbar")]
+        Button::Italic => {
+            line((9., 2.5), (5., 12.));
+            line((6.5, 2.5), (11.3, 2.5));
+            line((2.7, 12.), (7.6, 12.));
+        }
+        _ => {}
+    }
+}
+
+fn paint_toolbar(canvas: &Canvas, frame: &PaintFrame<'_>) {
+    let buttons = buttons(frame.blocked);
+    let dark = Color::from_rgb(34, 43, 54);
+    let soft = Color::from_rgb(79, 91, 106);
+    let accent = Color::from_rgb(25, 75, 151);
+    let split = buttons[0].1;
+    let visual = buttons[1].1;
+    let tray = Rect::from_ltrb(
+        split.left - 2.,
+        split.top - 2.,
+        visual.right + 2.,
+        visual.bottom + 2.,
+    );
+    canvas.draw_round_rect(tray, 8., 8., &solid(Color::from_rgb(231, 235, 242)));
+
+    for (button, rect, title) in buttons {
+        match button {
+            Button::Split | Button::Visual => {
+                let active = matches!(
+                    (frame.mode, button),
+                    (Mode::Split, Button::Split) | (Mode::Visual, Button::Visual)
+                );
+                if active {
+                    canvas.draw_round_rect(rect, 6., 6., &solid(Color::WHITE));
+                }
+                center_label(
+                    canvas,
+                    frame.font,
+                    title,
+                    rect,
+                    if active { accent } else { soft },
+                );
+            }
+            Button::Open | Button::Save => {
+                if button == Button::Open {
+                    canvas.draw_rect(
+                        Rect::from_xywh(rect.left - 8., 15., 1., 16.),
+                        &solid(Color::from_rgb(216, 223, 233)),
+                    );
+                }
+                toolbar_icon(canvas, button, rect.left + 5., rect.top + 6., soft);
+                label(
+                    canvas,
+                    frame.font,
+                    title,
+                    (rect.left + 23., rect.top + 17.),
+                    dark,
+                );
+            }
+            #[cfg(feature = "editor-toolbar")]
+            Button::Undo | Button::Redo | Button::Bold | Button::Italic => {
+                if button == Button::Undo || button == Button::Bold {
+                    let gap = if button == Button::Undo { 8. } else { 4. };
+                    canvas.draw_rect(
+                        Rect::from_xywh(rect.left - gap, 15., 1., 16.),
+                        &solid(Color::from_rgb(216, 223, 233)),
+                    );
+                }
+                toolbar_icon(canvas, button, rect.left + 7., rect.top + 5.5, dark);
+            }
+            Button::SourceAt => {
+                canvas.draw_round_rect(rect, 5., 5., &solid(Color::from_rgb(233, 240, 251)));
+                center_label(canvas, frame.font, title, rect, accent);
+            }
+        }
+    }
+}
+
 pub fn paint(
     surface: &mut super::surface::Surface,
     w: u32,
@@ -213,20 +377,7 @@ pub fn paint(
             &solid(Color::from_rgb(244, 247, 251)),
         );
         c.draw_rect(Rect::from_xywh(0., 45., v.width, 1.), &line);
-        for (b, r, title) in buttons(frame.blocked) {
-            let active = matches!(
-                (frame.mode, b),
-                (Mode::Split, Button::Split) | (Mode::Visual, Button::Visual)
-            );
-            c.draw_round_rect(r, 5., 5., &solid(if active { blue } else { Color::WHITE }));
-            label(
-                c,
-                frame.font,
-                title,
-                (r.left + 8., r.top + 19.),
-                if active { Color::WHITE } else { dark },
-            );
-        }
+        paint_toolbar(c, &frame);
         if frame.mode == Mode::Split {
             c.draw_rect(
                 Rect::from_xywh(0., 46., v.width, 26.),
@@ -281,4 +432,38 @@ pub fn paint(
         label(c, frame.font, frame.status, (12., v.height - 9.), hint);
     }
     surface.present()
+}
+
+#[cfg(test)]
+mod toolbar_tests {
+    use super::*;
+
+    #[test]
+    fn toolbar_fits_minimum_width_and_uses_painted_hit_regions() {
+        let items = buttons(true);
+        assert_eq!(items[0].0, Button::Split);
+        assert_eq!(items[1].0, Button::Visual);
+        assert_eq!(items.last().unwrap().0, Button::SourceAt);
+        assert!(items.last().unwrap().1.right <= 530. - 8.);
+        for &(button, bounds, _) in &items {
+            assert_eq!(
+                button_at([bounds.center_x(), bounds.center_y()], true),
+                Some(button)
+            );
+        }
+        for pair in items.windows(2) {
+            let left = pair[0].1;
+            let right = pair[1].1;
+            assert!(left.right < right.left);
+            assert_eq!(
+                button_at([(left.right + right.left) / 2., left.center_y()], true),
+                None
+            );
+        }
+        let source_at = items.last().unwrap().1;
+        assert_eq!(
+            button_at([source_at.center_x(), source_at.center_y()], false),
+            None
+        );
+    }
 }
