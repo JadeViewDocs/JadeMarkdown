@@ -68,14 +68,20 @@ jobs:
             }
 
             const [rust, sdk] = await Promise.all(workflowFiles.map(loadRun));
+            // Read artifact metadata only; never execute or extract PR output here.
+            const evidence = sdk.run ? await github.paginate(github.rest.actions.listWorkflowRunArtifacts, {
+              ...repository, run_id: sdk.run.id, per_page: 100,
+            }) : [];
             const checks = [
               ['Windows', 'Rust tests / Rust 测试', rust, 'verify (windows-2022,'],
               ['Ubuntu', 'Rust tests / Rust 测试', rust, 'verify (ubuntu-24.04,'],
-              ['Windows x86', 'C SDK', sdk, 'windows (x86,'],
-              ['Windows x64', 'C SDK', sdk, 'windows (x64,'],
-              ['Windows ARM64', 'C SDK', sdk, 'windows (arm64,'],
-              ['Android', 'AAR', sdk, 'android / native'],
-              ['macOS / iOS', 'Swift XCFramework', sdk, 'apple'],
+              ['Windows', 'Rust SDK / 加载文档', sdk, 'rust (windows-2022)', 'sdk-load-rust-windows-2022'],
+              ['Ubuntu', 'Rust SDK / 加载文档', sdk, 'rust (ubuntu-24.04)', 'sdk-load-rust-ubuntu-24.04'],
+              ['Windows x86', 'C SDK / 加载文档', sdk, 'windows (x86,', 'sdk-load-windows-x86'],
+              ['Windows x64', 'C SDK / 加载文档', sdk, 'windows (x64,', 'sdk-load-windows-x64'],
+              ['Windows ARM64', 'C SDK / 加载文档', sdk, 'windows (arm64,', 'sdk-load-windows-arm64'],
+              ['Android x86_64', 'AAR / 模拟器', sdk, 'android / native', 'sdk-load-android-x86_64'],
+              ['macOS / iOS Simulator', 'Swift SDK / 加载文档', sdk, 'apple', 'sdk-load-apple'],
             ];
             const labels = {
               success: '✅ Passed / 通过', failure: '❌ Failed / 失败',
@@ -84,21 +90,26 @@ jobs:
             };
             const marker = '<!-- jademarkdown-rust-pr-checks -->';
             const issue_number = prs[0].number;
-            const rows = checks.map(([platform, scope, source, prefix]) => {
+            const rows = checks.map(([platform, scope, source, prefix, name]) => {
               const job = source.jobs.find(job => job.name.startsWith(prefix));
               const result = labels[job?.conclusion]
                 || (source.run && source.run.status !== 'completed' ? '⏳ Pending / 待完成' : '⚪ Not run / 未运行');
-              return '| ' + platform + ' | ' + scope + ' | ' + result + ' |';
+              const artifact = evidence.find(item => item.name === name && !item.expired);
+              const screenshot = artifact ? '[PNG](https://github.com/' + owner + '/' + repo + '/actions/runs/' +
+                sdk.run.id + '/artifacts/' + artifact.id + ')' : '—';
+              // A successful legacy SDK run is not a document verification pass without evidence.
+              const status = name && job?.conclusion === 'success' && !artifact ? '⚪ No PNG / 未验证文档' : result;
+              return '| ' + platform + ' | ' + scope + ' | ' + status + ' | ' + screenshot + ' |';
             });
-            rows.push('| HarmonyOS | Native SDK / 原生 SDK | ⚪ Not run in public PR CI / 公开 PR 不运行 |');
+            rows.push('| HarmonyOS | Native SDK / 原生 SDK | ⚪ Not run in public PR CI / 公开 PR 不运行 | — |');
             const logs = [[rust, 'Rust'], [sdk, 'SDK']].filter(([source]) => source.run)
               .map(([source, label]) => '[' + label + '](https://github.com/' + owner + '/' + repo +
                 '/actions/runs/' + source.run.id + ')').join(' · ');
             const body = [
               marker, '### CI results / 自动验证结果', '',
-              '| Platform / 平台 | Scope / 范围 | Result / 结果 |',
-              '| --- | --- | --- |', ...rows, '', 'Logs / 日志: ' + logs, '',
-              'SDK builds do not verify runtime or accessibility. / SDK 构建不等于运行或无障碍验证。',
+              '| Platform / 平台 | Scope / 范围 | Result / 结果 | Screenshot / 截图 |',
+              '| --- | --- | --- | --- |', ...rows, '', 'Logs / 日志: ' + logs, '',
+              'PNG links download actual render evidence, not a screen-reader or physical-device certification. / PNG 链接下载实际渲染截图，不代表读屏或真机通过。',
             ].join('\n');
             const comments = await github.paginate(github.rest.issues.listComments, {
               ...repository, issue_number, per_page: 100,
