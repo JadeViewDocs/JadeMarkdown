@@ -1,12 +1,13 @@
 import { mountEditor } from './sdk/browser.mjs';
 import { createSkiaView } from './renderer/browser.mjs';
+import { mountToolbar } from './renderer/toolbar.mjs';
 
 const source = document.querySelector('#source');
 const viewport = document.querySelector('#viewport');
 const canvas = document.querySelector('#preview');
 const status = document.querySelector('#status');
 const outline = document.querySelector('#outline');
-const bold = document.querySelector('#bold'), undo = document.querySelector('#undo'), redo = document.querySelector('#redo');
+const panes = document.querySelector('#panes');
 const report = (value) => { if (status.textContent !== String(value)) status.textContent = String(value); };
 
 const markdown = [
@@ -47,17 +48,28 @@ try {
   });
   // No DOM preview is passed to this adapter: actual parsed layout happens
   // once, in the Skia module. The other Wasm module supplies only transactions.
+  let toolbar;
   const editor = await mountEditor({source, markdown, onError:report,
     onUpdate({state}) {
       renderer.setMarkdown(state.source);
-      undo.disabled = !state.canUndo;
-      redo.disabled = !state.canRedo;
+      toolbar?.setState({canUndo: state.canUndo, canRedo: state.canRedo});
     },
   });
-  bold.disabled = false;
+  let mode = 'split', locked = false;
+  toolbar = mountToolbar(document.querySelector('#editor-toolbar'), {
+    onAction({type, id, value}) {
+      if (type === 'format') editor.format(id);
+      if (type === 'history') editor[id]();
+      if (type === 'view') mode = id;
+      if (type === 'lock') locked = value;
+      if (type === 'view' || type === 'lock') {
+        panes.dataset.mode = mode;
+        source.readOnly = locked || mode === 'preview';
+        toolbar.setState({mode, readOnly: locked});
+      }
+    },
+  });
+  const {canUndo, canRedo} = editor.getState();
+  toolbar.setState({canUndo, canRedo});
   source.disabled = false;
-  bold.addEventListener('mousedown', (e) => e.preventDefault());
-  bold.onclick = () => { editor.format('bold'); source.focus(); };
-  undo.onclick = () => editor.undo();
-  redo.onclick = () => editor.redo();
 } catch (error) { report(`无法载入 Skia：${String(error)}`); }

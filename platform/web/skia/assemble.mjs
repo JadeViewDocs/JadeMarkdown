@@ -18,6 +18,9 @@ for (const name of ['index.html', 'main.mjs', 'canvas.css']) {
 }
 await copy(join(own, '../../../examples/web/style.css'), 'style.css');
 await copy(join(own, 'browser.mjs'), 'renderer/browser.mjs');
+for (const name of ['toolbar.mjs', 'toolbar.css', 'toolbar.d.mts']) {
+  await copy(join(own, name), 'renderer/' + name);
+}
 await copy(join(skiaBuild, 'jade-skia-web.js'), 'renderer/pkg/jade_skia_web.mjs');
 await copy(join(skiaBuild, 'jade_skia_web.wasm'), 'renderer/pkg/jade_skia_web.wasm');
 await copy(join(own, '../browser.mjs'), 'sdk/browser.mjs');

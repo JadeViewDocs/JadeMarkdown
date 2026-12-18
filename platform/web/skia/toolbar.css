@@ -1,0 +1,30 @@
+.jade-web-toolbar[hidden] { display:none }
+.jade-web-toolbar {
+  display:flex; align-items:center; flex-wrap:wrap; gap:3px;
+  min-block-size:36px; margin:0 0 8px; padding:2px 3px;
+}
+.jade-web-toolbar button {
+  display:inline-flex; align-items:center; justify-content:center; gap:4px;
+  min-inline-size:33px; min-block-size:33px; padding:4px 7px; line-height:1.2;
+  font:inherit; color:inherit; background:transparent; border:1px solid transparent;
+  border-radius:5px; cursor:pointer;
+}
+.jade-web-toolbar button svg { width:19px; height:19px; pointer-events:none }
+.jade-web-toolbar button:enabled:hover { background:var(--jade-toolbar-wash,var(--wash,#e0f4ec)) }
+.jade-web-toolbar button:disabled { opacity:.5; cursor:default }
+.jade-web-toolbar button:focus-visible {
+  outline:2px solid var(--jade-toolbar-focus,var(--accent,#176852)); outline-offset:-2px;
+}
+.jade-web-toolbar button[aria-pressed=true] {
+  color:var(--jade-toolbar-active,var(--accent,#176852));
+  background:var(--jade-toolbar-wash,var(--wash,#e0f4ec));
+  border-color:var(--jade-toolbar-line,var(--line,#d6e2df));
+}
+.jade-web-views {
+  display:inline-flex; margin-inline-start:auto; align-items:center; gap:1px;
+  padding:2px; border:1px solid var(--jade-toolbar-line,var(--line,#d6e2df)); border-radius:6px;
+}
+.jade-web-views button { min-inline-size:31px; min-block-size:29px; padding:3px 6px }
+@media (pointer:coarse) {
+  .jade-web-toolbar button { min-inline-size:44px; min-block-size:44px }
+}

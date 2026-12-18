@@ -6,19 +6,14 @@
 <title>JadeMarkdown · Skia 浏览器预览</title>
 <link rel="stylesheet" href="./style.css">
 <link rel="stylesheet" href="./canvas.css">
+<link rel="stylesheet" href="./renderer/toolbar.css">
 <main class="workspace">
   <header class="intro">
     <p class="eyebrow">JADEMARKDOWN SKIA</p>
     <h1>Markdown 在线预览</h1>
     <p>左侧用浏览器输入，右侧由 JadeMarkdown 原生渲染器绘制。</p>
   </header>
-  <div class="controls">
-    <div aria-label="Markdown 格式">
-      <button type="button" id="bold" disabled>加粗</button>
-      <button type="button" id="undo" disabled>撤销</button>
-      <button type="button" id="redo" disabled>重做</button>
-    </div>
-  </div>
+  <div id="editor-toolbar" hidden></div>
   <div id="panes" class="panes" data-mode="split">
     <section class="source-pane">
       <label for="source">Markdown 源码</label>
