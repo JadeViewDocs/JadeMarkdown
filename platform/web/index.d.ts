@@ -23,7 +23,7 @@ export interface WebEditor {
 export function createEditor(markdown?: string, options?: { allowHtml?: boolean }): Promise<import('./pkg/jade_markdown_web.js').BrowserEditor>;
 export function mountEditor(options: {
   source: HTMLTextAreaElement;
-  preview: HTMLElement;
+  preview?: HTMLElement;
   markdown?: string;
   allowHtml?: boolean;
   imageUrl?: (source: string) => string | undefined;

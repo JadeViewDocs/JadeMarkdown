@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'">
+<title>JadeMarkdown · Skia 浏览器预览</title>
+<link rel="stylesheet" href="./style.css">
+<link rel="stylesheet" href="./canvas.css">
+<main class="workspace">
+  <header class="intro">
+    <p class="eyebrow">JADEMARKDOWN SKIA</p>
+    <h1>Markdown 在线预览</h1>
+    <p>左侧用浏览器输入，右侧由 JadeMarkdown 原生渲染器绘制。</p>
+  </header>
+  <div class="controls">
+    <div aria-label="Markdown 格式">
+      <button type="button" id="bold" disabled>加粗</button>
+      <button type="button" id="undo" disabled>撤销</button>
+      <button type="button" id="redo" disabled>重做</button>
+    </div>
+  </div>
+  <div id="panes" class="panes" data-mode="split">
+    <section class="source-pane">
+      <label for="source">Markdown 源码</label>
+      <textarea id="source" aria-describedby="status" spellcheck="true" wrap="soft" disabled></textarea>
+    </section>
+    <section class="preview-pane" aria-label="Skia 预览">
+      <span class="pane-label">Skia 实时预览</span>
+      <div id="viewport" tabindex="0" aria-label="滚动预览">
+        <canvas id="preview" role="img" aria-label="Markdown 的 Skia 图像">此浏览器不支持 Canvas。</canvas>
+        <div id="spacer" aria-hidden="true"></div>
+      </div>
+    </section>
+  </div>
+  <details class="outline">
+    <summary>文档大纲</summary>
+    <nav id="outline" aria-label="文档大纲"></nav>
+  </details>
+  <p id="status" role="status">正在载入 Skia 渲染器和字体…</p>
+</main>
+<script type="module" src="./main.mjs"></script>
+</html>

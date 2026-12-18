@@ -135,9 +135,11 @@ export async function mountEditor({ source, preview, markdown, allowHtml = true,
   const paint = () => {
     frame = 0;
     state = JSON.parse(editor.state());
-    snapshot = JSON.parse(editor.preview());
-    renderPreview(preview, snapshot, { imageUrl });
-    onUpdate?.({ state, outline: snapshot.outline });
+    if (preview) {
+      snapshot = JSON.parse(editor.preview());
+      renderPreview(preview, snapshot, { imageUrl });
+    }
+    onUpdate?.({ state, outline: snapshot?.outline ?? [] });
     return state;
   };
   const restore = () => {
@@ -176,9 +178,9 @@ export async function mountEditor({ source, preview, markdown, allowHtml = true,
     redo: () => transact(() => editor.redo()),
     getSource: () => editor.sourceText(),
     getState: () => JSON.parse(editor.state()),
-    getOutline: () => snapshot.outline,
+    getOutline: () => snapshot?.outline ?? [],
     getPreviewTarget(block, revision) {
-      if (revision !== state.revision || revision !== snapshot.revision || !snapshot.outline.some(x => x.block === block)) return null;
+      if (revision !== state.revision || revision !== snapshot?.revision || !snapshot.outline.some(x => x.block === block)) return null;
       // The renderer returns a DOM target. The caller owns actual scrolling.
       return preview.querySelector(`[data-block="${Number(block)}"]`);
     },

@@ -1,0 +1,18 @@
+[package]
+name = "jade-skia-web"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+jade-markdown = { path = "../../..", default-features = false, features = ["upstream-cache", "prebuilt-only"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+# The pinned prebuilt's FreeType/libpng use Emscripten longjmp, not Wasm EH.
+panic = "abort"

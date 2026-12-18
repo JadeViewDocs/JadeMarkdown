@@ -1,0 +1,4 @@
+#viewport { position:relative; overflow-y:auto; scrollbar-gutter:stable; height:clamp(320px,56vh,680px); background:white; }
+#preview { position:sticky; top:0; width:100%;height:100%; display:block; }
+#spacer { pointer-events:none; }
+@media (max-width:660px) { #viewport { height:34vh; min-height:220px } }
