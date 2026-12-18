@@ -233,6 +233,29 @@ fn synchronized_scroll(root: &mut App, el: &ActiveEventLoop) {
         wheel(root, el, Target::Rich, table_row(root).start - 10.);
     }
     assert_eq!(root.editor.selection(), initial);
+
+    // Mode switches restore the committed document location rather than
+    // jumping back to the previous editing caret, which is still at the top.
+    for mode in [Mode::Source, Mode::Visual, Mode::ReadOnly, Mode::Split] {
+        #[cfg(feature = "editor-toolbar")]
+        root.button(match mode {
+            Mode::Source => Button::ViewSource,
+            Mode::Visual => Button::ViewVisual,
+            Mode::ReadOnly => Button::ViewReadOnly,
+            Mode::Split => Button::ViewSplit,
+        });
+        #[cfg(not(feature = "editor-toolbar"))]
+        root.switch(mode);
+        settle(root);
+        assert_eq!(root.mode, mode);
+        if mode.has_source() {
+            assert!((root.source_scroll + 12. - source_line(root, row).top).abs() < 25.);
+        }
+        if mode.has_rich() {
+            assert!((root.rich_scroll + 12. - table_row(root).start).abs() < 25.);
+        }
+    }
+    assert_eq!(root.editor.selection(), initial);
     point(root, el, after.area.left, after.area.top + 100.);
     mouse(root, el, ElementState::Pressed);
     point(root, el, v.area.left, v.area.top + 100.);

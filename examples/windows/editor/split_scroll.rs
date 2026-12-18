@@ -205,19 +205,27 @@ impl App {
         }
     }
 
-    pub(super) fn prepare_scroll_reflow(&mut self) {
-        if self.mode != Mode::Split || matches!(self.scroll_sync, Some(ScrollSync::Reflow { .. })) {
-            return;
+    pub(super) fn committed_scroll_waypoint(&self) -> Option<Waypoint> {
+        if let Some(ScrollSync::Reflow { revision, point }) = self.scroll_sync {
+            if revision == self.editor.revision() {
+                return Some(point);
+            }
         }
-        let Some(shown) = self
+        let shown = self
             .displayed
-            .filter(|shown| shown.revision == self.editor.revision())
-        else {
-            return;
+            .filter(|shown| shown.revision == self.editor.revision())?;
+        let pane = if self.mode == Mode::Split {
+            self.last_scroll_leader
+        } else {
+            self.active
         };
-        if let Some(point) = self.scroll_waypoint(shown.projection, self.last_scroll_leader) {
+        self.scroll_waypoint(shown.projection, pane)
+    }
+
+    pub(super) fn prepare_scroll_reflow(&mut self) {
+        if let Some(point) = self.committed_scroll_waypoint() {
             self.scroll_sync = Some(ScrollSync::Reflow {
-                revision: shown.revision,
+                revision: self.editor.revision(),
                 point,
             });
         }
@@ -302,7 +310,9 @@ impl App {
                 if let Some(y) = rich {
                     self.assign_scroll(Target::Rich, y);
                 }
-                if source.is_some() && rich.is_some() {
+                if (!self.mode.has_source() || source.is_some())
+                    && (!self.mode.has_rich() || rich.is_some())
+                {
                     self.scroll_sync = None;
                 }
             }

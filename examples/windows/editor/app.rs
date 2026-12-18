@@ -315,7 +315,13 @@ impl App {
         self.clear_caret();
         self.toolbar_focus = None;
         let previous = self.mode;
-        let jump = self.blocked.take();
+        let blocked = self.blocked.take();
+        let jump = if mode.has_source() { blocked } else { None };
+        let viewport_anchor = if jump.is_none() {
+            self.committed_scroll_waypoint()
+        } else {
+            None
+        };
         self.mode = mode;
         if mode.has_source() {
             let anchor = self.mode_anchor.take();
@@ -365,7 +371,8 @@ impl App {
         if let Some(w) = &self.window {
             w.set_ime_allowed(self.editable());
         }
-        self.reveal = self.editable().then_some(self.editor.selection().focus);
+        self.reveal =
+            (viewport_anchor.is_none() && self.editable()).then_some(self.editor.selection().focus);
         if !(previous.rich_read_only() && mode.rich_read_only()) {
             self.preview_selection = None;
         }
@@ -375,8 +382,11 @@ impl App {
         self.divider_drag = None;
         self.scroll_drag = None;
         self.scroll_to_end = None;
-        self.scroll_sync = None;
-        if mode == Mode::Split {
+        self.scroll_sync = viewport_anchor.map(|point| split_scroll::ScrollSync::Reflow {
+            revision: self.editor.revision(),
+            point,
+        });
+        if mode == Mode::Split && self.scroll_sync.is_none() {
             self.request_scroll_sync(if previous.has_source() {
                 Target::Source
             } else {
