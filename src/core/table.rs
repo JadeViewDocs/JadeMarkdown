@@ -10,6 +10,20 @@ use std::{
 pub(crate) struct Table {
     pub align: Vec<Alignment>,
     pub rows: Vec<Vec<Arc<TableCell>>>,
+    #[cfg(feature = "editor")]
+    pub(crate) source_rows: Option<Vec<TableSourceRow>>,
+}
+
+#[cfg(feature = "editor")]
+pub(crate) struct TableSourceRow {
+    pub(crate) raw: Range<usize>,
+    pub(crate) cells: Vec<Option<TableSourceCell>>,
+}
+
+#[cfg(feature = "editor")]
+pub(crate) struct TableSourceCell {
+    pub(crate) raw: Range<usize>,
+    pub(crate) plain: bool,
 }
 
 pub(crate) struct TableCell {
@@ -103,20 +117,58 @@ pub(crate) fn parse<'a>(
     source: &'a str,
     events: &mut impl Iterator<Item = (Event<'a>, Range<usize>)>,
     cells: &mut CellSources<'a>,
+    track_origins: bool,
 ) -> Table {
     let mut rows = Vec::new();
     let mut row = Vec::new();
+    #[cfg(not(feature = "editor"))]
+    let _ = track_origins;
+    #[cfg(feature = "editor")]
+    let mut source_rows = (track_origins && align.len() <= 256).then(Vec::new);
+    #[cfg(feature = "editor")]
+    let (mut source_row, mut in_cell) = (None::<TableSourceRow>, false);
     for (event, range) in events {
         match event {
-            Event::Start(Tag::TableCell) => {
-                row.push(cells.cell(source[range].trim(), rows.is_empty()))
+            #[cfg(feature = "editor")]
+            Event::Start(Tag::TableHead | Tag::TableRow) if source_rows.is_some() => {
+                source_row = Some(TableSourceRow { raw: range, cells: Vec::new() });
             }
-            Event::End(TagEnd::TableHead | TagEnd::TableRow) => rows.push(std::mem::take(&mut row)),
+            Event::Start(Tag::TableCell) => {
+                row.push(cells.cell(source[range.clone()].trim(), rows.is_empty()));
+                #[cfg(feature = "editor")]
+                if let Some(row) = &mut source_row {
+                    // GFM synthesizes missing cells at the row's end. They
+                    // have no source-owned slot to edit, unlike explicit `||`.
+                    row.cells.push((range.start < row.raw.end && range.end <= row.raw.end)
+                        .then_some(TableSourceCell { raw: range, plain: true }));
+                    in_cell = true;
+                }
+            }
+            #[cfg(feature = "editor")]
+            Event::End(TagEnd::TableCell) => in_cell = false,
+            Event::End(TagEnd::TableHead | TagEnd::TableRow) => {
+                rows.push(std::mem::take(&mut row));
+                #[cfg(feature = "editor")]
+                if let (Some(all), Some(row)) = (&mut source_rows, source_row.take()) {
+                    all.push(row);
+                }
+            }
             Event::End(TagEnd::Table) => break,
+            #[cfg(feature = "editor")]
+            event if in_cell && !matches!(event, Event::Text(_)) => {
+                if let Some(Some(cell)) = source_row.as_mut().and_then(|row| row.cells.last_mut()) {
+                    cell.plain = false;
+                }
+            }
             _ => {}
         }
     }
-    Table { align, rows }
+    Table {
+        align,
+        rows,
+        #[cfg(feature = "editor")]
+        source_rows,
+    }
 }
 
 #[cfg(test)]

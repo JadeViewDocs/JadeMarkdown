@@ -1,7 +1,10 @@
 //! Shared Markdown commands. A successful command is one byte-preserving undo transaction.
-use super::{EditError, Editor, Format, Selection, VisualDocument, snap_grapheme};
+use super::{EditCause, EditError, Editor, Format, Selection, VisualDocument, snap_grapheme};
 use pulldown_cmark::{Event, Parser, Tag};
 use std::ops::Range;
+
+#[path = "source_emphasis_guard.rs"]
+mod source_emphasis_guard;
 
 const MAX_SELECTION_BYTES: usize = 256 * 1024;
 const MAX_SELECTION_BREAKS: usize = 1024;
@@ -25,6 +28,7 @@ pub struct VisualTyping {
     pub(super) block: Option<MarkdownCommand>,
     pub(super) bold: bool,
     pub(super) italic: bool,
+    pub(super) suppress_bold: bool,
 }
 
 impl VisualTyping {
@@ -116,8 +120,9 @@ impl Editor {
             return Err(EditError::ReadOnly);
         }
         match prepare(self, surface, command)? {
-            Prepared::Patch(patch) => patch.apply(self),
+            Prepared::Patch(patch) => self.with_edit_cause(EditCause::Format, |editor| patch.apply(editor)),
             Prepared::Typing(typing) => {
+                self.end_typing_group();
                 self.visual_typing = typing;
                 Ok(false)
             }
@@ -154,6 +159,11 @@ fn prepare(
     };
     if let FormatSurface::Visual(projection) = surface {
         if range.is_empty() {
+            if command == MarkdownCommand::Bold && projection.can_suppress_bold(editor) {
+                let mut typing = editor.visual_typing();
+                typing.suppress_bold = !typing.suppress_bold;
+                return Ok(Prepared::Typing(typing));
+            }
             let arm = match command {
                 MarkdownCommand::Bold | MarkdownCommand::Italic => {
                     projection.can_arm_emphasis(editor)
@@ -281,6 +291,7 @@ fn source_emphasis(editor: &Editor, kind: Format) -> Result<CommandPatch, EditEr
     if portions.is_empty() {
         return Err(EditError::Unsupported);
     }
+    source_emphasis_guard::check(text, editor.editable_start(), &portions, kind)?;
     let remove = portions.iter().all(|(_, owned)| owned.is_some());
     let mut replacement = String::new();
     let mut affected_start = None;

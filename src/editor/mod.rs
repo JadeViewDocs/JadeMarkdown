@@ -1,44 +1,52 @@
 //! Optional Markdown authoring. Original UTF-8 remains the only saved document.
 mod clipboard;
+mod command_state;
 mod commands;
 pub mod context_menu;
 mod events;
+mod execute_command;
 mod find;
+mod history;
 mod offsets;
 mod presentation;
 mod projection;
 mod scroll;
 mod scrollbar;
 mod source;
+mod task;
+mod targets;
 #[cfg(feature = "editor-toolbar")]
 pub mod toolbar;
 mod views;
 
 pub use clipboard::{ClipboardSurface, PreparedCut};
+pub use command_state::{CommandContext, CommandPane, CommandState, DocumentToken, EditFlags, EditorInteractionToken};
 pub use commands::{FormatSurface, MarkdownCommand, VisualTyping};
-pub use events::{EditorEdit, EditorEditKind, EditorEvent, EditorObserver, EditorState};
+pub use events::{EditCause, EditorChangeEvent, EditorChangeObserver, EditorEdit, EditorEditKind, EditorEvent, EditorObserver, EditorState};
+pub use execute_command::{EditorCommand, EditorCommandError, EditorCommandOutcome};
 pub use find::{
     MAX_SOURCE_FIND_MATCHES, MAX_SOURCE_FIND_QUERY_BYTES, SourceFindCase, SourceFindError,
-    SourceFindResults,
+    SourceFindResults, SourceFindSnapshot,
 };
 pub use offsets::{
     byte_to_utf16, normalized_diff, normalized_source, source_to_view, utf16_to_byte,
-    view_to_source,
+    view_to_source, word_edge,
 };
-pub use presentation::EditorPresentation;
-pub use projection::{Format, VisualDocument, VisualInput, VisualPosition};
+pub use presentation::{EditorPreeditStyle, EditorPresentation};
+pub use projection::{VisualHtmlKind, VisualHtmlObject, MAX_VISUAL_HTML_BYTES};
+pub use projection::{VisualObject, VisualObjectEdit, VisualObjectKind};
+pub use projection::{Format, VisualDocument, VisualInput, VisualPosition, VisualSourceTarget, VisualSourceTargetKind, VisualTableEdit};
 pub use scroll::{ScrollAnchor, ScrollSpan, synchronized_edge};
 pub use scrollbar::{EditorScrollbar, EditorScrollbarStyle};
 pub use source::SourceDocument;
+pub use targets::{CaretAffinity, EditorHeadingAnchor, EditorOutline, SourceOffset, VisualHit, VisualHitOutcome};
 pub use views::{
-    EditorLanguage, EditorView, EditorViewEvent, EditorViewFocus, EditorViewObserver,
+    EditorLanguage, EditorView, EditorViewCommit, EditorViewCommitObserver, EditorViewEvent, EditorViewFocus, EditorViewObserver, EditorViewSnapshot,
     EditorViewState, EditorViewUpdates,
 };
 
-use std::{fmt, ops::Range, sync::Arc};
-
-const MAX_HISTORY_BYTES: usize = 4 * 1024 * 1024;
-const MAX_HISTORY_ENTRIES: usize = 512;
+use history::{History, HistoryEntry};
+use std::{fmt, ops::Range, sync::Arc, time::Duration};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Selection {
@@ -63,6 +71,8 @@ pub enum EditError {
     Stale,
     InvalidBoundary,
     ReadOnly,
+    /// The original and replacement bytes exceed the per-edit undo budget.
+    HistoryBudgetExceeded,
     Unsupported,
 }
 
@@ -72,27 +82,12 @@ impl fmt::Display for EditError {
             Self::Stale => "The source has changed since this edit was prepared.",
             Self::InvalidBoundary => "The edit splits a UTF-8 character, CRLF, or byte-order mark.",
             Self::ReadOnly => "The editor is read-only.",
+            Self::HistoryBudgetExceeded => "This edit is too large to undo. No text was changed.",
             Self::Unsupported => "Edit this Markdown construct in the Source / Preview view.",
         })
     }
 }
 impl std::error::Error for EditError {}
-
-struct History {
-    start: usize,
-    before: String,
-    after: String,
-    previous: Selection,
-    selection: Selection,
-    before_version: u64,
-    after_version: u64,
-}
-
-impl History {
-    fn bytes(&self) -> usize {
-        self.before.len().saturating_add(self.after.len())
-    }
-}
 
 /// A document and its source-based history. Does not own files, widgets, or rendering.
 pub struct Editor {
@@ -104,11 +99,13 @@ pub struct Editor {
     selection: Selection,
     read_only: bool,
     edit_lock_generation: u64,
+    selection_epoch: u64,
     visual_typing: VisualTyping,
-    undo: Vec<History>,
-    redo: Vec<History>,
-    history_bytes: usize,
+    history: History,
     observer: Option<EditorObserver>,
+    change_observer: Option<EditorChangeObserver>,
+    change_sequence: u64,
+    edit_cause: Option<EditCause>,
 }
 
 impl Editor {
@@ -123,11 +120,13 @@ impl Editor {
             selection: Selection::caret(start),
             read_only: false,
             edit_lock_generation: 0,
+            selection_epoch: 0,
             visual_typing: VisualTyping::default(),
-            undo: Vec::new(),
-            redo: Vec::new(),
-            history_bytes: 0,
+            history: History::default(),
             observer: None,
+            change_observer: None,
+            change_sequence: 0,
+            edit_cause: None,
         }
     }
 
@@ -160,6 +159,7 @@ impl Editor {
     pub fn set_read_only(&mut self, read_only: bool) {
         if self.read_only != read_only {
             self.edit_lock_generation = self.edit_lock_generation.wrapping_add(1);
+            self.end_typing_group();
         }
         self.read_only = read_only;
         if read_only {
@@ -177,12 +177,18 @@ impl Editor {
         self.visual_typing = VisualTyping::default();
     }
 
+    /// End the current keyboard typing group without changing the document.
+    /// Hosts should call this when the editor loses focus or changes surface.
+    pub fn end_typing_group(&mut self) {
+        self.history.end_typing();
+    }
+
     /// History is retained when read-only, but cannot be executed until unlocked.
     pub fn can_undo(&self) -> bool {
-        !self.read_only && !self.undo.is_empty()
+        !self.read_only && self.history.has_entry(false)
     }
     pub fn can_redo(&self) -> bool {
-        !self.read_only && !self.redo.is_empty()
+        !self.read_only && self.history.has_entry(true)
     }
     /// Current API-visible state; the host can read it before subscribing.
     pub fn state(&self) -> EditorState {
@@ -219,34 +225,66 @@ impl Editor {
         self.observer = observer;
     }
 
-    fn observed_state(&self) -> Option<EditorState> {
-        self.observer.as_ref().map(|_| self.state())
+    /// Subscribe independently of the compatibility event observer. A new
+    /// subscription does not emit an event for the initial document state.
+    pub fn set_change_observer(&mut self, observer: Option<EditorChangeObserver>) {
+        self.change_observer = observer;
     }
 
-    fn notify(&mut self, before: Option<EditorState>, edit: Option<EditorEdit>) {
+    /// Explicitly label a synchronous edit operation that delegates to a
+    /// lower-level planner. This never groups edits or creates an event by
+    /// itself. A rejected/no-op command does not emit a source event.
+    pub fn with_edit_cause<R>(&mut self, cause: EditCause, apply: impl FnOnce(&mut Self) -> R) -> R {
+        let previous = self.edit_cause.replace(cause);
+        // A client callback may panic; do not attach this obsolete cause to
+        // a later unrelated edit if the client catches that panic.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| apply(self)));
+        self.edit_cause = previous;
+        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+
+    fn observed_state(&self) -> Option<EditorState> {
+        (self.observer.is_some() || self.change_observer.is_some()).then(|| self.state())
+    }
+
+    fn notify(
+        &mut self,
+        before: Option<EditorState>,
+        edit: Option<EditorEdit>,
+        default_cause: EditCause,
+    ) {
         if let Some(before) = before {
             let after = self.state();
             if before != after || edit.is_some() {
+                let event = EditorEvent { before, after, edit };
                 if let Some(observer) = &mut self.observer {
-                    observer(
-                        &EditorEvent {
-                            before,
-                            after,
-                            edit,
-                        },
-                        &self.source,
-                    );
+                    observer(&event, &self.source);
+                }
+                if self.change_observer.is_some() {
+                    let cause = event.edit.as_ref().map(|edit| match edit.kind {
+                        EditorEditKind::Undo => EditCause::Undo,
+                        EditorEditKind::Redo => EditCause::Redo,
+                        EditorEditKind::Replace => self.edit_cause.unwrap_or(default_cause),
+                    });
+                    self.change_sequence = self.change_sequence.wrapping_add(1);
+                    let change = EditorChangeEvent {
+                        document: self.document_token(),
+                        sequence: self.change_sequence,
+                        cause,
+                        event,
+                    };
+                    self.change_observer.as_mut().unwrap()(&change, &self.source);
                 }
             }
         }
     }
-
     /// Mark the current source as persisted. Call only after saving succeeds.
     /// Asynchronous writers should use [Self::mark_saved_at].
     pub fn mark_saved(&mut self) {
         let before = self.observed_state();
         self.saved_version = self.version;
-        self.notify(before, None);
+        self.end_typing_group();
+        self.notify(before, None, EditCause::Unspecified);
     }
 
     /// Mark a persisted snapshot as saved only if the source is still at that
@@ -264,21 +302,54 @@ impl Editor {
             return Err(EditError::InvalidBoundary);
         }
         let before = self.observed_state();
+        self.end_typing_group();
         if self.selection != selection {
             self.clear_visual_typing();
         }
+        if self.selection != selection {
+            self.selection_epoch = self.selection_epoch.wrapping_add(1);
+        }
         self.selection = selection;
-        self.notify(before, None);
+        self.notify(before, None, EditCause::Unspecified);
         Ok(())
     }
 
-    /// Apply a replacement to exactly the expected revision; omitted text is never normalized.
+    /// Apply a standalone replacement to exactly the expected revision.
+    /// Omitted text is never normalized. An edit whose original and replacement
+    /// together exceed 4 MiB is rejected before changing source, selection or history.
     pub fn replace(
         &mut self,
         expected: u64,
         range: Range<usize>,
         text: &str,
         selection: Selection,
+    ) -> Result<bool, EditError> {
+        self.replace_inner(expected, range, text, selection, None, EditCause::Unspecified)
+    }
+
+    pub(super) fn replace_typed(
+        &mut self,
+        expected: u64,
+        range: Range<usize>,
+        text: &str,
+        selection: Selection,
+        now: Duration,
+    ) -> Result<bool, EditError> {
+        let can_group = selection.anchor == selection.focus
+            && selection.focus > range.start
+            && selection.focus - range.start <= text.len()
+            && !text.chars().any(char::is_control);
+        self.replace_inner(expected, range, text, selection, can_group.then_some(now), EditCause::Typing)
+    }
+
+    fn replace_inner(
+        &mut self,
+        expected: u64,
+        range: Range<usize>,
+        text: &str,
+        selection: Selection,
+        typed_at: Option<Duration>,
+        default_cause: EditCause,
     ) -> Result<bool, EditError> {
         if self.read_only {
             return Err(EditError::ReadOnly);
@@ -296,6 +367,7 @@ impl Editor {
             self.set_selection(selection)?;
             return Ok(false);
         }
+        history::check_budget(range.len(), text.len())?;
         let observed = self.observed_state();
         let before = self.source[range.clone()].to_owned();
         self.source.replace_range(range.clone(), text);
@@ -305,11 +377,7 @@ impl Editor {
             return Err(EditError::InvalidBoundary);
         }
         let after_version = self.revision.wrapping_add(1);
-        self.history_bytes = self
-            .history_bytes
-            .saturating_sub(self.redo.iter().map(History::bytes).sum::<usize>());
-        self.redo.clear();
-        let entry = History {
+        let entry = HistoryEntry {
             start: range.start,
             before,
             after: text.to_owned(),
@@ -321,12 +389,11 @@ impl Editor {
         self.clear_visual_typing();
         self.revision = after_version;
         self.version = after_version;
-        self.selection = selection;
-        self.history_bytes = self.history_bytes.saturating_add(entry.bytes());
-        self.undo.push(entry);
-        while self.undo.len() > MAX_HISTORY_ENTRIES || self.history_bytes > MAX_HISTORY_BYTES {
-            self.history_bytes -= self.undo.remove(0).bytes();
+        if self.selection != selection {
+            self.selection_epoch = self.selection_epoch.wrapping_add(1);
         }
+        self.selection = selection;
+        self.history.record(entry, typed_at);
         self.notify(
             observed,
             observed.map(|_| EditorEdit {
@@ -334,6 +401,7 @@ impl Editor {
                 after_range: range.start..range.start + text.len(),
                 before_range: range,
             }),
+            default_cause,
         );
         Ok(true)
     }
@@ -350,12 +418,7 @@ impl Editor {
             return false;
         }
         let observed = self.observed_state();
-        let entry = if redo {
-            self.redo.pop()
-        } else {
-            self.undo.pop()
-        };
-        let Some(entry) = entry else { return false };
+        let Some(entry) = self.history.pop(redo) else { return false };
         let (before, after, selection, version) = if redo {
             (
                 &entry.before,
@@ -376,6 +439,9 @@ impl Editor {
         self.clear_visual_typing();
         self.revision = self.revision.wrapping_add(1);
         self.version = version;
+        if self.selection != selection {
+            self.selection_epoch = self.selection_epoch.wrapping_add(1);
+        }
         self.selection = selection;
         let edit = observed.map(|_| EditorEdit {
             kind: if redo {
@@ -386,12 +452,8 @@ impl Editor {
             before_range: entry.start..entry.start + before.len(),
             after_range: entry.start..entry.start + after.len(),
         });
-        if redo {
-            self.undo.push(entry);
-        } else {
-            self.redo.push(entry);
-        }
-        self.notify(observed, edit);
+        self.history.restore(entry, redo);
+        self.notify(observed, edit, EditCause::Unspecified);
         true
     }
 

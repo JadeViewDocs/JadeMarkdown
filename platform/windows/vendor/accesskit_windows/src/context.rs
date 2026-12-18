@@ -33,7 +33,7 @@ impl<H: ActionHandler + Send> ActionHandlerNoMut for ActionHandlerWrapper<H> {
 pub(crate) struct Context {
     pub(crate) hwnd: WindowHandle,
     pub(crate) tree: RwLock<Tree>,
-    pub(crate) logical: RwLock<Option<Arc<LogicalProjection>>>,
+    pub(crate) logical: RwLock<Vec<Arc<LogicalProjection>>>,
     pub(crate) action_handler: Arc<dyn ActionHandlerNoMut + Send + Sync>,
     pub(crate) is_placeholder: AtomicBool,
     platform_nodes: Mutex<HashMap<FullNodeId, ComObject<PlatformNode>>>,
@@ -60,7 +60,7 @@ impl Context {
         Arc::new(Self {
             hwnd,
             tree: RwLock::new(tree),
-            logical: RwLock::new(None),
+            logical: RwLock::new(Vec::new()),
             action_handler,
             is_placeholder: AtomicBool::new(is_placeholder),
             platform_nodes: Mutex::new(HashMap::new()),

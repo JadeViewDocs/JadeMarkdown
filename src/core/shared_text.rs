@@ -15,6 +15,8 @@ pub(crate) struct BlockSource {
     pub align: Alignment,
     text: Arc<str>,
     pub(crate) code_final_lf: bool,
+    #[cfg(feature = "editor")]
+    pub(crate) inline_sources: Box<[super::model::InlineSource]>,
     styles: Box<[StyleRun]>,
 }
 
@@ -36,6 +38,8 @@ impl From<Block> for SharedBlock {
             quotes,
             marker,
             align,
+            #[cfg(feature = "editor")]
+            inline_sources,
         } = block;
         // The structural final newline does not create an extra painted line, but
         // must still be present when a host copies the input code.
@@ -76,6 +80,8 @@ impl From<Block> for SharedBlock {
             align,
             text,
             code_final_lf,
+            #[cfg(feature = "editor")]
+            inline_sources: inline_sources.into_boxed_slice(),
             styles: styles.into_boxed_slice(),
         }))
     }

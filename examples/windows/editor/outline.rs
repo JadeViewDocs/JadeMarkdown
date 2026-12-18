@@ -85,15 +85,21 @@ impl App {
         let Some(snapshot) = self.outline.as_ref().filter(|snapshot| snapshot.key == key) else {
             return false;
         };
-        let document = snapshot.projection.reader();
-        let source = self.outline_source(document, id);
+        let Ok(outline) = snapshot.projection.editor_outline(&self.editor) else {
+            return false;
+        };
+        let Ok(anchor) = outline.anchor(&self.editor, id) else {
+            return false;
+        };
+        let source = anchor.source_range.map(|range| range.start.get());
         if self.mode == Mode::Source && source.is_none() {
             return false;
         }
-        let Some(rich) = document.heading_anchor(id) else {
-            return false;
-        };
-        self.outline_jump = Some(HeadingJump { key, source, rich });
+        self.outline_jump = Some(HeadingJump {
+            key,
+            source,
+            rich: anchor.rendered,
+        });
         self.reveal = None;
         self.scroll_to_end = None;
         self.scroll_sync = None;

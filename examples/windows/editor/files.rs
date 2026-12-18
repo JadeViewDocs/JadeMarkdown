@@ -3,13 +3,20 @@ use jade_markdown::editor::Editor;
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
+    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
     path::{Path, PathBuf},
     ptr::{null, null_mut},
     sync::atomic::{AtomicUsize, Ordering},
 };
 use windows_sys::Win32::Security::Cryptography::{
-    BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash, BCryptHashData, BCRYPT_HASH_HANDLE,
-    BCRYPT_SHA256_ALG_HANDLE,
+    BCRYPT_HASH_HANDLE, BCRYPT_SHA256_ALG_HANDLE, BCryptCreateHash, BCryptDestroyHash,
+    BCryptFinishHash, BCryptHashData,
+};
+
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FileIdInfo, GetFileInformationByHandleEx, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    ReplaceFileW,
 };
 
 pub(super) enum UnsavedChoice {
@@ -56,9 +63,126 @@ pub fn save_dialog(owner: Option<&winit::window::Window>, path: Option<&Path>) -
 /// Snapshot of the actual opened or saved bytes, including BOM and line endings.
 /// A timestamp or length alone misses same-size rewrites.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct FileVersion {
+struct FileVersion {
     len: u64,
     sha256: [u8; 32],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileIdentity {
+    volume: u64,
+    id: [u8; 16],
+}
+
+impl FileIdentity {
+    fn of(file: &File) -> io::Result<Self> {
+        let mut info = FILE_ID_INFO::default();
+        // Query the same handle used to read or publish these bytes.
+        if unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileIdInfo,
+                (&mut info as *mut FILE_ID_INFO).cast(),
+                std::mem::size_of::<FILE_ID_INFO>() as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            volume: info.VolumeSerialNumber,
+            id: info.FileId.Identifier,
+        })
+    }
+
+    fn at(path: &Path) -> io::Result<Option<Self>> {
+        match OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .open(path)
+        {
+            Ok(file) => Self::of(&file).map(Some),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FileSnapshot {
+    version: FileVersion,
+    identity: FileIdentity,
+}
+
+impl FileSnapshot {
+    pub(super) fn read(path: &Path) -> io::Result<(Vec<u8>, Self)> {
+        let mut file = File::open(path)?;
+        let identity = FileIdentity::of(&file)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let version = FileVersion::from_bytes(&bytes)?;
+        Ok((bytes, Self { version, identity }))
+    }
+
+    fn matches_path(self, current: &Path, destination: &Path) -> io::Result<bool> {
+        if current == destination {
+            return Ok(true);
+        }
+        let same = match FileIdentity::at(destination)? {
+            Some(destination) => {
+                // An alias can name either the opened identity (hardlink) or
+                // a new identity since published at the original path.
+                destination == self.identity || FileIdentity::at(current)? == Some(destination)
+            }
+            None => {
+                current.file_name() == destination.file_name()
+                    && directory(current)
+                        .is_ok_and(|dir| Some(dir.as_path()) == destination.parent())
+            }
+        };
+        Ok(same)
+    }
+
+    fn open_destination(path: &Path) -> io::Result<Option<File>> {
+        let file = match OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other(
+                "不能直接覆盖链接或特殊文件，请另存为其他文件。",
+            ));
+        }
+        Ok(Some(file))
+    }
+
+    fn observe(path: &Path) -> io::Result<Option<Self>> {
+        Self::open_destination(path)?
+            .map(|file| {
+                Ok(Self {
+                    identity: FileIdentity::of(&file)?,
+                    version: FileVersion::from_reader(file)?,
+                })
+            })
+            .transpose()
+    }
+
+    fn verify(self, path: &Path) -> io::Result<()> {
+        let file = Self::open_destination(path)?.ok_or_else(save_conflict)?;
+        if FileIdentity::of(&file)? != self.identity
+            || file.metadata()?.len() != self.version.len
+            || FileVersion::from_reader(file.take(self.version.len.saturating_add(1)))?
+                != self.version
+        {
+            return Err(save_conflict());
+        }
+        Ok(())
+    }
 }
 
 struct Hash(BCRYPT_HASH_HANDLE);
@@ -120,89 +244,135 @@ impl FileVersion {
         })?;
         Ok(Self { len, sha256 })
     }
+}
 
-    fn verify(self, path: &Path) -> io::Result<()> {
-        let conflict =
-            || io::Error::other("文件已在其他地方修改或删除。未覆盖，请另存为其他文件。");
-        let classify = |e: io::Error| {
-            if e.kind() == io::ErrorKind::NotFound {
-                conflict()
-            } else {
-                e
-            }
+fn save_conflict() -> io::Error {
+    io::Error::other("文件已在其他地方修改或删除。未覆盖，请另存为其他文件。")
+}
+
+fn directory(path: &Path) -> io::Result<PathBuf> {
+    fs::canonicalize(
+        path.parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new(".")),
+    )
+}
+
+fn wide_path(path: &Path) -> Vec<u16> {
+    path.as_os_str().encode_wide().chain(Some(0)).collect()
+}
+
+fn move_new(from: &Path, to: &Path) -> io::Result<()> {
+    let (from, to) = (wide_path(from), wide_path(to));
+    // No REPLACE_EXISTING: a new file that appeared after the picker is protected.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+struct SaveTarget {
+    path: PathBuf,
+    expected: Option<FileSnapshot>,
+}
+
+impl SaveTarget {
+    fn prepare(path: &Path, current: Option<(&Path, FileSnapshot)>) -> io::Result<Self> {
+        let name = path
+            .file_name()
+            .filter(|name| !name.encode_wide().any(|unit| matches!(unit, 0 | 58)))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "无效的保存文件名"))?;
+        // Resolve directory aliases once without following a final file link.
+        let path = directory(path)?.join(name);
+        let expected = match current {
+            Some((current, snapshot)) if snapshot.matches_path(current, &path)? => Some(snapshot),
+            _ => FileSnapshot::observe(&path)?,
         };
-        // Reading follows symlinks, while the final rename would replace the
-        // link itself. Do not silently change where a link points or goes.
-        if !fs::symlink_metadata(path).map_err(classify)?.is_file() {
-            return Err(io::Error::other(
-                "不能直接覆盖链接或特殊文件，请另存为其他文件。",
-            ));
-        }
-        let file = File::open(path).map_err(classify)?;
-        if file.metadata()?.len() != self.len
-            || Self::from_reader(file.take(self.len.saturating_add(1)))? != self
+        Ok(Self { path, expected })
+    }
+
+    fn publish(&self, pending: &Path, backup: &Path) -> io::Result<()> {
+        let Some(expected) = self.expected else {
+            return move_new(pending, &self.path);
+        };
+        // Late identity + content check narrows but does not eliminate the
+        // window before ReplaceFile: Win32 has no compare-and-replace by ID.
+        expected.verify(&self.path)?;
+        let (to, new, old) = (wide_path(&self.path), wide_path(pending), wide_path(backup));
+        // Do not ignore merge/ACL errors. The backup also protects the old
+        // bytes from ReplaceFile's documented partial-failure cases.
+        if unsafe { ReplaceFileW(to.as_ptr(), new.as_ptr(), old.as_ptr(), 0, null(), null()) } == 0
         {
-            return Err(conflict());
+            let error = io::Error::last_os_error();
+            if backup.exists() && move_new(backup, &self.path).is_err() {
+                return Err(io::Error::other(format!(
+                    "保存失败：{error}。原文件恢复副本：{}",
+                    backup.display(),
+                )));
+            }
+            return Err(error);
         }
+        let _ = fs::remove_file(backup);
         Ok(())
+    }
+
+    fn write_editor(self, editor: &mut Editor) -> io::Result<FileSnapshot> {
+        let saved = self.write(editor.source())?;
+        editor.mark_saved();
+        Ok(saved)
+    }
+
+    fn write(self, text: &str) -> io::Result<FileSnapshot> {
+        let version = FileVersion::from_bytes(text.as_bytes())?;
+        let parent = self.path.parent().expect("prepared save path");
+        static SEQUENCE: AtomicUsize = AtomicUsize::new(1);
+        let scratch = (0..8)
+            .find_map(|_| {
+                let path = parent.join(format!(
+                    ".jademarkdown-{}-{}.tmp",
+                    std::process::id(),
+                    SEQUENCE.fetch_add(1, Ordering::Relaxed)
+                ));
+                match fs::create_dir(&path) {
+                    Ok(()) => Some(Ok(path)),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => None,
+                    Err(error) => Some(Err(error)),
+                }
+            })
+            .ok_or_else(|| io::Error::other("No unused adjacent save path."))??;
+        let pending = scratch.join("pending.md");
+        let backup = scratch.join("original.md");
+        let result = (|| {
+            let mut file = OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&pending)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            let identity = FileIdentity::of(&file)?;
+            drop(file);
+            self.publish(&pending, &backup)?;
+            Ok(FileSnapshot { version, identity })
+        })();
+        let _ = fs::remove_file(&pending);
+        // Non-recursive cleanup leaves any retained recovery copy in place.
+        let _ = fs::remove_dir(&scratch);
+        result
     }
 }
 
 #[cfg(test)]
 pub fn save(path: &Path, text: &str) -> io::Result<()> {
-    save_checked(path, text, None).map(|_| ())
+    SaveTarget::prepare(path, None)?.write(text).map(|_| ())
 }
 
 pub(super) fn save_document(
     editor: &mut Editor,
     path: &Path,
-    expected: Option<FileVersion>,
-) -> io::Result<FileVersion> {
-    let version = save_checked(path, editor.source(), expected)?;
-    editor.mark_saved();
-    Ok(version)
-}
-
-/// An ordinary save is pinned to the last observed file contents. Save As is
-/// selected through the Windows save dialog (with its own overwrite prompt).
-pub(super) fn save_checked(
-    path: &Path,
-    text: &str,
-    expected: Option<FileVersion>,
-) -> io::Result<FileVersion> {
-    let updated = FileVersion::from_bytes(text.as_bytes())?;
-    static SEQUENCE: AtomicUsize = AtomicUsize::new(1);
-    let directory = path.parent().unwrap_or_else(|| Path::new("."));
-    let (tmp, mut file) = (0..8)
-        .find_map(|_| {
-            let tmp = directory.join(format!(
-                ".jademarkdown-{}-{}.tmp",
-                std::process::id(),
-                SEQUENCE.fetch_add(1, Ordering::Relaxed)
-            ));
-            match OpenOptions::new().create_new(true).write(true).open(&tmp) {
-                Ok(file) => Some(Ok((tmp, file))),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
-                Err(e) => Some(Err(e)),
-            }
-        })
-        .ok_or_else(|| io::Error::other("No unused adjacent save path."))??;
-    let written = file
-        .write_all(text.as_bytes())
-        .and_then(|_| file.sync_all());
-    drop(file);
-    // Check after the pending save is flushed to narrow the interval between
-    // observing other changes and replacing the destination via rename.
-    let result = written.and_then(|()| {
-        if let Some(expected) = expected {
-            expected.verify(path)?;
-        }
-        fs::rename(&tmp, path)
-    });
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result.map(|()| updated)
+    current: Option<(&Path, FileSnapshot)>,
+) -> io::Result<FileSnapshot> {
+    SaveTarget::prepare(path, current)?.write_editor(editor)
 }
 
 #[cfg(test)]
@@ -268,14 +438,16 @@ mod tests {
     fn save_decision_continues_only_after_the_guarded_bytes_are_persisted() {
         let original = "\u{feff}# Title\r\n";
         let file = TestFile::new(original);
-        let version = FileVersion::from_bytes(original.as_bytes()).unwrap();
+        let snapshot = FileSnapshot::read(&file.0).unwrap().1;
         let mut editor = draft(original);
-        assert!(UnsavedChoice::Save.may_leave(|| save_document(
-            &mut editor,
-            &file.0,
-            Some(version)
-        )
-        .is_ok()));
+        assert!(
+            UnsavedChoice::Save.may_leave(|| save_document(
+                &mut editor,
+                &file.0,
+                Some((&file.0, snapshot))
+            )
+            .is_ok())
+        );
         assert!(!editor.is_dirty());
         assert_eq!(fs::read(&file.0).unwrap(), editor.source().as_bytes());
 
@@ -292,26 +464,30 @@ mod tests {
     fn conflict_or_io_error_blocks_leaving_and_preserves_the_buffer() {
         let original = "first\r\n";
         let file = TestFile::new(original);
-        let version = FileVersion::from_bytes(original.as_bytes()).unwrap();
+        let snapshot = FileSnapshot::read(&file.0).unwrap().1;
         let mut editor = draft(original);
         let selection = editor.selection();
         let revision = editor.revision();
         fs::write(&file.0, "other\r\n").unwrap();
-        assert!(!UnsavedChoice::Save.may_leave(|| save_document(
-            &mut editor,
-            &file.0,
-            Some(version)
-        )
-        .is_ok()));
+        assert!(
+            !UnsavedChoice::Save.may_leave(|| save_document(
+                &mut editor,
+                &file.0,
+                Some((&file.0, snapshot))
+            )
+            .is_ok())
+        );
         assert_eq!(fs::read(&file.0).unwrap(), b"other\r\n");
 
         let invalid_destination = file.0.join("cannot-write-through-a-file.md");
-        assert!(!UnsavedChoice::Save.may_leave(|| save_document(
-            &mut editor,
-            &invalid_destination,
-            None
-        )
-        .is_ok()));
+        assert!(
+            !UnsavedChoice::Save.may_leave(|| save_document(
+                &mut editor,
+                &invalid_destination,
+                None
+            )
+            .is_ok())
+        );
         assert!(editor.is_dirty());
         assert_eq!(editor.selection(), selection);
         assert_eq!(editor.revision(), revision);
@@ -322,9 +498,14 @@ mod tests {
     fn modified_file_is_not_overwritten_even_with_same_length() {
         let opened = "first\r\n";
         let file = TestFile::new(opened);
-        let version = FileVersion::from_bytes(opened.as_bytes()).unwrap();
+        let snapshot = FileSnapshot::read(&file.0).unwrap().1;
         fs::write(&file.0, "other\r\n").unwrap();
-        assert!(save_checked(&file.0, "my local edits", Some(version)).is_err());
+        assert!(
+            SaveTarget::prepare(&file.0, Some((&file.0, snapshot)))
+                .unwrap()
+                .write("my local edits")
+                .is_err()
+        );
         assert_eq!(fs::read(&file.0).unwrap(), b"other\r\n");
     }
 
@@ -332,13 +513,21 @@ mod tests {
     fn deleted_file_stays_deleted_and_edits_can_be_saved_to_a_copy() {
         let opened = "original";
         let file = TestFile::new(opened);
-        let version = FileVersion::from_bytes(opened.as_bytes()).unwrap();
+        let snapshot = FileSnapshot::read(&file.0).unwrap().1;
         fs::remove_file(&file.0).unwrap();
-        assert!(save_checked(&file.0, "my local edits", Some(version)).is_err());
+        assert!(
+            SaveTarget::prepare(&file.0, Some((&file.0, snapshot)))
+                .unwrap()
+                .write("my local edits")
+                .is_err()
+        );
         assert!(!file.0.exists());
 
         let copy = TestFile::new("");
-        save_checked(&copy.0, "my local edits", None).unwrap();
+        SaveTarget::prepare(&copy.0, None)
+            .unwrap()
+            .write("my local edits")
+            .unwrap();
         assert_eq!(fs::read(&copy.0).unwrap(), b"my local edits");
     }
 
@@ -346,12 +535,116 @@ mod tests {
     fn successful_save_is_byte_exact_and_returns_the_new_baseline() {
         let opened = "\u{feff}# Jade\r\n";
         let file = TestFile::new(opened);
-        let version = FileVersion::from_bytes(opened.as_bytes()).unwrap();
+        let snapshot = FileSnapshot::read(&file.0).unwrap().1;
         let edited = "\u{feff}# Jade 🍎\r\nbar  \n\t";
-        let updated = save_checked(&file.0, edited, Some(version)).unwrap();
-        assert_ne!(updated, version);
+        let updated = SaveTarget::prepare(&file.0, Some((&file.0, snapshot)))
+            .unwrap()
+            .write(edited)
+            .unwrap();
+        assert_ne!(updated.version, snapshot.version);
         assert_eq!(fs::read(&file.0).unwrap(), edited.as_bytes());
-        save_checked(&file.0, opened, Some(updated)).unwrap();
+        SaveTarget::prepare(&file.0, Some((&file.0, updated)))
+            .unwrap()
+            .write(opened)
+            .unwrap();
         assert_eq!(fs::read(&file.0).unwrap(), opened.as_bytes());
+    }
+    struct DestinationFixture(PathBuf);
+
+    impl DestinationFixture {
+        fn new() -> Self {
+            let reserved = TestFile::new("");
+            let path = reserved.0.with_extension("dir");
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn file(&self) -> PathBuf {
+            self.0.join("destination.md")
+        }
+
+        fn no_scratch(&self) {
+            assert!(
+                fs::read_dir(&self.0).unwrap().all(|entry| {
+                    !entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".jademarkdown-")
+                }),
+                "a routine conflict or success must remove the staging directory"
+            );
+        }
+    }
+
+    impl Drop for DestinationFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(self.file());
+            let _ = fs::remove_file(self.0.join("replacement.md"));
+            let _ = fs::remove_dir(&self.0);
+        }
+    }
+
+    #[test]
+    fn prepared_save_as_never_clobbers_a_new_or_changed_destination() {
+        let fixture = DestinationFixture::new();
+        let path = fixture.file();
+        let mut editor = draft("source\r\n");
+        let state = editor.state();
+
+        let missing = SaveTarget::prepare(&path, None).unwrap();
+        fs::write(&path, "external").unwrap();
+        assert!(missing.write_editor(&mut editor).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"external");
+
+        let chosen = SaveTarget::prepare(&path, None).unwrap();
+        fs::write(&path, "modified").unwrap(); // same byte length
+        assert!(chosen.write_editor(&mut editor).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"modified");
+
+        let chosen = SaveTarget::prepare(&path, None).unwrap();
+        let replacement = fixture.0.join("replacement.md");
+        fs::write(&replacement, "modified").unwrap(); // same bytes, different file ID
+        fs::rename(replacement, &path).unwrap();
+        assert!(chosen.write_editor(&mut editor).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"modified");
+
+        let chosen = SaveTarget::prepare(&path, None).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(chosen.write_editor(&mut editor).is_err());
+        assert!(!path.exists());
+        assert_eq!(editor.state(), state);
+        assert!(editor.can_undo());
+        fixture.no_scratch();
+    }
+
+    #[test]
+    fn replacement_preserves_ntfs_streams_and_sharing_failure_keeps_both_versions() {
+        let fixture = DestinationFixture::new();
+        let path = fixture.file();
+        let stream = fixture.0.join("destination.md:jade-test-stream");
+        fs::write(&path, b"original\r\n").unwrap();
+        fs::write(&stream, b"metadata").unwrap();
+        let chosen = SaveTarget::prepare(&path, None).unwrap();
+        let lock = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ) // allows verification, denies ReplaceFile's DELETE access
+            .open(&path)
+            .unwrap();
+        let mut editor = draft("source\r\n");
+        let state = editor.state();
+        assert!(chosen.write_editor(&mut editor).is_err());
+        assert_eq!(editor.state(), state);
+        assert_eq!(fs::read(&path).unwrap(), b"original\r\n");
+        assert_eq!(fs::read(&stream).unwrap(), b"metadata");
+        drop(lock);
+        fixture.no_scratch();
+
+        let updated = save_document(&mut editor, &path, None).unwrap();
+        assert_eq!(FileSnapshot::read(&path).unwrap().1, updated);
+        assert_eq!(fs::read(&path).unwrap(), editor.source().as_bytes());
+        assert_eq!(fs::read(&stream).unwrap(), b"metadata");
+        assert!(!editor.is_dirty());
+        fixture.no_scratch();
     }
 }

@@ -155,7 +155,16 @@ impl SubclassingAdapter {
         update_factory: impl FnOnce() -> TreeUpdate,
         source: Option<crate::LogicalProjection>,
     ) -> Option<QueuedEvents> {
-        self.0.state.borrow_mut().adapter.update_if_active_with_source(update_factory, source)
+        self.update_if_active_with_sources(update_factory, source.into_iter().collect())
+    }
+
+    /// Publish independent full-text projections with their measured panes.
+    pub fn update_if_active_with_sources(
+        &mut self,
+        update_factory: impl FnOnce() -> TreeUpdate,
+        sources: Vec<crate::LogicalProjection>,
+    ) -> Option<QueuedEvents> {
+        self.0.state.borrow_mut().adapter.update_if_active_with_sources(update_factory, sources)
     }
 
     /// Creates a new Windows platform adapter using window subclassing.

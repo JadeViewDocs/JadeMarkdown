@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_uia::{
-    core::BSTR,
+    core::{BOOL, BSTR},
     Win32::{
         Foundation::HWND,
         System::Com::{
@@ -18,10 +18,13 @@ use windows_uia::{
 };
 use winit::event_loop::EventLoopProxy;
 
-pub(super) const EDITED: &str = "## 新标题\n\n新的正文😀。\n";
+const TASK_LABEL: &str = "Native task option";
+pub(super) const EDITED: &str = "## 新标题\n\n新的正文😀。\n\n- [ ] Native task option\n";
 
 pub enum Probe {
     Visual,
+    LongVisual,
+    LongSplit,
     #[cfg(feature = "editor-toolbar")]
     Configured,
     #[cfg(feature = "editor-toolbar")]
@@ -150,6 +153,33 @@ unsafe fn probe(uia: &IUIAutomation, hwnd: HWND, proxy: &EventLoopProxy<Wake>, e
     );
     let shown = unsafe { text(&preview).DocumentRange().unwrap().GetText(-1) }.unwrap();
     assert!(shown.to_string().contains("普通😀") && !shown.to_string().contains("**"));
+    assert!(unsafe { preview.CurrentIsControlElement() }.unwrap().as_bool());
+    assert!(unsafe { preview.CurrentIsContentElement() }.unwrap().as_bool());
+    // The hidden HWND provides a real TextPattern2 caret without moving
+    // desktop focus. A Navigator is not forced to read the control label.
+    let preview2: IUIAutomationTextPattern2 =
+        unsafe { preview.GetCurrentPatternAs(UIA_TextPattern2Id) }.unwrap();
+    let mut active = BOOL(1);
+    let caret = unsafe { preview2.GetCaretRange(&mut active) }.unwrap();
+    assert!(!active.as_bool());
+    assert!(unsafe { caret.GetText(-1) }.unwrap().is_empty());
+    unsafe { caret.ExpandToEnclosingUnit(TextUnit_Line) }.unwrap();
+    assert!(unsafe { caret.GetText(-1) }.unwrap().to_string().contains("本机验证"));
+    // Normal control-view traversal, not just RawView or a supplied Value.
+    let walker = unsafe { uia.ControlViewWalker() }.unwrap();
+    let mut child = unsafe { walker.GetFirstChildElement(&preview) }.ok();
+    let mut seen = (false, false);
+    while let Some(item) = child {
+        let name = unsafe { item.CurrentName() }.unwrap().to_string();
+        if name == "本机验证" || name.contains("普通😀") {
+            assert_eq!(unsafe { item.CurrentControlType() }.unwrap(), UIA_TextControlTypeId);
+            assert!(unsafe { item.CurrentIsContentElement() }.unwrap().as_bool());
+            seen.0 |= name == "本机验证";
+            seen.1 |= name.contains("普通😀");
+        }
+        child = unsafe { walker.GetNextSiblingElement(&item) }.ok();
+    }
+    assert_eq!(seen, (true, true), "heading and body are independent control-view Text nodes");
     assert!(unsafe {
         preview.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
     }
@@ -211,9 +241,76 @@ unsafe fn probe(uia: &IUIAutomation, hwnd: HWND, proxy: &EventLoopProxy<Wake>, e
         );
     }
 
+    let long = format!("{expected}\r\n{}\r\n\r\n| UIA-LEFT | UIA-RIGHT |\r\n| --- | --- |\r\n| UIA-R1 | UIA-R2 |\r\n\r\n```rust\r\nlet UIA_CODE_BODY = 17;\r\n```\r\n\r\nSOURCE-END-UIA 😀\r\n",
+        (0..180).map(|n| format!("unique physical source line {n:03}\r\n")).collect::<String>());
+    unsafe { value.SetValue(&BSTR::from(long.as_str())) }.unwrap();
+    wait("long ValuePattern post", || {
+        unsafe { value.CurrentValue() }.ok().filter(|s| s == long.as_str())
+    });
+    let source_range = unsafe { text(&source).DocumentRange() }.unwrap();
+    let logical = unsafe { source_range.GetText(-1) }.unwrap();
+    eprintln!("source COM: ValuePattern {} scalars, DocumentRange {} scalars; final sentinel={} ",
+        long.chars().count(), logical.to_string().chars().count(),
+        logical.to_string().contains("SOURCE-END-UIA"));
+    assert!(logical == long.as_str(), "Source Value and DocumentRange must match exact bytes, including CRLF and blank lines");
+    let rendered_range = unsafe { text(&preview).DocumentRange() }.unwrap();
+    let rendered = unsafe { rendered_range.GetText(-1) }.unwrap().to_string();
+    assert!(rendered.contains("SOURCE-END-UIA 😀") && !rendered.contains("**粗体**"));
+    assert!(!rendered.starts_with('#') && !logical.to_string().starts_with('\u{feff}'));
+    unsafe { source_range.Select() }.unwrap();
+    wait("full off-screen source selection", || unsafe {
+        let pattern = text(&source);
+        let array = pattern.GetSelection().ok()?;
+        let range = array.GetElement(0).ok()?;
+        range.GetText(-1).ok().filter(|value| value == long.as_str())
+    });
+    let logical_edit = long.replace("SOURCE-END-UIA", "SOURCE-EDITED-UIA");
+    let supplied_lf = logical_edit.replace("\r\n", "\n");
+    unsafe { value.SetValue(&BSTR::from(supplied_lf.as_str())) }.unwrap();
+    wait("LF-only edit preserves mixed source line endings", || unsafe {
+        value.CurrentValue().ok().filter(|value| value == logical_edit.as_str())
+    });
+
+    proxy.send_event(Wake::Probe(Probe::LongVisual)).ok().unwrap();
+    let long_visual = wait("Visual with the long mixed fixture", || unsafe { find(uia, hwnd, "可视化编辑") });
+    let visual_pattern = unsafe { text(&long_visual) };
+    let long_range = unsafe { visual_pattern.DocumentRange() }.unwrap();
+    let contents = unsafe { long_range.GetText(-1) }.unwrap().to_string();
+    let order = ["UIA-LEFT", "UIA-RIGHT", "UIA-R1", "UIA-R2", "UIA_CODE_BODY", "SOURCE-EDITED-UIA 😀"];
+    assert!(order.iter().all(|token| contents.contains(token)));
+    assert!(order.windows(2).all(|names| contents.find(names[0]) < contents.find(names[1])));
+    assert!(!contents.contains("| UIA-LEFT") && !contents.contains("```rust") && !contents.starts_with('#'));
+    assert!(unsafe { long_visual.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }.is_err());
+    unsafe { long_range.Select() }.unwrap();
+    wait("full rendered read-only selection across structures", || unsafe {
+        let array = visual_pattern.GetSelection().ok()?;
+        let range = array.GetElement(0).ok()?;
+        range.GetText(-1).ok().filter(|value| value.to_string().trim_end_matches('\n') == contents.trim_end_matches('\n'))
+    });
+    let emoji = unsafe { visual_pattern.DocumentRange() }.unwrap();
+    let end = unsafe { visual_pattern.DocumentRange() }.unwrap();
+    unsafe {
+        emoji.MoveEndpointByRange(TextPatternRangeEndpoint_Start, &end, TextPatternRangeEndpoint_End).unwrap();
+        assert_eq!(emoji.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, -2).unwrap(), -2);
+        assert_eq!(emoji.MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Character, -1).unwrap(), -1);
+        assert_eq!(emoji.GetText(-1).unwrap(), "😀");
+        assert_eq!(emoji.GetText(1).unwrap(), "", "a UTF-16 limit must not split the surrogate pair");
+        emoji.Select().unwrap();
+    }
+    wait("one exact editable Visual Unicode span", || unsafe {
+        let array = visual_pattern.GetSelection().ok()?;
+        let range = array.GetElement(0).ok()?;
+        range.GetText(-1).ok().filter(|value| value == "😀")
+    });
+    proxy.send_event(Wake::Probe(Probe::LongSplit)).ok().unwrap();
+    let restored = wait("recreated Source after leaving Visual", || unsafe { find(uia, hwnd, "Markdown 源码") });
+    let value: IUIAutomationValuePattern = unsafe { restored.GetCurrentPatternAs(UIA_ValuePatternId) }.unwrap();
+    assert!(unsafe { value.CurrentValue() }.unwrap() == logical_edit.as_str(), "Visual selection did not change raw bytes");
+
     unsafe { value.SetValue(&BSTR::from(EDITED)) }.unwrap();
+    let exact_edited = EDITED.replace('\n', "\r\n");
     wait("source after native ValuePattern edit", || {
-        unsafe { value.CurrentValue() }.ok().filter(|s| s == EDITED)
+        unsafe { value.CurrentValue() }.ok().filter(|s| s == exact_edited.as_str())
     });
     proxy.send_event(Wake::Probe(Probe::Visual)).ok().unwrap();
     let visual = wait("visual editable document", || unsafe {
@@ -245,6 +342,19 @@ unsafe fn probe(uia: &IUIAutomation, hwnd: HWND, proxy: &EventLoopProxy<Wake>, e
             .is_err()
     );
 
+    let checkbox = unsafe { find(uia, hwnd, TASK_LABEL) }.unwrap();
+    assert_eq!(unsafe { checkbox.CurrentControlType() }.unwrap(), UIA_CheckBoxControlTypeId);
+    assert!(unsafe { checkbox.CurrentIsEnabled() }.unwrap().as_bool());
+    let task: IUIAutomationTogglePattern =
+        unsafe { checkbox.GetCurrentPatternAs(UIA_TogglePatternId) }.unwrap();
+    assert_eq!(unsafe { task.CurrentToggleState() }.unwrap(), ToggleState_Off);
+    unsafe { task.Toggle() }.unwrap();
+    wait("checked task state after actual UIA Toggle", || unsafe {
+        let item = find(uia, hwnd, TASK_LABEL)?;
+        let toggle = item.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId).ok()?;
+        toggle.CurrentToggleState().ok().filter(|state| *state == ToggleState_On)
+    });
+
     unsafe { lock.Toggle() }.unwrap();
     let preview = wait(
         "locked Visual content without changing the view",
@@ -259,6 +369,13 @@ unsafe fn probe(uia: &IUIAutomation, hwnd: HWND, proxy: &EventLoopProxy<Wake>, e
         ToggleState_On
     );
     assert!(unsafe { find(uia, hwnd, "可视化编辑") }.is_none());
+    let checkbox = unsafe { find(uia, hwnd, TASK_LABEL) }.unwrap();
+    assert!(!unsafe { checkbox.CurrentIsEnabled() }.unwrap().as_bool());
+    let task: IUIAutomationTogglePattern =
+        unsafe { checkbox.GetCurrentPatternAs(UIA_TogglePatternId) }.unwrap();
+    assert_eq!(unsafe { task.CurrentToggleState() }.unwrap(), ToggleState_On);
+    assert!(unsafe { task.Toggle() }.is_err());
+    assert_eq!(unsafe { task.CurrentToggleState() }.unwrap(), ToggleState_On);
     assert!(unsafe {
         preview.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
     }

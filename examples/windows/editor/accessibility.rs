@@ -18,7 +18,8 @@ use jade_markdown::{
         editor::{EditorAccessibility, EditorEffect, Pane, PaneView},
         Effect, PresentedView, Projection, Provider, Request,
     },
-    editor::{Selection, VisualPosition},
+    editor::{EditCause, Selection, VisualPosition},
+    TextPosition,
 };
 use std::num::NonZeroIsize;
 use winit::event_loop::EventLoopProxy;
@@ -147,6 +148,14 @@ impl App {
         }
     }
 
+    pub(super) fn focus_accessible_pointer(&mut self, hit: TextPosition, scale: f32) {
+        let pane = self.active_uia_pane();
+        if let Some(bridge) = &mut self.accessibility {
+            let point = self.pointer.map(|position| f64::from(position * scale));
+            bridge.state.focus_pointer(pane, point, Some(hit));
+        }
+    }
+
     pub(super) fn present_accessibility(&mut self, viewport: Viewport) {
         // No toolbar planning, text copying or tree generation on the reader-off path.
         if self
@@ -217,8 +226,14 @@ impl App {
                 generation: page.generation,
                 writable: active == Pane::Source && is_editable,
                 source_value: Some(&self.editor.source()[self.editor.editable_start()..]),
+                task_editable: None,
             })
         });
+        let task_editable = |block| {
+            self.page
+                .as_ref()
+                .is_some_and(|page| page.projection.can_toggle_task(&self.editor, block))
+        };
         let rich = self.page.as_ref().and_then(|page| {
             let layout = page.layout()?;
             let document = page.projection.reader();
@@ -243,6 +258,8 @@ impl App {
                 generation: page.generation,
                 writable: !rich_read_only && is_editable,
                 source_value: None,
+                task_editable: (!rich_read_only && self.preedit.is_none())
+                    .then_some(&task_editable),
             })
         });
         let (preview, visual) = if rich_read_only {
@@ -349,16 +366,23 @@ impl App {
                         .as_ref()
                         .is_some_and(|p| p.projection.revision() == self.editor.revision())
                 {
-                    let start = self.editor.editable_start();
-                    let result = self.editor.replace(
-                        self.editor.revision(),
-                        start..self.editor.source().len(),
-                        &value,
-                        Selection::caret(start + value.len()),
-                    );
-                    self.result(result);
+                    let base = self.editor.editable_start();
+                    let source = &self.editor.source()[base..];
+                    if let Some((span, replacement)) = source_value_edit(source, &value) {
+                        let start = base + span.start;
+                        let result = self.editor.with_edit_cause(EditCause::Programmatic, |editor| {
+                            editor.replace(
+                                editor.revision(),
+                                start..base + span.end,
+                                &replacement,
+                                Selection::caret(start + replacement.len()),
+                            )
+                        });
+                        self.result(result);
+                    }
                 }
             }
+            EditorEffect::ToggleTask(block) => self.toggle_rendered_task(block),
             EditorEffect::Pane(pane, effect) => self.accessibility_pane_event(pane, effect),
         }
     }
@@ -454,22 +478,38 @@ impl App {
                         .accessibility_text_position(from.owner, from.utf16)
                         .zip(reader.accessibility_text_position(to.owner, to.utf16))
                     {
-                        if self.mode.rich_read_only() {
+                        if pane == Pane::Preview || self.rendered_read_only() {
                             self.preview_selection = Some((a, b));
                             self.set_toolbar_focus(None);
                             self.set_active(Target::Rich);
-                        } else if let Some((anchor, focus)) = self
-                            .text_at(Target::Rich, a, false)
-                            .zip(self.text_at(Target::Rich, b, true))
-                        {
-                            if self
-                                .editor
-                                .set_selection(Selection { anchor, focus })
-                                .is_ok()
-                            {
+                        } else {
+                            let selection = (a.block() == b.block() && a.region() == b.region())
+                                .then(|| {
+                                    let anchor = self.text_at(Target::Rich, a, a != b)?;
+                                    let focus = if a == b { anchor } else { self.text_at(Target::Rich, b, false)? };
+                                    (anchor <= focus).then_some(Selection { anchor, focus })
+                                })
+                                .flatten()
+                                .filter(|&selection| p.projection.accepts_source_selection(&self.editor, selection));
+                            let fallback = p.projection.source_range(b.block())
+                                .map_or(self.editor.selection().focus, |range| range.start);
+                            if let Some(selection) = selection.filter(|&selection| self.editor.set_selection(selection).is_ok()) {
                                 self.blocked = None;
+                                self.preview_selection = None;
                                 self.set_toolbar_focus(None);
-                                self.reveal = Some(focus);
+                                self.set_active(Target::Rich);
+                                self.reveal = Some(selection.focus);
+                            } else {
+                                // This is a real rendered selection, not a
+                                // guessed writable source span across markup.
+                                self.editor.end_typing_group();
+                                self.preview_selection = Some((a, b));
+                                self.set_toolbar_focus(None);
+                                self.set_active(Target::Rich);
+                                self.blocked = Some(fallback);
+                                self.reveal = None;
+                                self.notice = "此选区仅用于阅读或复制。".into();
+                                self.clear_caret();
                             }
                         }
                     }
@@ -482,4 +522,67 @@ impl App {
             Effect::Execute(_, _) => {}
         }
     }
+}
+
+// UIA clients may round-trip every CRLF as LF. Match using logical end of
+// line tokens, never split CRLF, and replace just the changed source bytes.
+fn source_value_edit<'a>(old: &str, new: &'a str) -> Option<(std::ops::Range<usize>, std::borrow::Cow<'a, str>)> {
+    fn forward(text: &str) -> Option<(char, usize)> {
+        let ch = text.chars().next()?;
+        Some(if ch == '\r' { ('\n', if text.starts_with("\r\n") { 2 } else { 1 }) }
+             else { (ch, ch.len_utf8()) })
+    }
+    fn backward(text: &str) -> Option<(char, usize)> {
+        let ch = text.chars().next_back()?;
+        Some(match ch {
+            '\n' if text.ends_with("\r\n") => ('\n', 2),
+            '\r' => ('\n', 1),
+            _ => (ch, ch.len_utf8()),
+        })
+    }
+    let (mut start, mut incoming) = (0, 0);
+    while let Some(((a, n), (b, m))) = forward(&old[start..]).zip(forward(&new[incoming..])) {
+        if a != b { break; }
+        start += n;
+        incoming += m;
+    }
+    let (mut end, mut tail) = (old.len(), new.len());
+    while let Some(((a, n), (b, m))) = backward(&old[start..end]).zip(backward(&new[incoming..tail])) {
+        if a != b { break; }
+        end -= n;
+        tail -= m;
+    }
+    if start == end && incoming == tail { return None; }
+    let changed = &new[incoming..tail];
+    let replacement = if changed.contains('\n') && !changed.contains('\r') {
+        let b = old.as_bytes();
+        let nearest = b[..start].iter().rposition(|c| matches!(c, b'\r' | b'\n'))
+            .or_else(|| b[start..].iter().position(|c| matches!(c, b'\r' | b'\n')).map(|i| start + i));
+        let ending = match nearest {
+            Some(i) if b[i] == b'\r' && b.get(i + 1) == Some(&b'\n') => "\r\n",
+            Some(i) if b[i] == b'\n' && i > 0 && b[i - 1] == b'\r' => "\r\n",
+            Some(i) if b[i] == b'\r' => "\r",
+            _ => "\n",
+        };
+        if ending == "\n" { changed.into() } else { changed.replace('\n', ending).into() }
+    } else {
+        changed.into()
+    };
+    Some((start..end, replacement))
+}
+
+#[cfg(test)]
+#[test]
+fn uia_source_value_preserves_unchanged_delimiters_and_unicode_boundaries() {
+    let edit = |old: &str, new: &str| {
+        let mut output = old.to_owned();
+        if let Some((span, replacement)) = source_value_edit(old, new) {
+            output.replace_range(span, &replacement);
+        }
+        output
+    };
+    assert_eq!(edit("头😀\r\n中\n末\r", "头😀\n中\n末\n"), "头😀\r\n中\n末\r");
+    assert_eq!(edit("头😀\r\n中\n末\r", "头🙂\n中\n末\n"), "头🙂\r\n中\n末\r");
+    assert_eq!(edit("首\r\n旧\r\n尾", "首\n新\n加\n尾"), "首\r\n新\r\n加\r\n尾");
+    assert_eq!(edit("首\r\n旧\r\n尾", "首\n尾"), "首\r\n尾");
 }

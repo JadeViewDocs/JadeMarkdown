@@ -1,7 +1,10 @@
 //! Plain-text clipboard operations. The host owns the clipboard itself.
-use super::{bom, valid_offset, EditError, Editor, Selection, VisualDocument, MAX_HISTORY_BYTES};
+use super::{
+    EditCause, EditError, Editor, EditorInteractionToken, Selection, VisualDocument, bom,
+    history::check_budget, valid_offset,
+};
 use crate::TextSelection;
-use std::{ops::Range, sync::Arc};
+use std::ops::Range;
 
 /// Whether text is literal Markdown source or the visible content of an editor projection.
 #[derive(Clone, Copy)]
@@ -14,9 +17,7 @@ pub enum ClipboardSurface<'a> {
 /// [`Self::text`] to the clipboard successfully before calling [`Editor::commit_cut`].
 /// Drop the snapshot on a failed or cancelled write. It never owns a clipboard.
 pub struct PreparedCut {
-    editor: Arc<()>,
-    revision: u64,
-    edit_lock_generation: u64,
+    ticket: EditorInteractionToken,
     selection: Selection,
     range: Range<usize>,
     before: String,
@@ -29,7 +30,7 @@ impl PreparedCut {
     }
 
     pub fn revision(&self) -> u64 {
-        self.revision
+        self.ticket.document.revision()
     }
 
     /// Original anchor and focus as raw UTF-8 byte offsets, in selection order.
@@ -66,7 +67,11 @@ impl VisualDocument {
         } else if range == (editor.editable_start()..editor.source().len()) {
             self.reader().full_selection()
         } else {
-            let at = |byte| self.position_at(byte)?.reader_position(0);
+            let at = |byte| {
+                self.table_position_at(editor, byte)
+                    .or_else(|| self.code_position_at(editor, byte))
+                    .or_else(|| self.position_at(byte)?.reader_position(0))
+            };
             at(selection.anchor)
                 .zip(at(selection.focus))
                 .map(|(a, b)| TextSelection::new(a, b))
@@ -147,14 +152,14 @@ impl Editor {
         if text.is_empty() {
             return Ok(false);
         }
-        match surface {
-            ClipboardSurface::Source => self.insert_source(text),
-            ClipboardSurface::Visual(projection) => projection.insert(self, text),
-        }
+        self.with_edit_cause(EditCause::Paste, |editor| match surface {
+            ClipboardSurface::Source => editor.insert_source(text),
+            ClipboardSurface::Visual(projection) => projection.insert(editor, text),
+        })
     }
-
     /// Prepare both payload and deletion before the host touches its clipboard.
-    /// Complex visual selections may be copied but not cut; use Source to edit them.
+    /// Partial complex visual selections cannot be cut. An explicit whole
+    /// document selection may be cut atomically, excluding the BOM.
     /// Oversized cuts are rejected rather than create an undo entry that cannot be retained.
     ///
     /// ```
@@ -185,26 +190,28 @@ impl Editor {
         if range.is_empty() {
             return Ok(None);
         }
-        let (range, displayed) = match surface {
-            ClipboardSurface::Source => (range, None),
+        let range = match surface {
+            ClipboardSurface::Source => range,
             ClipboardSurface::Visual(projection) => {
-                let deletion = projection.selected_delete_range(range)?;
-                let displayed = projection
-                    .rendered_selection(self)?
-                    .and_then(|range| display_text(projection, range))
-                    .ok_or(EditError::Unsupported)?;
-                (deletion, Some(displayed))
+                projection.selected_delete_range(self, range)?
             }
         };
         let before = checked_cut_range(self.source(), &range)?;
-        if before.len() > MAX_HISTORY_BYTES || displayed.as_deref().unwrap_or(before).contains('\0')
-        {
+        check_budget(before.len(), 0)?;
+        let displayed = match surface {
+            ClipboardSurface::Source => None,
+            ClipboardSurface::Visual(projection) => Some(
+                projection
+                    .rendered_selection(self)?
+                    .and_then(|range| display_text(projection, range))
+                    .ok_or(EditError::Unsupported)?,
+            ),
+        };
+        if displayed.as_deref().unwrap_or(before).contains('\0') {
             return Err(EditError::Unsupported);
         }
         Ok(Some(PreparedCut {
-            editor: self.id.clone(),
-            revision: self.revision(),
-            edit_lock_generation: self.edit_lock_generation,
+            ticket: self.interaction_token(),
             selection,
             range,
             before: before.to_owned(),
@@ -220,16 +227,16 @@ impl Editor {
         if self.is_read_only() {
             return Err(EditError::ReadOnly);
         }
-        if !Arc::ptr_eq(&self.id, &cut.editor)
-            || self.revision() != cut.revision
-            || self.edit_lock_generation != cut.edit_lock_generation
+        if !cut.ticket.is_current(self)
             || self.selection() != cut.selection
             || self.source().get(cut.range.clone()) != Some(cut.before.as_str())
         {
             return Err(EditError::Stale);
         }
         let caret = Selection::caret(cut.range.start);
-        self.replace(cut.revision, cut.range, "", caret)
+        self.with_edit_cause(EditCause::Cut, |editor| {
+            editor.replace(cut.ticket.document.revision(), cut.range, "", caret)
+        })
     }
 }
 
@@ -241,7 +248,10 @@ fn display_text(projection: &VisualDocument, range: TextSelection) -> Option<Str
     (!text.is_empty()).then_some(text)
 }
 
-fn checked_cut_range<'a>(source: &'a str, range: &Range<usize>) -> Result<&'a str, EditError> {
+pub(super) fn checked_cut_range<'a>(
+    source: &'a str,
+    range: &Range<usize>,
+) -> Result<&'a str, EditError> {
     let before = source
         .get(range.clone())
         .ok_or(EditError::InvalidBoundary)?;
@@ -260,8 +270,11 @@ fn checked_cut_range<'a>(source: &'a str, range: &Range<usize>) -> Result<&'a st
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{editor::EditorEditKind, ParseOptions};
-    use std::sync::Mutex;
+    use crate::{
+        ParseOptions,
+        editor::{EditorEditKind, history::MAX_HISTORY_BYTES},
+    };
+    use std::sync::{Arc, Mutex};
 
     fn select(editor: &mut Editor, anchor: usize, focus: usize) {
         editor.set_selection(Selection { anchor, focus }).unwrap();
@@ -310,6 +323,20 @@ mod tests {
     }
 
     #[test]
+    fn prepared_cut_does_not_survive_move_away_and_back() {
+        let mut editor = Editor::new("abc".into());
+        editor.select_all().unwrap();
+        let before = editor.selection();
+        let cut = editor
+            .prepare_cut(ClipboardSurface::Source)
+            .unwrap()
+            .unwrap();
+        editor.set_selection(Selection::caret(0)).unwrap();
+        editor.set_selection(before).unwrap();
+        assert_eq!(editor.commit_cut(cut), Err(EditError::Stale));
+        assert_eq!(editor.source(), "abc");
+    }
+    #[test]
     fn cut_rejects_stale_identity_direction_revision_and_read_only() {
         let mut editor = Editor::new("正文".into());
         let mut other = Editor::new("正文".into());
@@ -346,9 +373,11 @@ mod tests {
 
         let changed = editor.prepare_cut(surface).unwrap().unwrap();
         // A source revision can change while the original selection stays identical.
-        assert!(editor
-            .replace(editor.revision(), 3..6, "字", editor.selection())
-            .unwrap());
+        assert!(
+            editor
+                .replace(editor.revision(), 3..6, "字", editor.selection())
+                .unwrap()
+        );
         assert_eq!(editor.commit_cut(changed), Err(EditError::Stale));
         assert_eq!(editor.source(), "正字");
         assert_eq!(other.source(), "正文");
@@ -379,7 +408,7 @@ mod tests {
     }
 
     #[test]
-    fn complex_preview_is_copyable_but_cannot_be_cut_or_pasted_over() {
+    fn complex_preview_is_copyable_but_only_an_explicit_whole_document_can_be_cut() {
         let original = "| Key | Value |\n| --- | --- |\n| 中文 | 😀 |\n";
         let mut editor = Editor::new(original.into());
         let projection = VisualDocument::new(&editor, ParseOptions::default());
@@ -390,9 +419,9 @@ mod tests {
             .unwrap();
         assert!(plain.contains("Key") && plain.contains("中文") && plain.contains('😀'));
         assert_eq!(editor.selection(), Selection::caret(0));
-        assert!(editor.select_all().unwrap());
         let surface = ClipboardSurface::Visual(&projection);
-        assert_eq!(editor.copy_selection(surface).unwrap(), Some(plain));
+        assert!(editor.prepare_cut(surface).unwrap().is_none());
+        select(&mut editor, 1, original.len());
         assert!(matches!(
             editor.prepare_cut(surface),
             Err(EditError::Unsupported)
@@ -402,8 +431,17 @@ mod tests {
             editor.paste_text(surface, "unsafe here"),
             Err(EditError::Unsupported)
         );
+        assert!(editor.select_all().unwrap());
+        assert_eq!(editor.copy_selection(surface).unwrap(), Some(plain));
+        assert!(editor.can_paste(surface));
+        let cut = editor.prepare_cut(surface).unwrap().unwrap();
+        assert_eq!(cut.source_range(), 0..original.len());
         assert_eq!(editor.source(), original);
         assert!(!editor.is_dirty());
+        assert_eq!(editor.commit_cut(cut), Ok(true));
+        assert_eq!(editor.source(), "");
+        assert!(editor.undo());
+        assert_eq!(editor.source(), original);
     }
 
     #[test]
@@ -413,9 +451,11 @@ mod tests {
         let before = editor.state();
         assert!(!editor.paste_text(ClipboardSurface::Source, "").unwrap());
         assert_eq!(editor.state(), before);
-        assert!(editor
-            .paste_text(ClipboardSurface::Source, "中😀\n文")
-            .unwrap());
+        assert!(
+            editor
+                .paste_text(ClipboardSurface::Source, "中😀\n文")
+                .unwrap()
+        );
         assert_eq!(editor.source(), "\u{feff}中😀\r\n文\r\n乙\r\n");
         assert!(editor.undo());
         assert_eq!(editor.source(), "\u{feff}甲\r\n乙\r\n");
@@ -423,9 +463,11 @@ mod tests {
         let mut editor = Editor::new("读 😀".into());
         select(&mut editor, "读 ".len(), "读 😀".len());
         let projection = VisualDocument::new(&editor, ParseOptions::default());
-        assert!(editor
-            .paste_text(ClipboardSurface::Visual(&projection), "**中😀**")
-            .unwrap());
+        assert!(
+            editor
+                .paste_text(ClipboardSurface::Visual(&projection), "**中😀**")
+                .unwrap()
+        );
         assert_ne!(editor.source(), "读 **中😀**");
         let result = VisualDocument::new(&editor, ParseOptions::default());
         let all = result.reader().full_selection().unwrap();
@@ -459,7 +501,7 @@ mod tests {
         assert!(editor.select_all().unwrap());
         assert!(matches!(
             editor.prepare_cut(ClipboardSurface::Source),
-            Err(EditError::Unsupported)
+            Err(EditError::HistoryBudgetExceeded)
         ));
         assert!(!editor.is_dirty());
     }
@@ -477,10 +519,12 @@ mod tests {
         })));
         let before = editor.state();
         let preview = projection.all_rendered_selection(&editor).unwrap().unwrap();
-        assert!(editor
-            .copy_rendered_selection(&projection, preview)
-            .unwrap()
-            .is_some());
+        assert!(
+            editor
+                .copy_rendered_selection(&projection, preview)
+                .unwrap()
+                .is_some()
+        );
         assert_eq!(editor.state(), before);
         assert!(events.lock().unwrap().is_empty());
 

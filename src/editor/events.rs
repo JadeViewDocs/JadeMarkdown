@@ -1,5 +1,5 @@
 //! Host-facing notifications for committed editor state changes.
-use super::Selection;
+use super::{DocumentToken, Selection};
 use std::ops::Range;
 
 /// The renderer-independent state a host may use to refresh its UI.
@@ -47,6 +47,35 @@ pub struct EditorEvent {
 /// No filesystem IO, window, or input-method events are delivered here.
 pub type EditorObserver = Box<dyn FnMut(&EditorEvent, &str) + Send + Sync>;
 
+/// Cause reported by the command which actually committed source bytes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EditCause {
+    /// The legacy API did not supply an input origin.
+    Unspecified,
+    Typing,
+    ImeCommit,
+    Paste,
+    Cut,
+    Format,
+    Structure,
+    FindReplace,
+    Undo,
+    Redo,
+    Programmatic,
+}
+
+/// A committed change tagged with document identity and an observer sequence.
+/// The legacy event remains unchanged and uses the same raw byte ranges.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EditorChangeEvent {
+    pub document: DocumentToken,
+    pub sequence: u64,
+    /// Selection/save-only transitions have no source edit or cause.
+    pub cause: Option<EditCause>,
+    pub event: EditorEvent,
+}
+
+pub type EditorChangeObserver = Box<dyn FnMut(&EditorChangeEvent, &str) + Send + Sync>;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,5 +212,90 @@ mod tests {
         editor.set_event_observer(None);
         assert_eq!(editor.insert_source("z"), Ok(true));
         assert!(recorded.lock().unwrap().is_empty());
+    }
+    #[test]
+    fn tagged_observer_keeps_committed_ranges_and_known_causes() {
+        use crate::editor::{ClipboardSurface, FormatSurface, MarkdownCommand, Selection};
+        use std::time::Duration;
+        let mut editor = Editor::new("x".into());
+        let legacy = observe(&mut editor);
+        let sink = Arc::new(Mutex::new(Vec::<EditorChangeEvent>::new()));
+        let out = sink.clone();
+        editor.set_change_observer(Some(Box::new(move |event, _| {
+            out.lock().unwrap().push(event.clone());
+        })));
+        let token = editor.document_token();
+        editor.set_selection(Selection::caret(1)).unwrap();
+        editor.type_source("b", Duration::ZERO).unwrap();
+        editor.paste_text(ClipboardSurface::Source, "c").unwrap();
+        editor.select_all().unwrap();
+        editor
+            .format(FormatSurface::Source, MarkdownCommand::Bold)
+            .unwrap();
+        editor.select_all().unwrap();
+        let cut = editor
+            .prepare_cut(ClipboardSurface::Source)
+            .unwrap()
+            .unwrap();
+        editor.commit_cut(cut).unwrap();
+        assert!(editor.undo() && editor.redo());
+        editor
+            .with_edit_cause(EditCause::ImeCommit, |e| e.insert_source("d"))
+            .unwrap();
+        editor.insert_source("e").unwrap();
+
+        let scoped = sink.lock().unwrap();
+        let legacy = legacy.lock().unwrap();
+        assert_eq!(scoped.len(), legacy.len());
+        assert!(
+            scoped
+                .iter()
+                .zip(legacy.iter())
+                .all(|(a, b)| a.event == b.0)
+        );
+        let causes = scoped.iter().filter_map(|e| e.cause).collect::<Vec<_>>();
+        assert_eq!(
+            causes,
+            [
+                EditCause::Typing,
+                EditCause::Paste,
+                EditCause::Format,
+                EditCause::Cut,
+                EditCause::Undo,
+                EditCause::Redo,
+                EditCause::ImeCommit,
+                EditCause::Unspecified,
+            ]
+        );
+        assert!(
+            scoped
+                .iter()
+                .enumerate()
+                .all(|(i, e)| e.sequence == i as u64 + 1
+                    && e.document.same_document(&token)
+                    && e.document.revision() == e.event.after.revision)
+        );
+    }
+
+    #[test]
+    fn panic_or_failed_tagged_operation_does_not_label_a_later_edit() {
+        let mut editor = Editor::new("x".into());
+        editor.set_change_observer(Some(Box::new(|_, _| panic!("observer panic"))));
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = editor.with_edit_cause(EditCause::Paste, |e| e.insert_source("a"));
+        }));
+        assert!(failed.is_err());
+        assert_eq!(editor.source(), "ax");
+        let out = Arc::new(Mutex::new(None));
+        let capture = out.clone();
+        editor.set_change_observer(Some(Box::new(move |e, _| {
+            *capture.lock().unwrap() = e.cause
+        })));
+        let _ = editor.with_edit_cause(EditCause::Format, |e| {
+            e.replace(e.revision() + 1, 0..0, "fail", Selection::caret(0))
+        });
+        assert!(out.lock().unwrap().is_none());
+        editor.insert_source("b").unwrap();
+        assert_eq!(*out.lock().unwrap(), Some(EditCause::Unspecified));
     }
 }

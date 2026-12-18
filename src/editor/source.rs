@@ -132,9 +132,25 @@ impl SourceDocument {
 }
 
 impl Editor {
-    /// Insert literal source, preserving existing bytes and adopting the local line ending
-    /// for inserted line breaks (including paste and IME commits).
+    /// Insert literal source as one independent undo entry, suitable for paste
+    /// or committed IME text. New line breaks adopt the local line ending.
     pub fn insert_source(&mut self, text: &str) -> Result<bool, EditError> {
+        self.insert_source_inner(text, None)
+    }
+
+    /// Type a keyboard text input. Adjacent insertions within 500 ms share one undo
+    /// group; pass elapsed time from the same monotonic origin for this editor.
+    /// Each input still emits a document edit event. Use [Self::insert_source] for
+    /// IME commits and other standalone edits.
+    pub fn type_source(&mut self, text: &str, now: std::time::Duration) -> Result<bool, EditError> {
+        self.insert_source_inner(text, Some(now))
+    }
+
+    fn insert_source_inner(
+        &mut self,
+        text: &str,
+        typed_at: Option<std::time::Duration>,
+    ) -> Result<bool, EditError> {
         if self.is_read_only() {
             return Err(EditError::ReadOnly);
         }
@@ -144,9 +160,20 @@ impl Editor {
         let range = self.selection().range();
         if !text.contains(['\r', '\n']) {
             let selection = Selection::caret(range.start + text.len());
-            return self.replace(self.revision(), range, text, selection);
+            return if let Some(now) = typed_at {
+                self.replace_typed(self.revision(), range, text, selection, now)
+            } else {
+                self.replace(self.revision(), range, text, selection)
+            };
         }
         let eol = preferred_eol(self.source(), range.start);
+        let crlf = text.matches("\r\n").count();
+        let extra = if eol == "\r\n" {
+            text.matches(['\r', '\n']).count() - crlf
+        } else {
+            0
+        };
+        super::history::check_budget(range.len(), (text.len() - crlf).saturating_add(extra))?;
         let insert = text
             .replace("\r\n", "\n")
             .replace('\r', "\n")

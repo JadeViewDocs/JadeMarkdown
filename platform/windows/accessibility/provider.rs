@@ -52,7 +52,16 @@ impl Provider {
     }
 
     pub fn submit_frame(&mut self, frame: AccessibilityFrame) {
-        let source = frame.source.map(|(revision, document, runs)| {
+        let sources = frame.sources.into_iter().map(|source| {
+            let super::source::BoundSource { root, revision, document, runs, selection } = source;
+            let selection = selection.map(|(a, b)| {
+                let document = document.clone();
+                let resolve: Arc<dyn Fn() -> Option<std::ops::Range<i32>> + Send + Sync> = Arc::new(move || {
+                    let (a, b) = (document.offset_for_position(a)?, document.offset_for_position(b)?);
+                    Some(a.min(b)..a.max(b))
+                });
+                resolve
+            });
             let notify = self.1.clone();
             let actions = document.clone();
             LogicalProjection::new(document, runs, move |action| match action {
@@ -66,9 +75,9 @@ impl Provider {
                         notify(Request::SelectSource(revision, start, end));
                     }
                 }
-            })
-        });
-        if let Some(events) = self.0.update_if_active_with_source(|| frame.tree, source) {
+            }).for_root(root).with_selection(selection)
+        }).collect();
+        if let Some(events) = self.0.update_if_active_with_sources(|| frame.tree, sources) {
             events.raise();
         }
     }

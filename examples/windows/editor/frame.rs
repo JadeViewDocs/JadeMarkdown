@@ -4,7 +4,7 @@ use super::{
 };
 use jade_markdown::{
     Renderer, TextPosition,
-    editor::{EditorViewFocus, EditorViewState, Selection, SourceDocument, VisualPosition},
+    editor::{EditorViewFocus, EditorViewSnapshot, EditorViewState, Selection, SourceDocument, VisualPosition},
     skia::Rect,
 };
 use winit::dpi::{LogicalPosition, LogicalSize};
@@ -126,17 +126,21 @@ impl App {
         Some(Rect::from_ltrb(x, bottom - line, x, bottom))
     }
 
+    pub(super) fn rich_position_at(&self, byte: usize) -> Option<TextPosition> {
+        let page = self.page.as_ref()
+            .filter(|p| p.projection.revision() == self.editor.revision())?;
+        page.projection.table_position_at(&self.editor, byte)
+            .or_else(|| page.projection.code_position_at(&self.editor, byte))
+            .or_else(|| page.projection.position_at(byte)?.reader_position(0))
+    }
+
     pub(super) fn rich_caret(&self, byte: usize) -> Option<Rect> {
         let page = self
             .page
             .as_ref()
             .filter(|p| p.projection.revision() == self.editor.revision())?;
-        page.projection
-            .position_at(byte)
-            .and_then(|p| {
-                page.layout()?
-                    .selection_caret_line(p.reader_position(0)?, false)
-            })
+        self.rich_position_at(byte)
+            .and_then(|p| page.layout()?.selection_caret_line(p, false))
             .or_else(|| self.visual_tail_caret(byte))
             .or_else(|| {
                 if !page.projection.is_detached_blank_line(&self.editor, byte) {
@@ -159,7 +163,9 @@ impl App {
     }
 
     pub(super) fn rich_selection(&self) -> Option<(TextPosition, TextPosition)> {
-        if self.mode == Mode::Split || self.preview_selection.is_some() && self.blocked.is_some() {
+        if self.mode == Mode::Split
+            || self.preview_selection.is_some() && (self.blocked.is_some() || self.rendered_read_only())
+        {
             return self.preview_selection;
         }
         let page = self
@@ -174,10 +180,14 @@ impl App {
                 .full_selection()
                 .map(|range| (range.anchor, range.focus));
         }
-        positions(selection, |at| page.projection.position_at(at))
+        Some((
+            self.rich_position_at(selection.anchor)?,
+            self.rich_position_at(selection.focus)?,
+        ))
     }
 
     pub(super) fn draw(&mut self) -> std::io::Result<()> {
+        self.sync_ime();
         let Some(v) = self.viewport() else {
             return Ok(());
         };
@@ -186,6 +196,7 @@ impl App {
             return Ok(());
         }
         self.prepare(v);
+        self.sync_find();
         let short = self.editor.source().len() < 64 * 1024;
         if let Some((area, page)) = v.source.zip(self.source_page.as_mut()) {
             advance(page, &self.renderer, area, self.source_scroll, short);
@@ -239,6 +250,7 @@ impl App {
 
         self.apply_scroll_sync(v);
         self.apply_outline_jump(v);
+        self.reveal_find(v);
         let rich_bar = self.pane_scrollbar(v, Target::Rich);
         let source_bar = self.pane_scrollbar(v, Target::Source);
         let page = self.page.as_ref();
@@ -253,7 +265,7 @@ impl App {
             .filter(|_| source_active && self.editable())
             .and_then(|p| Self::source_caret(p, selection.focus));
         // Inline composition is shaped by the same font fallback, never inserted until the IME commits.
-        let marked = self.preedit.as_ref().and_then(|text| {
+        let marked = self.preedit.marked().and_then(|marked| {
             let (area, line) = if source_active {
                 (v.source?, caret_source?)
             } else {
@@ -263,7 +275,8 @@ impl App {
             let visual = (!source_active)
                 .then(|| page.map(|p| (p.projection.as_ref(), selection.focus)))
                 .flatten();
-            let (composition, theme) = self.presentation.preedit(text, visual, source_active);
+            let (composition, theme) =
+                self.presentation.preedit(&marked.text, visual, source_active);
             let layout = self.renderer.layout_reader(
                 composition.reader(),
                 None,
@@ -276,7 +289,9 @@ impl App {
                 .iter()
                 .map(|r| r.right)
                 .fold(12_f32, f32::max);
-            Some(([x, line.top], layout, width))
+            let position = |at| composition.position_at(at)?.reader_position(0);
+            let target = marked.cursor.and_then(|(a, b)| position(a).zip(position(b)));
+            Some(([x, line.top], layout, width, target))
         });
         #[cfg(feature = "editor-toolbar")]
         let hover_hint = self.toolbar_hover.and_then(|id| {
@@ -339,10 +354,16 @@ impl App {
                 pressed_copy,
             )),
             selection: selected_rich,
+            search: self.find.overlay(Target::Rich),
             preedit: (!source_active)
                 .then_some(marked.as_ref())
                 .flatten()
-                .map(|(at, l, width)| (*at, l, *width)),
+                .map(|(at, layout, width, target)| view::PreeditPaint {
+                    origin: *at,
+                    layout,
+                    width: *width,
+                    target: *target,
+                }),
         });
         let source_view = v.source.zip(source).map(|(area, p)| Pane {
             area,
@@ -352,10 +373,16 @@ impl App {
             scrollbar: source_bar,
             code_toolbar: None,
             selection: positions(selection, |at| p.projection.position_at(at)),
+            search: self.find.overlay(Target::Source),
             preedit: source_active
                 .then_some(marked.as_ref())
                 .flatten()
-                .map(|(at, l, width)| (*at, l, *width)),
+                .map(|(at, layout, width, target)| view::PreeditPaint {
+                    origin: *at,
+                    layout,
+                    width: *width,
+                    target: *target,
+                }),
         });
         let toolbar = self.toolbar_state();
         let geometry = if source_active {
@@ -373,10 +400,21 @@ impl App {
                 )
             })
         };
+        let composition_caret = marked.as_ref().and_then(|(_, layout, _, target)| {
+            let (area, line) = geometry?;
+            let (_, focus) = (*target)?;
+            let cursor = layout.selection_caret_line(focus, false)?;
+            // The composition is painted at the same document point with 5 px
+            // left padding, so translate the system caret by that offset.
+            Some((area, cursor.with_offset((line.left + 5., line.top))))
+        });
         let caret = self.native_caret.as_mut().unwrap();
-        let placement = geometry
-            .filter(|_| self.toolbar_focus.is_none() && selection.range().is_empty())
-            .and_then(|(area, line)| caret.placement(line, area, v.scale));
+        let caret_geometry = if self.preedit.marked().is_some() {
+            composition_caret
+        } else {
+            geometry.filter(|_| self.toolbar_focus.is_none() && selection.range().is_empty())
+        };
+        let placement = caret_geometry.and_then(|(area, line)| caret.placement(line, area, v.scale));
         let surface = self.surface.as_mut().unwrap();
         caret.present(placement, || {
             view::paint(
@@ -390,6 +428,7 @@ impl App {
                     source: source_view,
                     editing_source: source_active,
                     status,
+                    preedit_style: self.presentation.preedit_style,
                     toolbar,
                     #[cfg(feature = "editor-toolbar")]
                     toolbar_config: &self.toolbar_config,
@@ -410,13 +449,15 @@ impl App {
             source: source.map(|p| (p.generation, self.source_scroll)),
         });
         let w = self.window.as_ref().unwrap();
-        if let Some((area, line)) = geometry {
-            // IME candidate positioning uses exactly the line geometry supplied to the native caret.
-            if line.left >= area.left
-                && line.left < area.right
-                && line.top >= area.top
-                && line.bottom <= area.bottom
-            {
+        if self.preedit.may_place_candidate() {
+            let visible = |&(area, line): &(Rect, Rect)| {
+                line.left >= area.left
+                    && line.left < area.right
+                    && line.top >= area.top
+                    && line.bottom <= area.bottom
+            };
+            if let Some((_, line)) = composition_caret.filter(visible).or(geometry.filter(visible)) {
+                // Position a per-window native candidate popup, never a custom IME UI.
                 w.set_ime_cursor_area(
                     LogicalPosition::new(line.left, line.top),
                     LogicalSize::new(2., line.height()),
@@ -428,7 +469,7 @@ impl App {
         }
         self.present_accessibility(v);
         if self.view_updates.is_observed() {
-            self.view_updates.publish(EditorViewState {
+            let view = EditorViewState {
                 mode: self.mode,
                 read_only: self.editor.is_read_only(),
                 focus: if self.toolbar_focus.is_some() {
@@ -440,6 +481,14 @@ impl App {
                 },
                 source_scroll_y: v.source.map(|_| self.source_scroll),
                 rendered_scroll_y: self.mode.has_rich().then_some(self.rich_scroll),
+            };
+            let shown = self.displayed.as_ref();
+            self.view_updates.publish_scoped(EditorViewSnapshot {
+                document: self.editor.document_token(),
+                view,
+                pending_format: self.editor.visual_typing(),
+                source_presented: shown.is_some_and(|p| p.source.is_some()),
+                rendered_presented: shown.is_some_and(|p| p.rich.is_some()),
             });
         }
         Ok(())

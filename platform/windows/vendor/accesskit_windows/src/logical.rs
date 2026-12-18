@@ -3,7 +3,7 @@
 
 #![allow(non_upper_case_globals)]
 
-use accesskit::NodeId;
+use accesskit::{NodeId, Role};
 use accesskit_consumer::{NodeRef, TextPosition, TextRange};
 use std::{collections::HashMap, ops::Range, sync::Arc};
 
@@ -14,6 +14,7 @@ pub trait LogicalDocument: Send + Sync {
     fn text(&self, range: Range<i32>) -> Option<String>;
     fn unit(&self, offset: i32, unit: ReadingUnit) -> Option<Range<i32>>;
     fn offset(&self, owner: [usize; 2], utf16: usize) -> Option<i32>;
+    fn break_len(&self, _owner: [usize; 2]) -> i32 { 1 }
 }
 
 #[derive(Clone, Copy)]
@@ -39,6 +40,8 @@ pub enum LogicalAction {
 /// Snapshot of the stable source and this frame's mapping to measured text.
 pub struct LogicalProjection {
     pub(crate) document: Arc<dyn LogicalDocument>,
+    root: Option<NodeId>,
+    pub(crate) selection: Option<Arc<dyn Fn() -> Option<Range<i32>> + Send + Sync>>,
     runs: HashMap<NodeId, LogicalRun>,
     pub(crate) notify: Arc<dyn Fn(LogicalAction) + Send + Sync>,
 }
@@ -51,9 +54,29 @@ impl LogicalProjection {
     ) -> Self {
         Self {
             document,
+            root: None,
+            selection: None,
             runs: runs.into_iter().map(|run| (run.node, run)).collect(),
             notify: Arc::new(notify),
         }
+    }
+
+    /// Bind this transcript to one specific control in a multi-pane HWND.
+    pub fn for_root(mut self, root: NodeId) -> Self {
+        self.root = Some(root);
+        self
+    }
+
+    pub fn with_selection(mut self, selection: Option<Arc<dyn Fn() -> Option<Range<i32>> + Send + Sync>>) -> Self {
+        self.selection = selection;
+        self
+    }
+
+    pub(crate) fn belongs_to(&self, node: &NodeRef) -> bool {
+        self.root.map_or_else(
+            || node.role() == Role::Document,
+            |root| node.tree_state.locate_node(node.id()).is_some_and(|(id, _)| id == root),
+        )
     }
 
     pub(crate) fn offset(&self, position: TextPosition) -> Option<i32> {
@@ -66,7 +89,7 @@ impl LogicalProjection {
         let after_break = raw.character_index + 1 == run.offsets.len()
             && raw.character_index > 0
             && run.offsets[raw.character_index - 1] == offset;
-        origin.checked_add(i32::from(after_break))
+        origin.checked_add(if after_break { self.document.break_len(run.owner) } else { 0 })
     }
 
     pub(crate) fn range_offsets(&self, range: &TextRange) -> Option<Range<i32>> {

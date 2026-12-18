@@ -13,7 +13,7 @@ use jade_markdown::{
     platform::windows::caret::NativeCaret,
     skia::{Font, FontMgr, FontStyle},
 };
-use std::{error::Error, fs, path::PathBuf, sync::Arc};
+use std::{error::Error, path::PathBuf, sync::Arc};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     IDNO, IDYES, MB_DEFBUTTON3, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_YESNOCANCEL, MessageBoxW,
 };
@@ -31,10 +31,20 @@ use winit::{
 mod accessibility;
 #[path = "context_menu.rs"]
 mod context_menu;
+#[path = "find_native.rs"]
+mod find_native;
+#[path = "find_panel.rs"]
+mod find_panel;
 #[path = "frame.rs"]
 mod frame;
+#[path = "ime.rs"]
+mod ime;
 #[path = "input.rs"]
 mod input;
+#[path = "key_gestures.rs"]
+mod key_gestures;
+#[path = "object_properties.rs"]
+mod object_properties;
 #[path = "outline.rs"]
 mod outline;
 #[path = "render_actions.rs"]
@@ -53,6 +63,7 @@ pub(super) const UI_LANGUAGE: jade_markdown::editor::EditorLanguage =
 
 pub enum Wake {
     Accessibility(Request),
+    Find(find_panel::FindAction),
     #[cfg(test)]
     Probe(native_uia_test::Probe),
 }
@@ -77,15 +88,18 @@ struct Presented {
 }
 
 struct App {
+    find: find_panel::FindUi,
     // Drop the UIA subclass and window resources before destroying the HWND.
     accessibility: Option<accessibility::Bridge>,
     native_caret: Option<NativeCaret>,
     surface: Option<Surface>,
     window: Option<Arc<Window>>,
     proxy: EventLoopProxy<Wake>,
+    #[cfg(test)]
+    typing_test_time: Option<std::time::Duration>,
     hwnd: isize,
     file: Option<PathBuf>,
-    file_snapshot: Option<files::FileVersion>,
+    file_snapshot: Option<files::FileSnapshot>,
     editor: Editor,
     renderer: Renderer,
     presentation: EditorPresentation,
@@ -107,6 +121,7 @@ struct App {
     source_scroll: f32,
     reveal: Option<usize>,
     pointer: [f32; 2],
+    click_sequence: key_gestures::ClickSequence,
     mods: ModifiersState,
     drag: Option<Drag>,
     pressed_button: Option<view::ControlId>,
@@ -131,7 +146,7 @@ struct App {
     divider_drag: Option<f32>,
     preview_selection: Option<(TextPosition, TextPosition)>,
     blocked: Option<usize>,
-    preedit: Option<String>,
+    preedit: ime::Session,
     render_press: Option<render_actions::PressedRenderAction>,
     copy_hover: Option<usize>,
     #[cfg(test)]
@@ -165,17 +180,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .collect::<Vec<_>>()
         .into_iter()
         .next();
-    let editor = match &file {
-        Some(path) => Editor::from_utf8(fs::read(path)?)?,
-        None => Editor::new(SAMPLE.into()),
+    let (editor, file_snapshot) = match &file {
+        Some(path) => {
+            let (bytes, snapshot) = files::FileSnapshot::read(path)?;
+            (Editor::from_utf8(bytes)?, Some(snapshot))
+        }
+        None => (Editor::new(SAMPLE.into()), None),
     };
     if editor.source().contains('\0') {
         return Err("The editor cannot open files containing NUL.".into());
     }
-    let file_snapshot = file
-        .as_ref()
-        .map(|_| files::FileVersion::from_bytes(editor.source().as_bytes()))
-        .transpose()?;
     let event_loop = EventLoop::<Wake>::with_user_event().build()?;
     let mut app = App::new(editor, file, event_loop.create_proxy());
     app.file_snapshot = file_snapshot;
@@ -244,11 +258,14 @@ impl App {
         presentation: EditorPresentation,
     ) -> Self {
         Self {
+            find: Default::default(),
             accessibility: None,
             native_caret: None,
             surface: None,
             window: None,
             proxy,
+            #[cfg(test)]
+            typing_test_time: None,
             hwnd: 0,
             file,
             file_snapshot: None,
@@ -272,6 +289,7 @@ impl App {
             source_scroll: 0.,
             reveal: None,
             pointer: [0., 0.],
+            click_sequence: key_gestures::ClickSequence::default(),
             mods: ModifiersState::empty(),
             drag: None,
             pressed_button: None,
@@ -296,7 +314,7 @@ impl App {
             divider_drag: None,
             preview_selection: None,
             blocked: None,
-            preedit: None,
+            preedit: ime::Session::default(),
             render_press: None,
             copy_hover: None,
             #[cfg(test)]
@@ -337,7 +355,7 @@ impl App {
         self.accessibility = Some(accessibility::Bridge::new(handle.hwnd, self.proxy.clone()));
         self.surface = Some(Surface::new(window.clone(), self.hwnd)?);
         self.window = Some(window.clone());
-        window.set_ime_allowed(true);
+        window.set_ime_allowed(false);
         self.update_title();
         if visible {
             window.set_visible(true);
@@ -383,12 +401,11 @@ impl App {
 
     fn set_active(&mut self, target: Target) {
         if self.active != target {
+            self.editor.end_typing_group();
             self.context_epoch = self.context_epoch.wrapping_add(1);
             self.active = target;
             self.clear_caret();
-            if let Some(w) = &self.window {
-                w.set_ime_allowed(self.editable());
-            }
+            self.sync_ime();
         }
     }
 
@@ -421,12 +438,8 @@ impl App {
         }
         self.context_epoch = self.context_epoch.wrapping_add(1);
         self.editor.set_read_only(value);
-        // Uncommitted composition is not part of the saved document.
-        self.preedit = None;
         self.clear_caret();
-        if let Some(w) = &self.window {
-            w.set_ime_allowed(self.editable() && self.toolbar_focus.is_none());
-        }
+        self.sync_ime();
         self.update_title();
         self.redraw();
     }
@@ -463,6 +476,7 @@ impl App {
         self.outline_jump = None;
         self.displayed = None;
         self.blocked = None;
+        self.sync_ime();
         self.notice.clear();
         self.update_title();
         self.redraw();
@@ -479,6 +493,7 @@ impl App {
         }
         self.clear_caret();
         self.context_epoch = self.context_epoch.wrapping_add(1);
+        self.editor.end_typing_group();
         self.editor.clear_visual_typing();
         self.toolbar_focus = None;
         let previous = self.mode;
@@ -504,9 +519,9 @@ impl App {
             let original = self.editor.selection();
             let projection = self.ensure_visual_projection();
             let resolve = |at| {
-                projection
-                    .position_at(at)
-                    .map(|_| at)
+                (projection.table_position_at(&self.editor, at).is_some()
+                    || projection.code_position_at(&self.editor, at).is_some()
+                    || projection.position_at(at).is_some()).then_some(at)
                     .or_else(|| {
                         projection
                             .nearest_position(at)
@@ -525,9 +540,7 @@ impl App {
         } else {
             self.set_active(Target::Rich);
         }
-        if let Some(w) = &self.window {
-            w.set_ime_allowed(self.editable());
-        }
+        self.sync_ime();
         self.reveal =
             (viewport_anchor.is_none() && self.editable()).then_some(self.editor.selection().focus);
         if !(previous.rich_read_only() && mode.rich_read_only()) {
@@ -594,18 +607,17 @@ impl App {
         if !self.confirm_leaving_document() {
             return;
         }
-        let loaded = fs::read(&path)
+        let loaded = files::FileSnapshot::read(&path)
             .map_err(|e| e.to_string())
-            .and_then(|bytes| {
-                let version = files::FileVersion::from_bytes(&bytes).map_err(|e| e.to_string())?;
+            .and_then(|(bytes, snapshot)| {
                 let editor = Editor::from_utf8(bytes).map_err(|e| e.to_string())?;
-                Ok((editor, version))
+                Ok((editor, snapshot))
             });
         match loaded {
-            Ok((mut editor, version)) if !editor.source().contains('\0') => {
+            Ok((mut editor, snapshot)) if !editor.source().contains('\0') => {
                 editor.set_read_only(self.editor.is_read_only());
                 self.file = Some(path);
-                self.file_snapshot = Some(version);
+                self.file_snapshot = Some(snapshot);
                 self.editor = editor;
                 self.document_serial = self.document_serial.wrapping_add(1);
                 self.outline = None;
@@ -617,7 +629,6 @@ impl App {
                 self.source_page = None;
                 self.rich_scroll = 0.;
                 self.source_scroll = 0.;
-                self.preedit = None;
                 self.changed();
             }
             Ok(_) => self.notice = "This file contains NUL and was not opened.".into(),
@@ -647,20 +658,23 @@ impl App {
         let Some(path) = selected else {
             return false;
         };
-        let same_file = self.file.as_deref() == Some(path.as_path());
-        let expected = if same_file {
-            let Some(version) = self.file_snapshot else {
+        self.persist_selected(path)
+    }
+
+    fn persist_selected(&mut self, path: PathBuf) -> bool {
+        let current = if let Some(current) = self.file.as_deref() {
+            let Some(snapshot) = self.file_snapshot else {
                 self.notice = "无法确认原文件版本。请另存为其他文件。".into();
                 self.redraw();
                 return false;
             };
-            Some(version)
+            Some((current, snapshot))
         } else {
             None
         };
-        let saved = match files::save_document(&mut self.editor, &path, expected) {
+        let saved = match files::save_document(&mut self.editor, &path, current) {
             Ok(version) => {
-                if !same_file {
+                if self.file.as_deref() != Some(path.as_path()) {
                     self.page = None;
                     self.displayed = None;
                     self.file = Some(path);
@@ -693,6 +707,7 @@ impl ApplicationHandler<Wake> for App {
     fn user_event(&mut self, _: &ActiveEventLoop, event: Wake) {
         match event {
             Wake::Accessibility(request) => self.accessibility_event(request),
+            Wake::Find(action) => self.find_action(action),
             #[cfg(test)]
             Wake::Probe(_) => unreachable!("probe events are owned by the native test harness"),
         }
@@ -708,7 +723,9 @@ impl ApplicationHandler<Wake> for App {
                     el.exit();
                 }
             }
+            WindowEvent::Moved(_) => self.place_find(),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                self.place_find();
                 self.prepare_scroll_reflow();
                 self.scroll_drag = None;
                 self.displayed = None;
@@ -723,10 +740,12 @@ impl ApplicationHandler<Wake> for App {
                 }
             }
             WindowEvent::Focused(focused) => {
+                self.ime_focus(focused);
                 if !focused {
+                    self.click_sequence.clear();
+                    self.editor.end_typing_group();
                     self.clear_caret();
                     self.end_drag();
-                    self.preedit = None;
                 }
                 self.redraw();
             }
@@ -735,7 +754,10 @@ impl ApplicationHandler<Wake> for App {
                 button: MouseButton::Left,
                 state: ElementState::Pressed,
                 ..
-            } => self.click(),
+            } => {
+                self.click();
+                self.sync_ime();
+            }
             WindowEvent::MouseInput {
                 button: MouseButton::Left,
                 state: ElementState::Released,
@@ -766,6 +788,9 @@ impl ApplicationHandler<Wake> for App {
     }
 }
 
+#[cfg(test)]
+#[path = "history_host_test.rs"]
+mod history_host_test;
 #[cfg(test)]
 #[path = "native_entry_test.rs"]
 mod native_entry_test;

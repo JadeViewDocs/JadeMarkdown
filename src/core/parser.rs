@@ -3,6 +3,8 @@
 use super::{html, model::ListState, Block, Document, Face, Heading, ImageSpec, Kind, Marker, ParseOptions, Run, Script};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use std::ops::Range;
+#[cfg(feature = "editor")]
+use super::model::{InlineSource, InlineSourceKind};
 
 struct Item {
     marker: Option<Marker>,
@@ -27,6 +29,8 @@ struct HtmlFrame {
     name: String,
     effect: HtmlEffect,
     href: Option<String>,
+    #[cfg(feature = "editor")]
+    source: Option<(usize, usize, usize)>,
 }
 
 #[derive(Default)]
@@ -52,6 +56,10 @@ struct Builder {
     block_range: Option<Range<usize>>,
     #[cfg(feature = "editor")]
     item_single_line: bool,
+    #[cfg(feature = "editor")]
+    current_bytes: usize,
+    #[cfg(feature = "editor")]
+    link_origin: Option<(InlineSourceKind, usize, usize, Range<usize>)>,
 }
 
 const BASIC_OPTIONS: Options = Options::ENABLE_TASKLISTS
@@ -146,6 +154,7 @@ impl Builder {
         if let (Some(block), Some(event)) = (self.block_range.as_mut(), self.event_range.as_ref()) {
             block.start = block.start.min(event.start);
             block.end = block.end.max(event.end);
+            self.current_bytes += text.len();
         }
         let block = self.current.as_mut().expect("opened above");
         if let Some(last) = block
@@ -176,6 +185,8 @@ impl Builder {
 
     fn flush(&mut self) {
         if let Some(block) = self.current.take() {
+            #[cfg(feature = "editor")]
+            { self.current_bytes = 0; }
             if !block.runs.is_empty()
                 || block.marker.is_some()
                 || matches!(block.kind, Kind::Rule | Kind::Image(_))
@@ -185,6 +196,15 @@ impl Builder {
                     origins.push(self.block_range.take().unwrap_or_default());
                 }
                 self.document.blocks.push(block);
+            }
+        }
+    }
+
+    #[cfg(feature = "editor")]
+    fn record_inline(&mut self, kind: InlineSourceKind, start: usize, raw: Option<Range<usize>>) {
+        if let (Some(block), Some(raw)) = (self.current.as_mut(), raw) {
+            if self.origins.is_some() && start <= self.current_bytes {
+                block.inline_sources.push(InlineSource { kind, raw, displayed: start..self.current_bytes });
             }
         }
     }
@@ -232,6 +252,13 @@ impl Builder {
             html::InlineAction::End { name } => {
                 if let Some(pos) = self.html.iter().rposition(|frame| frame.name == name) {
                     let closing_link = self.html[pos].effect == HtmlEffect::Link;
+                    #[cfg(feature = "editor")]
+                    if let Some((block, display, start)) = self.html[pos].source {
+                        if block == self.document.blocks.len() {
+                            let raw = self.event_range.as_ref().map(|end| start..end.end);
+                            self.record_inline(InlineSourceKind::Html, display, raw);
+                        }
+                    }
                     self.html.truncate(pos);
                     if closing_link {
                         self.next_link_start = self.html_link().is_some();
@@ -242,12 +269,17 @@ impl Builder {
     }
 
     fn inline_start(&mut self, name: &str, attrs: &[(String, String)]) {
+        #[cfg(feature = "editor")]
+        let source = self.event_range.as_ref().filter(|_| self.origins.is_some())
+            .map(|raw| (self.document.blocks.len(), self.current_bytes, raw.start));
         if self.in_drop() {
             if is_drop_element(name) {
                 self.html.push(HtmlFrame {
                     name: name.to_owned(),
                     effect: HtmlEffect::Drop,
                     href: None,
+                    #[cfg(feature = "editor")]
+                    source,
                 });
             }
             return;
@@ -269,6 +301,8 @@ impl Builder {
                 name: name.to_owned(),
                 effect,
                 href: None,
+                #[cfg(feature = "editor")]
+                source,
             });
             return;
         }
@@ -280,6 +314,8 @@ impl Builder {
                         name: name.to_owned(),
                         effect: HtmlEffect::Link,
                         href: Some(href),
+                        #[cfg(feature = "editor")]
+                        source,
                     });
                     self.next_link_start = true;
                 }
@@ -384,19 +420,40 @@ impl Builder {
             Event::End(TagEnd::Emphasis) => self.italic = self.italic.saturating_sub(1),
             Event::Start(Tag::Strikethrough) => self.strike += 1,
             Event::End(TagEnd::Strikethrough) => self.strike = self.strike.saturating_sub(1),
-            Event::Start(Tag::Link { dest_url, .. }) => {
+            Event::Start(Tag::Link { dest_url, link_type, .. }) => {
+                #[cfg(not(feature = "editor"))]
+                let _ = link_type;
+                #[cfg(feature = "editor")]
+                if self.origins.is_some() {
+                    let kind = if link_type == pulldown_cmark::LinkType::Inline { InlineSourceKind::InlineLink } else { InlineSourceKind::Link };
+                    self.link_origin = self.event_range.clone().map(|raw| (kind, self.document.blocks.len(), self.current_bytes, raw));
+                }
                 self.link = Some(dest_url.into_string());
                 self.next_link_start = true;
             }
             Event::End(TagEnd::Link) => {
+                #[cfg(feature = "editor")]
+                if let Some((kind, block, start, raw)) = self.link_origin.take() {
+                    if block == self.document.blocks.len() {
+                        self.record_inline(kind, start, Some(raw));
+                    }
+                }
                 self.link = None;
                 self.next_link_start = self.html_link().is_some();
             }
-            Event::FootnoteReference(label) => self.push(&format!("[{label}]"), false),
+            Event::FootnoteReference(label) => {
+                #[cfg(feature = "editor")]
+                let start = self.current_bytes;
+                self.push(&format!("[{label}]"), false);
+                #[cfg(feature = "editor")]
+                self.record_inline(InlineSourceKind::Footnote, start, self.event_range.clone());
+            }
             Event::Start(Tag::FootnoteDefinition(label)) => {
                 self.flush();
                 self.open(Kind::Paragraph);
                 self.push(&format!("[{label}]: "), false);
+                #[cfg(feature = "editor")]
+                self.record_inline(InlineSourceKind::Footnote, 0, self.event_range.clone());
             }
             Event::End(TagEnd::FootnoteDefinition) => self.flush(),
             Event::Start(Tag::List(start)) => {
@@ -417,6 +474,9 @@ impl Builder {
                 let marker = {
                     let mut marker = marker;
                     marker.source_single_line = self.item_single_line;
+                    if self.origins.is_some() {
+                        marker.source_item = self.event_range.clone();
+                    }
                     marker
                 };
                 self.items.push(Item {
@@ -433,19 +493,42 @@ impl Builder {
                 self.items.pop();
             }
             Event::TaskListMarker(checked) => {
-                if let Some(block) = self.current.as_mut() {
-                    Marker::set_task(&mut block.marker, checked);
+                let marker = if let Some(block) = self.current.as_mut() {
+                    &mut block.marker
                 } else if let Some(item) = self.items.last_mut() {
-                    Marker::set_task(&mut item.marker, checked);
+                    &mut item.marker
+                } else {
+                    return;
+                };
+                let _marker = Marker::set_task(marker, checked);
+                #[cfg(feature = "editor")]
+                if self.origins.is_some() {
+                    _marker.source_task_marker = self
+                        .event_range
+                        .as_ref()
+                        .filter(|range| range.len() == 3)
+                        .map(|range| range.start);
                 }
             }
             Event::Text(text) => self.push(&text, false),
-            Event::Code(text) => self.push(&text, true),
+            Event::Code(text) => {
+                #[cfg(feature = "editor")]
+                let start = self.current_bytes;
+                self.push(&text, true);
+                #[cfg(feature = "editor")]
+                self.record_inline(InlineSourceKind::Code, start, self.event_range.clone());
+            }
             Event::InlineHtml(raw) => {
+                #[cfg(feature = "editor")]
+                let (block, start) = (self.document.blocks.len(), self.current_bytes);
                 if self.options.html {
                     self.inline_html(&raw);
                 } else {
                     self.push(&raw, false);
+                }
+                #[cfg(feature = "editor")]
+                if self.document.blocks.len() == block {
+                    self.record_inline(InlineSourceKind::Html, start, self.event_range.clone());
                 }
             }
             Event::SoftBreak => self.push(" ", false),

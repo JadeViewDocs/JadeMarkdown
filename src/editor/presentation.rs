@@ -1,13 +1,42 @@
 //! Bind a host's existing reader settings to both rendered editor views.
 //! Font fallback belongs to the same caller-configured Renderer, not to this type.
 use super::{Editor, SourceDocument, VisualDocument};
-use crate::{ParseOptions, Theme};
+use crate::{ParseOptions, SelectionStyle, Theme, skia::Color};
+
+/// Appearance of the provisional composition text painted inside an editor.
+/// These decorations do not affect the operating system's IME candidate popup.
+#[derive(Clone, Copy, Debug)]
+pub struct EditorPreeditStyle {
+    /// Background behind the whole provisional string. `None` skips it.
+    pub background: Option<Color>,
+    /// Underline below the whole provisional string. `None` skips it.
+    pub underline: Option<Color>,
+    /// Highlight of a nonempty marked clause (when reported by the IME).
+    /// This is independent of the editor's ordinary text selection.
+    pub marked_clause: Option<SelectionStyle>,
+}
+
+impl Default for EditorPreeditStyle {
+    fn default() -> Self {
+        Self {
+            background: Some(Color::from_rgb(231, 241, 253)),
+            underline: Some(Color::from_rgb(29, 91, 175)),
+            marked_clause: Some(SelectionStyle {
+                enabled: true,
+                background: Color::from_argb(112, 88, 166, 255),
+                foreground: None,
+            }),
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct EditorPresentation {
     /// Exactly the same Theme that the host uses in its Reader.
     pub rendered_theme: Theme,
     pub parse_options: ParseOptions,
+    /// Inline IME decorations shared by the source and visual views.
+    pub preedit_style: EditorPreeditStyle,
     /// Optional explicit literal-source override. Rendered views never read it.
     pub source_theme_override: Option<Theme>,
 }
@@ -17,6 +46,7 @@ impl EditorPresentation {
         Self {
             rendered_theme,
             parse_options,
+            preedit_style: EditorPreeditStyle::default(),
             source_theme_override: None,
         }
     }
@@ -129,6 +159,31 @@ mod tests {
         assert_eq!(appearance.rendered_theme.body.size, 18.);
         assert_eq!(appearance.rendered_theme.body_weight, 525);
         assert_ne!(appearance.rendered_theme.ink, Color::GREEN);
+    }
+
+    #[test]
+    fn preedit_decoration_is_independent_of_ordinary_selection() {
+        let mut theme = Theme::light();
+        theme.selection.enabled = false;
+        theme.selection.background = Color::RED;
+        let mut appearance = EditorPresentation::new(theme, ParseOptions::default());
+        assert_eq!(appearance.preedit_style.background, Some(Color::from_rgb(231, 241, 253)));
+        assert_eq!(appearance.preedit_style.underline, Some(Color::from_rgb(29, 91, 175)));
+        assert_ne!(appearance.preedit_style.marked_clause.unwrap().background, Color::RED);
+        appearance.preedit_style = EditorPreeditStyle {
+            background: None,
+            underline: Some(Color::GREEN),
+            marked_clause: None,
+        };
+        for source in [true, false] {
+            let (_, layout_theme) = appearance.preedit("候选", None, source);
+            assert!(layout_theme.selection.enabled);
+            assert_eq!(appearance.preedit_style.underline, Some(Color::GREEN));
+            assert!(appearance.preedit_style.marked_clause.is_none());
+        }
+        assert!(!appearance.rendered_theme.selection.enabled);
+        assert!(!appearance.source_theme().selection.enabled);
+        assert_eq!(appearance.rendered_theme.selection.background, Color::RED);
     }
 
     #[test]

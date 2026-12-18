@@ -9,14 +9,16 @@ pub(super) use jade_markdown::editor::toolbar::FormatAvailability as FormatButto
 use jade_markdown::{
     TextPosition,
     editor::{
-        ClipboardSurface, Editor, FormatSurface, MarkdownCommand, Selection, VisualDocument,
+        ClipboardSurface, EditError, Editor, EditorCommand, EditorCommandError, EditorCommandOutcome,
+        FormatSurface, MarkdownCommand, Selection, VisualDocument,
         VisualInput, VisualPosition, adjacent_grapheme,
         context_menu::{ContextMenuTrigger, EditorAction},
     },
     platform::windows::clipboard,
 };
+use std::{sync::OnceLock, time::Instant};
 use winit::{
-    event::{ElementState, Ime, KeyEvent},
+    event::{ElementState, KeyEvent},
     keyboard::{Key, NamedKey},
     window::CursorIcon,
 };
@@ -28,6 +30,7 @@ pub(super) struct FormatStamp {
     selection: Selection,
     source: bool,
     projection: Option<u64>,
+    pending: jade_markdown::editor::VisualTyping,
 }
 
 impl App {
@@ -44,10 +47,20 @@ impl App {
         }
     }
 
+    fn layout_hit(&self, target: Target, layout: &jade_markdown::Layout, point: [f32; 2]) -> Option<TextPosition> {
+        if target == Target::Rich && self.mode == Mode::Visual {
+            layout.editor_table_cell_hit(point)
+                .or_else(|| layout.editor_code_hit(point))
+                .or_else(|| layout.hit(point))
+        } else {
+            layout.hit(point)
+        }
+    }
+
     pub(super) fn hit(&self, target: Target) -> Option<TextPosition> {
         let (layout, area, offset) = self.committed_pane(target)?;
         let point = view::document_point(area, self.pointer, offset)?;
-        let hit = layout.hit(point)?;
+        let hit = self.layout_hit(target, layout, point)?;
         if target == Target::Source {
             // A point below the last line still addresses its end, as in a text editor.
             return Some(hit);
@@ -63,17 +76,41 @@ impl App {
         hit: TextPosition,
         trailing: bool,
     ) -> Option<usize> {
-        let p = VisualPosition::from_reader(hit, 0)?;
         match target {
-            Target::Source => self.source_page.as_ref()?.projection.source_at(p, trailing),
-            Target::Rich => self.page.as_ref()?.projection.source_at(p, trailing),
+            Target::Source => self.source_page.as_ref()?.projection.source_at(
+                VisualPosition::from_reader(hit, 0)?,
+                trailing,
+            ),
+            Target::Rich => {
+                let page = self.page.as_ref()?;
+                // Semantic selections can name offscreen cells and code lines
+                // before their geometry exists. The projection proves the
+                // storage range; the pointer path checks painted bounds.
+                page.projection.table_source_hit(&self.editor, hit, trailing)
+                    .or_else(|| page.projection.code_source_hit(&self.editor, hit, trailing))
+                    .or_else(|| page.projection.source_at(VisualPosition::from_reader(hit, 0)?, trailing))
+            }
         }
     }
 
     pub(super) fn pointer_text_at(&self, target: Target, hit: TextPosition) -> Option<usize> {
         if target == Target::Rich && self.mode == Mode::Visual {
-            let p = VisualPosition::from_reader(hit, 0)?;
-            self.page.as_ref()?.projection.editable_source_hit(p, false)
+            let page = self.page.as_ref()?;
+            let layout = page.layout()?;
+            let cell = layout.editor_table_cell_bounds(hit);
+            if let Some(bounds) = cell.or_else(|| layout.editor_code_body_bounds(hit)) {
+                let (_, area, scroll) = self.committed_pane(target)?;
+                let [x, y] = view::document_point(area, self.pointer, scroll)?;
+                if !(bounds.left..bounds.right).contains(&x) || !(bounds.top..bounds.bottom).contains(&y) {
+                    return None;
+                }
+                return if cell.is_some() {
+                    page.projection.table_source_hit(&self.editor, hit, false)
+                } else {
+                    page.projection.code_source_hit(&self.editor, hit, false)
+                };
+            }
+            page.projection.editable_source_hit(VisualPosition::from_reader(hit, 0)?, false)
         } else {
             self.text_at(target, hit, false)
         }
@@ -90,6 +127,7 @@ impl App {
                 if let Some(focus) = self
                     .hit(target)
                     .and_then(|p| self.text_at(target, p, false))
+                    .or_else(|| self.visual_blank_hit(target))
                 {
                     let _ = self.editor.set_selection(Selection { anchor, focus });
                 }
@@ -104,6 +142,7 @@ impl App {
             return;
         };
         self.pointer = [x as f32 / view.scale, y as f32 / view.scale];
+        self.click_sequence.moved([x as f32, y as f32]);
         let hovered = self.toolbar_control_at(view);
         if self.toolbar_hover != hovered {
             self.toolbar_hover = hovered;
@@ -190,10 +229,12 @@ impl App {
         if self.preedit.is_some() {
             return;
         }
+        self.editor.end_typing_group();
         let Some(v) = self.viewport() else {
             return;
         };
         if let Some(button) = self.toolbar_control_at(v) {
+            self.click_sequence.clear();
             if self.toolbar_control_enabled(button) {
                 self.pressed_button = Some(button);
                 self.redraw();
@@ -218,9 +259,16 @@ impl App {
         self.focus_accessible_document();
         self.reveal = None;
         if target == Target::Rich && self.press_render_action() {
+            self.click_sequence.clear();
             return;
         }
         if let Some(hit) = self.hit(target) {
+            if target == Target::Rich && self.rendered_read_only() {
+                self.focus_accessible_pointer(hit, v.scale);
+            }
+            if self.select_repeated_click(target, hit) {
+                return;
+            }
             if self.rendered_read_only() && target == Target::Rich {
                 if self.mode == Mode::Visual {
                     if let Some(at) = self.text_at(target, hit, false) {
@@ -228,11 +276,7 @@ impl App {
                     } else {
                         self.preview_selection = Some((hit, hit));
                         self.drag = Some(Drag::Preview(hit));
-                        self.blocked = self
-                            .page
-                            .as_ref()
-                            .and_then(|p| p.projection.source_range(hit.block()))
-                            .map(|r| r.start);
+                        self.blocked = self.protected_rendered_caret(hit);
                     }
                 } else {
                     self.preview_selection = Some((hit, hit));
@@ -241,33 +285,68 @@ impl App {
             } else if let Some(source) = self.pointer_text_at(target, hit) {
                 self.point_source(target, source);
             } else if self.mode == Mode::Visual {
-                self.blocked = self
-                    .page
-                    .as_ref()
-                    .and_then(|p| p.projection.source_range(hit.block()))
-                    .map(|r| r.start);
+                self.preview_selection = Some((hit, hit));
+                self.drag = Some(Drag::Preview(hit));
+                self.blocked = self.protected_rendered_caret(hit)
+                    .or(Some(self.editor.selection().focus));
                 self.notice = "此内容暂不支持直接编辑，可切换到源码。".into();
             }
-        } else if self.mode == Mode::Visual
-            && self
-                .displayed
-                .is_some_and(|p| p.revision == self.editor.revision())
-        {
-            let end = self.editor.source().len();
-            let saved = self.editor.selection();
-            if self.editor.set_selection(Selection::caret(end)).is_ok() {
-                if self
-                    .page
-                    .as_ref()
-                    .is_some_and(|p| p.projection.accepts_text(&self.editor))
-                {
-                    self.point_source(target, end);
-                } else {
-                    let _ = self.editor.set_selection(saved);
-                }
-            }
+        } else if let Some(edge) = self.visual_blank_hit(target) {
+            self.click_sequence.clear();
+            self.point_source(target, edge);
+            self.reveal = Some(edge);
         }
         self.redraw();
+    }
+
+    fn visual_blank_hit(&self, target: Target) -> Option<usize> {
+        if target != Target::Rich || self.mode != Mode::Visual || self.editor.is_read_only() {
+            return None;
+        }
+        let (layout, area, scroll) = self.committed_pane(target)?;
+        let page = self.page.as_ref()?;
+        let [x, y] = view::document_point(area, self.pointer, scroll)?;
+        // Exclude the outside gutters; the toolbar, footer, divider and any
+        // painted scrollbar are already excluded by the normal click path.
+        if !(page.theme.margin * 0.5..area.width() - page.theme.margin * 0.5).contains(&x) {
+            return None;
+        }
+        let start = self.editor.editable_start();
+        let end = self.editor.source().len();
+        if let Some(first) = layout.block_bounds(0) {
+            if y < first.start {
+                // Use the first editable glyph edge, not a heading/list marker
+                // at the start of its raw source. Do not jump past a protected block.
+                return page.projection
+                    .editable_source_hit(VisualPosition { block: 0, utf16: 0 }, false)
+                    .filter(|&at| page.projection.accepts_source_selection(&self.editor, Selection::caret(at)));
+            }
+        } else if page.ready() && self.editor.source()[start..].trim().is_empty() {
+            let first_row = self.visual_tail_caret(start)?;
+            return Some(if y < first_row.bottom { start } else { end });
+        }
+        let next = layout.block_at(y);
+        if let Some(previous) = next.checked_sub(1).and_then(|i| layout.block_bounds(i)) {
+            if layout.block_top(next).is_some_and(|top| y >= previous.end && y < top) {
+                return page.projection.blank_caret_between_blocks(&self.editor, next);
+            }
+        }
+        // content_bottom() alone only describes the measured prefix until the
+        // layout job finishes. It must never send an early click to raw EOF.
+        if page.ready() && y >= layout.content_bottom()
+            && (page.projection.trailing_blank_slot(&self.editor, end).is_some()
+                || page.projection.accepts_source_selection(&self.editor, Selection::caret(end)))
+        {
+            return Some(end);
+        }
+        None
+    }
+
+    pub(super) fn protected_rendered_caret(&self, hit: TextPosition) -> Option<usize> {
+        let page = self.page.as_ref()
+            .filter(|page| page.projection.revision() == self.editor.revision())?;
+        page.projection.source_target_at(&self.editor, hit).map(|target| target.caret)
+            .or_else(|| page.projection.source_range(hit.block()).map(|raw| raw.start))
     }
 
     fn point_source(&mut self, target: Target, at: usize) {
@@ -287,14 +366,18 @@ impl App {
 
     #[cfg(feature = "editor-toolbar")]
     fn formats(&self) -> FormatButtons {
-        if self.preedit.is_some() || !self.editable() {
+        let Some(surface) = self
+            .editor_command_context(self.active, false)
+            .format_surface(&self.editor)
+        else {
             return FormatButtons::default();
-        }
-        let source = self.editing_source();
+        };
+        let source = matches!(surface, FormatSurface::Source);
         let stamp = FormatStamp {
             revision: self.editor.revision(),
             selection: self.editor.selection(),
             source,
+            pending: self.editor.visual_typing(),
             projection: (!source)
                 .then(|| self.page.as_ref().map(|p| p.projection.revision()))
                 .flatten(),
@@ -304,20 +387,10 @@ impl App {
                 return result;
             }
         }
-        let surface = if source {
-            Some(FormatSurface::Source)
-        } else {
-            self.page
-                .as_ref()
-                .map(|page| FormatSurface::Visual(&page.projection))
-        };
-        let result = surface.map_or_else(FormatButtons::default, |surface| {
-            FormatButtons::for_selection(&self.editor, surface)
-        });
+        let result = FormatButtons::for_selection(&self.editor, surface);
         self.format_buttons.set(Some((stamp, result)));
         result
     }
-
     pub(super) fn toolbar_state(&self) -> ToolbarState {
         ToolbarState {
             mode: self.mode,
@@ -329,9 +402,9 @@ impl App {
             pressed: self.pressed_button.and_then(view::as_builtin),
             focused: self.toolbar_focus.and_then(view::as_builtin),
             #[cfg(feature = "editor-toolbar")]
-            undo: self.history_available() && self.editor.can_undo(),
+            undo: self.history_available(false),
             #[cfg(feature = "editor-toolbar")]
-            redo: self.history_available() && self.editor.can_redo(),
+            redo: self.history_available(true),
             #[cfg(feature = "editor-toolbar")]
             formats: self.formats(),
             #[cfg(feature = "editor-toolbar")]
@@ -426,38 +499,39 @@ impl App {
         }
     }
 
-    fn history_available(&self) -> bool {
-        !self.editor.is_read_only()
-            && self.preedit.is_none()
-            && (self.mode == Mode::Visual || self.source_focused())
+    fn history_available(&self, redo: bool) -> bool {
+        self.editor_command_context(self.active, false)
+            .history_available(&self.editor, redo)
     }
 
     pub(super) fn history(&mut self, redo: bool) {
-        if !self.history_available() {
-            return;
-        }
-        let changed = if redo {
-            self.editor.redo()
-        } else {
-            self.editor.undo()
-        };
-        if changed {
+        let command = if redo { EditorCommand::Redo } else { EditorCommand::Undo };
+        let ticket = self.editor.interaction_token();
+        // History does not require layout, even when a Visual hit is protected.
+        let context = self.editor_command_context_for(self.active, false, None);
+        if matches!(
+            self.editor.execute_command(&ticket, context, command),
+            Ok(EditorCommandOutcome::DocumentChanged)
+        ) {
             if self.mode == Mode::Split {
                 self.set_active(Target::Source);
             }
             self.changed();
         }
     }
-
     pub(super) fn result(&mut self, result: Result<bool, jade_markdown::editor::EditError>) {
         match result {
             Ok(true) => self.changed(),
             Ok(false) => {}
             Err(error) => {
-                self.notice = if error == jade_markdown::editor::EditError::Unsupported {
-                    "当前选区不适用该命令。复杂格式可在源码中修改。".into()
-                } else {
-                    error.to_string()
+                self.notice = match error {
+                    jade_markdown::editor::EditError::Unsupported => {
+                        "当前选区不适用该命令。复杂格式可在源码中修改。".into()
+                    }
+                    jade_markdown::editor::EditError::HistoryBudgetExceeded => {
+                        "本次修改超出撤销历史上限（4 MiB），文档未改动。".into()
+                    }
+                    _ => error.to_string(),
                 };
                 self.redraw();
             }
@@ -484,7 +558,7 @@ impl App {
             match action {
                 VisualInput::Enter | VisualInput::SoftBreak => self.insert("\n"),
                 VisualInput::Backspace => self.delete(false),
-                VisualInput::Outdent => {}
+                VisualInput::Indent | VisualInput::Outdent => {}
             }
         } else {
             self.visual_edit(|p, editor| p.apply_visual_input(editor, action));
@@ -503,6 +577,19 @@ impl App {
         }
     }
 
+    fn type_text(&mut self, text: &str) {
+        static START: OnceLock<Instant> = OnceLock::new();
+        let now = START.get_or_init(Instant::now).elapsed();
+        #[cfg(test)]
+        let now = self.typing_test_time.unwrap_or(now);
+        if self.editing_source() {
+            let result = self.editor.type_source(text, now);
+            self.result(result);
+        } else {
+            self.visual_edit(|projection, editor| projection.type_text(editor, text, now));
+        }
+    }
+
     pub(super) fn delete(&mut self, forward: bool) {
         if !self.editable() {
             return;
@@ -517,36 +604,43 @@ impl App {
 
     #[cfg(test)]
     pub(super) fn format_available(&self, command: MarkdownCommand) -> bool {
-        if self.preedit.is_some() || !self.editable() {
-            return false;
-        }
-        if self.editing_source() {
-            self.editor.can_format(FormatSurface::Source, command)
-        } else {
-            self.page.as_ref().is_some_and(|page| {
-                self.editor
-                    .can_format(FormatSurface::Visual(&page.projection), command)
-            })
-        }
+        self.editor_command_context(self.active, false)
+            .format_available(&self.editor, command)
     }
-
     pub(super) fn format(&mut self, command: MarkdownCommand) {
         if self.preedit.is_some() || !self.editable() {
             return;
         }
-        if self.editing_source() {
-            let result = self.editor.format(FormatSurface::Source, command);
-            self.result(result);
-        } else {
+        let visual = !self.editing_source();
+        if visual {
             self.notice.clear();
-            self.visual_edit(|page, editor| editor.format(FormatSurface::Visual(page), command));
+        }
+        let projection = visual.then(|| self.ensure_visual_projection());
+        let context = self.editor_command_context_for(self.active, false, projection.as_deref());
+        let ticket = self.editor.interaction_token();
+        let result = self.editor.execute_command(&ticket, context, EditorCommand::Format(command));
+        let legacy = match result {
+            Ok(EditorCommandOutcome::DocumentChanged) => Ok(true),
+            Ok(_) => Ok(false),
+            Err(EditorCommandError::Stale) => Err(EditError::Stale),
+            Err(EditorCommandError::ReadOnly) => Err(EditError::ReadOnly),
+            Err(EditorCommandError::HistoryBudgetExceeded) => Err(EditError::HistoryBudgetExceeded),
+            Err(EditorCommandError::InvalidBoundary) => Err(EditError::InvalidBoundary),
+            Err(_) => Err(EditError::Unsupported),
+        };
+        self.result(legacy);
+        if visual {
             // A caret format can change the checked tools without changing text.
             self.redraw();
         }
     }
-
+    #[cfg(test)]
     pub(super) fn copy_value(&self) -> Option<String> {
-        if self.source_focused() {
+        self.copy_value_from(self.active)
+    }
+
+    pub(super) fn copy_value_from(&self, target: Target) -> Option<String> {
+        if target == Target::Source {
             return self
                 .editor
                 .copy_selection(ClipboardSurface::Source)
@@ -562,7 +656,11 @@ impl App {
     }
 
     pub(super) fn copy(&mut self) -> bool {
-        let Some(text) = self.copy_value() else {
+        self.copy_from(self.active)
+    }
+
+    pub(super) fn copy_from(&mut self, target: Target) -> bool {
+        let Some(text) = self.copy_value_from(target) else {
             return false;
         };
         let result = clipboard::copy_text(self.hwnd, &text);
@@ -647,17 +745,15 @@ impl App {
                 self.preview_selection = None;
             }
         } else if self.rendered_read_only() {
-            self.preview_selection = self
-                .page
-                .as_ref()
-                .and_then(|p| {
-                    p.projection
-                        .all_rendered_selection(&self.editor)
-                        .ok()
-                        .flatten()
-                })
-                .map(|r| (r.anchor, r.focus));
+            self.select_all_preview();
         }
+        self.redraw();
+    }
+
+    pub(super) fn select_all_preview(&mut self) {
+        self.preview_selection = self.page.as_ref()
+            .and_then(|p| p.projection.all_rendered_selection(&self.editor).ok().flatten())
+            .map(|r| (r.anchor, r.focus));
         self.redraw();
     }
 
@@ -677,60 +773,34 @@ impl App {
         }
     }
 
-    fn source_word_edge(&self, forward: bool) -> usize {
-        use unicode_segmentation::UnicodeSegmentation;
-        let start = self.editor.editable_start();
-        let text = &self.editor.source()[start..];
-        let at = self.editor.selection().focus - start;
-        let next = if forward {
-            text[at..]
-                .split_word_bound_indices()
-                .find(|(_, word)| !word.trim().is_empty())
-                .map_or(text.len(), |(i, word)| at + i + word.len())
-        } else {
-            text[..at]
-                .split_word_bound_indices()
-                .rev()
-                .find(|(_, word)| !word.trim().is_empty())
-                .map_or(0, |(i, _)| i)
-        };
-        start + next
-    }
-
-    fn delete_source_word(&mut self, forward: bool) {
-        let s = self.editor.selection();
-        if !s.range().is_empty() {
-            self.delete(forward);
-            return;
-        }
-        let other = self.source_word_edge(forward);
-        let range = other.min(s.focus)..other.max(s.focus);
-        let after = Selection::caret(range.start);
-        let result = self
-            .editor
-            .replace(self.editor.revision(), range, "", after);
-        self.result(result);
-    }
-
     fn horizontal(&mut self, forward: bool, word: bool, extend: bool) {
         let s = self.editor.selection();
         let range = s.range();
+        let word_edge = word
+            .then(|| self.directional_word(s.focus, forward))
+            .flatten()
+            .filter(|&next| next != s.focus);
         let next = if !extend && !range.is_empty() {
             Some(if forward { range.end } else { range.start })
+        } else if word_edge.is_some() {
+            word_edge
         } else if self.editing_source() {
             let start = self.editor.editable_start();
             let text = &self.editor.source()[start..];
-            let at = s.focus - start;
-            if word {
-                Some(self.source_word_edge(forward))
-            } else {
-                adjacent_grapheme(text, at, forward).map(|p| start + p)
-            }
+            adjacent_grapheme(text, s.focus - start, forward).map(|p| start + p)
         } else {
             self.page
                 .as_ref()
                 .filter(|p| p.projection.revision() == self.editor.revision())
-                .and_then(|p| p.projection.step(s.focus, forward))
+                .and_then(|p| {
+                    if p.projection.table_position_at(&self.editor, s.focus).is_some() {
+                        p.projection.step_table_cell(&self.editor, s.focus, forward)
+                    } else if p.projection.code_position_at(&self.editor, s.focus).is_some() {
+                        p.projection.step_code_body(&self.editor, s.focus, forward)
+                    } else {
+                        p.projection.step(s.focus, forward)
+                    }
+                })
         };
         if let Some(next) = next {
             self.set_caret(next, extend);
@@ -748,20 +818,38 @@ impl App {
                 ))
             }),
             Target::Rich => self.page.as_ref().and_then(|p| {
-                Some((
-                    self.rich_caret(self.editor.selection().focus)?,
-                    p.layout()?,
-                    p.theme.body.line,
-                ))
+                let at = self.editor.selection().focus;
+                let caret = self.rich_caret(at)?;
+                let line = if p.projection.code_position_at(&self.editor, at).is_some() {
+                    p.theme.code.line
+                } else {
+                    p.theme.body.line
+                };
+                Some((caret, p.layout()?, line))
             }),
         };
         if let Some((caret, layout, line)) = geometry {
+            if amount.abs() == 1. {
+                let focus = self.editor.selection().focus;
+                let position = match target {
+                    Target::Source => self.source_page.as_ref()
+                        .and_then(|page| page.projection.position_at(focus)?.reader_position(0)),
+                    Target::Rich => self.rich_position_at(focus),
+                };
+                let measured = position
+                    .and_then(|p| layout.editor_adjacent_row(p, caret, amount > 0.))
+                    .and_then(|hit| self.text_at(target, hit, amount > 0.));
+                if let Some(at) = measured.filter(|&at| at != focus) {
+                    self.set_caret(at, extend);
+                    return;
+                }
+            }
             let dy = if amount.abs() == 1. {
                 amount * line
             } else {
                 amount
             };
-            let hit = layout.hit([caret.left, (caret.center_y() + dy).max(0.)]);
+            let hit = self.layout_hit(target, layout, [caret.left, (caret.center_y() + dy).max(0.)]);
             if let Some(at) = hit.and_then(|p| self.text_at(target, p, false)) {
                 self.set_caret(at, extend);
             }
@@ -790,10 +878,17 @@ impl App {
                         }
                         return page.projection.document_edge(end);
                     }
-                    let line = self.rich_caret(self.editor.selection().focus)?;
-                    let hit = page
-                        .layout()?
-                        .hit([if end { page.width } else { 0. }, line.center_y()])?;
+                    let at = self.editor.selection().focus;
+                    let line = self.rich_caret(at)?;
+                    let layout = page.layout()?;
+                    let x = page.projection.table_position_at(&self.editor, at)
+                        .and_then(|p| layout.editor_table_cell_bounds(p))
+                        .or_else(|| layout.editor_code_body_bounds(self.rich_position_at(at)?))
+                        .map_or(if end { page.width } else { 0. }, |cell| {
+                            let inset = (cell.width() * 0.25).min(0.5);
+                            if end { cell.right - inset } else { cell.left + inset }
+                        });
+                    let hit = self.layout_hit(Target::Rich, layout, [x, line.center_y()])?;
                     self.text_at(Target::Rich, hit, end)
                 });
             if let Some(next) = next {
@@ -823,6 +918,59 @@ impl App {
         if let Some(at) = next {
             self.set_caret(at, extend);
         }
+    }
+
+    pub(super) fn tab_visual_cell(&mut self, backward: bool) -> bool {
+        if self.mode != Mode::Visual || !self.editable() {
+            return false;
+        }
+        let page = self.ensure_visual_projection();
+        let at = self.editor.selection().focus;
+        if page.table_position_at(&self.editor, at).is_none() {
+            return false;
+        }
+        match page.tab_table_cell(&mut self.editor, backward) {
+            Ok(true) => {
+                self.preview_selection = None;
+                self.notice.clear();
+                self.reveal = Some(self.editor.selection().focus);
+                self.redraw();
+            }
+            Ok(false) => {
+                if let Some(outside) = page.table_exit_position(&self.editor, at, backward) {
+                    self.set_caret(outside, false);
+                } else {
+                    let edge = if backward { NamedKey::End } else { NamedKey::Home };
+                    let control = (self.toolbar_height() > 0.)
+                        .then(|| self.toolbar_target(None, edge))
+                        .flatten();
+                    self.set_toolbar_focus(control);
+                    if control.is_none() {
+                        // A table-only document without a toolbar still lets
+                        // Tab leave the editing cell; no row is synthesized.
+                        self.editor.end_typing_group();
+                        self.blocked = Some(at);
+                        self.clear_caret();
+                        self.focus_accessible_document();
+                        self.redraw();
+                    }
+                }
+            }
+            Err(error) => self.result(Err(error)),
+        }
+        true
+    }
+
+    pub(super) fn tab_visual_code(&mut self, backward: bool) -> bool {
+        if backward || self.mode != Mode::Visual || !self.editable() {
+            return false;
+        }
+        let page = self.ensure_visual_projection();
+        if page.code_position_at(&self.editor, self.editor.selection().focus).is_none() {
+            return false;
+        }
+        self.insert("\t");
+        true
     }
 
     pub(super) fn read_navigation(&mut self, key: NamedKey) -> bool {
@@ -877,12 +1025,11 @@ impl App {
 
     pub(super) fn set_toolbar_focus(&mut self, button: Option<ControlId>) {
         if self.toolbar_focus != button {
+            self.editor.end_typing_group();
             self.context_epoch = self.context_epoch.wrapping_add(1);
             self.toolbar_focus = button;
             self.clear_caret();
-            if let Some(window) = &self.window {
-                window.set_ime_allowed(button.is_none() && self.editable());
-            }
+            self.sync_ime();
             if button.is_none() {
                 self.focus_accessible_document();
             }
@@ -972,6 +1119,29 @@ impl App {
     }
 
     pub(super) fn key_pressed(&mut self, key: Key, text: Option<&str>) {
+        self.click_sequence.clear();
+        use super::find_panel::FindAction;
+        if self.mods.control_key() && !self.mods.alt_key() {
+            if let Key::Character(ch) = &key {
+                if ch.eq_ignore_ascii_case("f") || ch.eq_ignore_ascii_case("h") {
+                    self.show_find(ch.eq_ignore_ascii_case("h"));
+                    return;
+                }
+            }
+        }
+        if self.find.is_open() {
+            match key {
+                Key::Named(NamedKey::Escape) => {
+                    self.find_action(FindAction::Close);
+                    return;
+                }
+                Key::Named(NamedKey::F3) => {
+                    self.find_action(FindAction::Step(!self.mods.shift_key()));
+                    return;
+                }
+                _ => {}
+            }
+        }
         if key == Key::Named(NamedKey::ContextMenu)
             || (key == Key::Named(NamedKey::F10) && self.mods.shift_key())
         {
@@ -1043,17 +1213,23 @@ impl App {
                 return;
             }
         }
-        // In Split, keyboard navigation can move between the two canvas panes without hitting the mouse.
-        if self.mode == Mode::Split
-            && key == Key::Named(NamedKey::Tab)
-            && (ctrl || shift || self.active == Target::Rich)
-        {
+        // Only Ctrl+Tab switches Split panes. Plain Tab and Shift+Tab follow
+        // editing/focus rules and must not silently jump into the preview.
+        if self.mode == Mode::Split && key == Key::Named(NamedKey::Tab) && ctrl {
             self.set_active(if self.active == Target::Source {
                 Target::Rich
             } else {
                 Target::Source
             });
             self.redraw();
+            return;
+        }
+        if key == Key::Named(NamedKey::Tab) && !ctrl && !self.mods.alt_key() {
+            if self.editable() {
+                self.tab_document(shift);
+            } else {
+                self.tab_focus(shift);
+            }
             return;
         }
         if !self.editable() {
@@ -1067,8 +1243,8 @@ impl App {
                 self.structural_input(VisualInput::Backspace)
             }
             Key::Named(NamedKey::Delete) if !ctrl => self.delete(true),
-            Key::Named(NamedKey::Backspace | NamedKey::Delete) if self.editing_source() => {
-                self.delete_source_word(key == Key::Named(NamedKey::Delete))
+            Key::Named(NamedKey::Backspace | NamedKey::Delete) if ctrl => {
+                self.delete_word(key == Key::Named(NamedKey::Delete))
             }
             Key::Named(NamedKey::Enter) if !ctrl && !self.mods.alt_key() => {
                 self.structural_input(if shift {
@@ -1076,10 +1252,6 @@ impl App {
                 } else {
                     VisualInput::Enter
                 });
-            }
-            Key::Named(NamedKey::Tab) if self.editing_source() && !ctrl => self.insert("\t"),
-            Key::Named(NamedKey::Tab) if shift && !ctrl && !self.mods.alt_key() => {
-                self.structural_input(VisualInput::Outdent);
             }
             Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight) => {
                 self.horizontal(key == Key::Named(NamedKey::ArrowRight), ctrl, shift)
@@ -1108,33 +1280,11 @@ impl App {
                 if let Some(text) =
                     text.filter(|s| !s.is_empty() && s.chars().all(|c| !c.is_control()))
                 {
-                    self.insert(&text);
+                    self.type_text(text);
                 }
             }
             _ => {}
         }
     }
 
-    pub(super) fn ime(&mut self, event: Ime) {
-        if !self.editable() {
-            return;
-        }
-        match event {
-            Ime::Preedit(marked, _) => {
-                self.preedit = (!marked.is_empty()).then_some(marked);
-                self.redraw();
-            }
-            Ime::Commit(text) => {
-                self.preedit = None;
-                if !text.is_empty() {
-                    self.insert(&text);
-                }
-            }
-            Ime::Disabled => {
-                self.preedit = None;
-                self.redraw();
-            }
-            Ime::Enabled => {}
-        }
-    }
 }

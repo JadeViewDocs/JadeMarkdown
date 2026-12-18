@@ -104,9 +104,27 @@ impl ReaderDocument {
 
     #[cfg(feature = "editor")]
     pub(crate) fn parse_with_origins(markdown: &str, options: ParseOptions) -> (Self, Vec<Range<usize>>) {
-        let mut collector = Blocks { nodes: Vec::new(), origins: Some(Vec::new()) };
+        let (document, origins, _) = Self::parse_editor(markdown, options, false);
+        (document, origins)
+    }
+
+    #[cfg(feature = "editor")]
+    pub(crate) fn parse_editor(
+        markdown: &str,
+        options: ParseOptions,
+        capture_islands: bool,
+    ) -> (Self, Vec<Range<usize>>, Vec<Range<usize>>) {
+        let mut collector = Blocks {
+            nodes: Vec::new(),
+            origins: Some(Vec::new()),
+            html_islands: capture_islands.then(Vec::new),
+        };
         collect(markdown, options, &mut collector);
-        (Self { nodes: collector.nodes, options }, collector.origins.unwrap())
+        (
+            Self { nodes: collector.nodes, options },
+            collector.origins.unwrap(),
+            collector.html_islands.unwrap_or_default(),
+        )
     }
 }
 
@@ -132,6 +150,8 @@ struct Blocks {
     nodes: Vec<ReaderBlock>,
     #[cfg(feature = "editor")]
     origins: Option<Vec<Range<usize>>>,
+    #[cfg(feature = "editor")]
+    html_islands: Option<Vec<Range<usize>>>,
 }
 
 impl Blocks {
@@ -160,6 +180,23 @@ impl Blocks {
                     (global.start >= trusted.start && global.end <= trusted.end).then_some(global)
                 });
             }
+            #[cfg(feature = "editor")]
+            if let Some(marker) = &mut block.marker {
+                marker.source_item = marker.source_item.take().and_then(|local| {
+                    let global = origin.start + local.start..origin.start + local.end;
+                    (global.start >= trusted.start && global.end <= trusted.end).then_some(global)
+                });
+                marker.source_task_marker = marker
+                    .source_task_marker
+                    .map(|at| origin.start + at)
+                    .filter(|&at| at >= trusted.start && at + 3 <= trusted.end);
+            }
+            #[cfg(feature = "editor")]
+            block.inline_sources.retain_mut(|inline| {
+                inline.raw.start += origin.start;
+                inline.raw.end += origin.start;
+                inline.raw.start >= trusted.start && inline.raw.end <= trusted.end
+            });
             ReaderBlock::Basic(block.into())
         };
         #[cfg(feature = "editor")]
@@ -188,11 +225,16 @@ fn collect(markdown: &str, options: ParseOptions, out: &mut Blocks) {
         match event {
             Event::Start(Tag::Table(align)) => {
                 out.append_basic(markdown, cursor..range.start, source_trust_start..range.start, options);
+                #[cfg(feature = "editor")]
+                let track_origins = out.origins.is_some() && nesting == 0;
+                #[cfg(not(feature = "editor"))]
+                let track_origins = false;
                 out.push(ReaderBlock::Table(table::parse(
                     align,
                     markdown,
                     &mut events,
                     &mut cells,
+                    track_origins,
                 )), range.clone());
                 cursor = range.end;
             }
@@ -220,6 +262,10 @@ fn collect(markdown: &str, options: ParseOptions, out: &mut Blocks) {
                 cursor = range.end;
             }
             Event::Start(Tag::HtmlBlock) if options.html && nesting == 0 => {
+                #[cfg(feature = "editor")]
+                if let Some(islands) = &mut out.html_islands {
+                    islands.push(range.clone());
+                }
                 if let Some(table) = standalone_table(&markdown[range.clone()]) {
                     out.append_basic(markdown, cursor..range.start, source_trust_start..range.start, options);
                     out.push(ReaderBlock::Table(table), range.clone());

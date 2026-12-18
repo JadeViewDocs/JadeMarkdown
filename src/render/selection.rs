@@ -24,8 +24,19 @@ struct Region<'a> {
     rect: Rect,
     content: &'a Content,
 }
-impl Region<'_> {
+impl<'a> Region<'a> {
+    fn table(cell: usize, [x, y]: [f32; 2], pad: f32, r: Rect, c: &'a Content) -> Self {
+        Self {
+            cell,
+            rect: Rect::from_xywh(x + r.left + pad, y + r.top + pad, c.width(), c.height()),
+            content: c,
+        }
+    }
+
     fn position(&self, block: usize, at: [f32; 2]) -> TextPosition {
+        if self.content.plain.is_empty() {
+            return TextPosition { block, cell: self.cell, offset: 0 };
+        }
         let offset = self.content.with_text(|text| {
             text.get_glyph_position_at_coordinate((at[0] - self.rect.left, at[1] - self.rect.top))
                 .position
@@ -62,12 +73,58 @@ impl BlockPaint {
             .iter()
             .flat_map(|row| row.cells.iter().map(move |cell| (row.pad, cell)))
             .enumerate()
-            .map(move |(cell, (pad, (r, c)))| Region {
-                cell,
-                rect: Rect::from_xywh(x + r.left + pad, y + r.top + pad, c.width(), c.height()),
-                content: c,
-            });
+            .map(move |(cell, (pad, (r, c)))| Region::table(cell, [x, y], pad, *r, c));
         title.into_iter().chain(body).chain(table)
+    }
+
+    fn table_region(&self, cell: usize) -> Option<(Region<'_>, Rect)> {
+        let Some(Extra::Table(rows)) = &self.extra else { return None };
+        let columns = rows.first()?.cells.len();
+        let row = rows.get(cell.checked_div(columns)?)?;
+        let (outer, content) = row.cells.get(cell % columns)?;
+        Some((
+            Region::table(cell, self.origin, row.pad, *outer, content),
+            outer.with_offset((self.origin[0], self.origin[1])),
+        ))
+    }
+
+    #[cfg(feature = "editor")]
+    fn table_hit(&self, index: usize, at: [f32; 2]) -> Option<TextPosition> {
+        let Some(Extra::Table(rows)) = &self.extra else { return None };
+        let [x, y] = [at[0] - self.origin[0], at[1] - self.origin[1]];
+        let row = rows.partition_point(|row| row.rect.bottom <= y);
+        let line = rows.get(row)?;
+        let column = line.cells.partition_point(|(cell, _)| cell.right <= x);
+        line.cells.get(column)?;
+        let cell = row * line.cells.len() + column;
+        let (region, bounds) = self.table_region(cell)?;
+        // Hit the grid before choosing the nearest text region. Padding, a
+        // short paragraph beside a tall one, and blank explicit cells still
+        // belong to their actual column, not a neighbour with nearer glyphs.
+        bounds.contains(skia_safe::Point::new(at[0], at[1]))
+            .then(|| region.position(index, at))
+    }
+
+    #[cfg(feature = "editor")]
+    fn code_body(&self) -> Option<(Region<'_>, Rect)> {
+        if !self.is_code { return None; }
+        let region = self.region(CODE_BODY_CELL)?;
+        let panel = self.panel?;
+        let body = Rect::from_ltrb(
+            panel.left,
+            region.rect.top,
+            panel.right,
+            region.rect.bottom.max(region.rect.top + 1.).min(panel.bottom),
+        );
+        Some((region, body))
+    }
+
+    fn region(&self, cell: usize) -> Option<Region<'_>> {
+        if matches!(self.extra, Some(Extra::Table(_))) {
+            self.table_region(cell).map(|(region, _)| region)
+        } else {
+            self.regions().find(|r| r.cell == cell)
+        }
     }
 }
 
@@ -280,7 +337,7 @@ impl Layout {
             return None;
         }
         let block = self.blocks.get(at.block)?;
-        let region = block.regions().find(|r| r.cell == at.cell)?;
+        let region = block.region(at.cell)?;
         let range = if block.is_code {
             source_line_range(&region.content.plain, at.offset)?
         } else {
@@ -309,6 +366,19 @@ impl Layout {
     }
 
     pub(crate) fn link_hit(&self, p: [f32; 2]) -> Option<(&str, Rect)> {
+        self.link_match(p).map(|(url, bounds, _, _)| (url, bounds))
+    }
+
+    /// Shaped text of the same link hit used by a renderer tooltip.
+    /// The ID identifies the rendered block, not a raw Markdown range.
+    #[cfg(feature = "editor")]
+    pub fn editor_link_label_at(&self, p: [f32; 2]) -> Option<String> {
+        let (_, _, plain, span) = self.link_match(p)?;
+        let text = plain.encode_utf16().skip(span.start).take(span.len()).collect::<Vec<_>>();
+        Some(String::from_utf16_lossy(&text))
+    }
+
+    fn link_match(&self, p: [f32; 2]) -> Option<(&str, Rect, &str, Range<usize>)> {
         let index = self.blocks.partition_point(|b| b.bottom <= p[1]);
         for r in self.blocks.get(index)?.regions() {
             for (range, url) in &r.content.links {
@@ -330,7 +400,9 @@ impl Layout {
                     });
                 }
                 if hit {
-                    return bounds.map(|bounds| (url.as_str(), bounds));
+                    return bounds.map(|bounds| {
+                        (url.as_str(), bounds, r.content.plain.as_ref(), range.clone())
+                    });
                 }
             }
         }
@@ -360,24 +432,138 @@ impl Layout {
     /// direction of the entire paragraph.
     #[doc(hidden)]
     pub fn selection_caret(&self, at: TextPosition, end: bool) -> Option<[f32; 2]> {
-        let [x, _, bottom] = self.caret_edges(at, end, skia_safe::textlayout::RectHeightStyle::Tight)?;
+        let [x, _, bottom] = self.caret_edges(at, end, skia_safe::textlayout::RectHeightStyle::Tight, false)?;
         Some([x, bottom])
+    }
+
+    /// Hit the actual painted table grid in this editor viewport, including
+    /// padding and empty cells. Unlike ordinary reader selection, do not snap
+    /// positions outside a table to its nearest shaped text.
+    #[cfg(feature = "editor")]
+    pub fn editor_table_cell_hit(&self, at: [f32; 2]) -> Option<TextPosition> {
+        let index = self.blocks.partition_point(|block| block.bottom <= at[1]);
+        self.blocks.get(index)?.table_hit(index, at)
+    }
+
+    /// Actual measured outer cell bounds, including padding, in document coordinates.
+    #[cfg(feature = "editor")]
+    pub fn editor_table_cell_bounds(&self, at: TextPosition) -> Option<Rect> {
+        self.blocks.get(at.block)?.table_region(at.cell).map(|(_, bounds)| bounds)
+    }
+
+    /// Hit the painted code body, or the separate, protected code header.
+    /// The header keeps region zero; copying and opening remain host actions.
+    #[cfg(feature = "editor")]
+    pub fn editor_code_hit(&self, at: [f32; 2]) -> Option<TextPosition> {
+        let index = self.blocks.partition_point(|block| block.bottom <= at[1]);
+        let block = self.blocks.get(index)?;
+        let (text, body) = block.code_body()?;
+        let point = skia_safe::Point::new(at[0], at[1]);
+        if body.contains(point) {
+            Some(text.position(index, at))
+        } else if at[1] < body.top && block.panel?.contains(point) {
+            Some(TextPosition { block: index, cell: 0, offset: 0 })
+        } else {
+            None
+        }
+    }
+
+    /// Measured body bounds for a position inside the code text region.
+    #[cfg(feature = "editor")]
+    pub fn editor_code_body_bounds(&self, at: TextPosition) -> Option<Rect> {
+        if at.cell != CODE_BODY_CELL { return None; }
+        self.blocks.get(at.block)?.code_body().map(|(_, rect)| rect)
     }
 
     /// Full shaped line height at an insertion edge; width is assigned by the host's text system.
     #[cfg(feature = "editor")]
     pub fn selection_caret_line(&self, at: TextPosition, end: bool) -> Option<Rect> {
-        if self.selectable && at.cell == 0 && at.offset == 0 {
+        if self.selectable && at.offset == 0 {
             let block = self.blocks.get(at.block)?;
-            if (block.marker.is_some() || block.task.is_some())
+            if let Some((region, outer)) = block.table_region(at.cell) {
+                if region.content.plain.is_empty() {
+                    let left = region.content.with_text(|paragraph| {
+                        paragraph.get_line_metrics_at(0).map_or(0., |m| m.left as f32)
+                    });
+                    let x = (region.rect.left + left).clamp(outer.left, (outer.right - 1.).max(outer.left));
+                    let top = region.rect.top;
+                    let bottom = region.rect.bottom.max(top + 1.).min(outer.bottom);
+                    return Some(Rect::from_ltrb(x, top, x, bottom));
+                }
+            }
+            if at.cell == 0 && (block.marker.is_some() || block.task.is_some())
                 && block.content.as_ref().is_some_and(|c| c.plain.is_empty())
             {
                 let [x, y] = block.origin;
                 return Some(Rect::from_ltrb(x, y, x, block.bottom.max(y + 1.)));
             }
         }
-        let [x, top, bottom] = self.caret_edges(at, end, skia_safe::textlayout::RectHeightStyle::Max)?;
+        let [x, top, bottom] = self.caret_edges(at, end, skia_safe::textlayout::RectHeightStyle::Max, true)?;
         Some(Rect::from_ltrb(x, top, x, bottom))
+    }
+
+    /// Move from a shaped row to the next/previous shaped row at the same x.
+    /// Do not estimate movement from the document's body font: a large heading,
+    /// a wrapped line, and a neighboring paragraph have different heights.
+    #[cfg(feature = "editor")]
+    pub fn editor_adjacent_row(
+        &self,
+        at: TextPosition,
+        caret: Rect,
+        forward: bool,
+    ) -> Option<TextPosition> {
+        let block = self.blocks.get(at.block)?;
+        let here = block.region(at.cell)?;
+        // Table-cell vertical navigation is kept in the editor's grid-aware path.
+        if block.table_region(at.cell).is_some() {
+            return None;
+        }
+        let local = caret.center_y() - here.rect.top;
+        let next_y = here.content.with_text(|text| {
+            let (mut lo, mut hi) = (0, text.line_number());
+            while lo < hi {
+                let middle = (lo + hi) / 2;
+                let m = text.get_line_metrics_at(middle)?;
+                if (m.baseline + m.descent) as f32 <= local {
+                    lo = middle + 1;
+                } else {
+                    hi = middle;
+                }
+            }
+            let next = if forward { lo.checked_add(1)? } else { lo.checked_sub(1)? };
+            let metrics = text.get_line_metrics_at(next)?;
+            Some((metrics.baseline + (metrics.descent - metrics.ascent) / 2.) as f32)
+        });
+        if let Some(y) = next_y {
+            return Some(here.position(at.block, [caret.left, here.rect.top + y]));
+        }
+        let mut index = at.block;
+        loop {
+            index = if forward { index.checked_add(1)? } else { index.checked_sub(1)? };
+            let next = self.blocks.get(index)?;
+            // A code title is not a text editing row. For a table, retain the
+            // top/bottom row and choose its nearest column in document space.
+            let proximity = |region: &Region<'_>| {
+                let vertical = if forward { region.rect.top } else { -region.rect.bottom };
+                let horizontal = (caret.left - caret.left.clamp(region.rect.left, region.rect.right)).abs();
+                (vertical, horizontal)
+            };
+            if let Some(region) = next.regions()
+                .filter(|region| !next.is_code || region.cell == CODE_BODY_CELL)
+                .min_by(|a, b| {
+                    let (ay, ax) = proximity(a);
+                    let (by, bx) = proximity(b);
+                    ay.total_cmp(&by).then_with(|| ax.total_cmp(&bx))
+                })
+            {
+                let y = region.content.with_text(|text| {
+                    let index = if forward { 0 } else { text.line_number().checked_sub(1)? };
+                    let metrics = text.get_line_metrics_at(index)?;
+                    Some(region.rect.top + (metrics.baseline + (metrics.descent - metrics.ascent) / 2.) as f32)
+                }).unwrap_or_else(|| region.rect.center_y());
+                return Some(region.position(index, [caret.left, y]));
+            }
+        }
     }
 
     fn caret_edges(
@@ -385,6 +571,7 @@ impl Layout {
         at: TextPosition,
         end: bool,
         height: skia_safe::textlayout::RectHeightStyle,
+        restrict_code_to_line: bool,
     ) -> Option<[f32; 3]> {
         if !self.selectable {
             return None;
@@ -401,12 +588,35 @@ impl Layout {
                 rect.bottom,
             ]);
         }
-        let region = self
-            .blocks
-            .get(at.block)?
-            .regions()
-            .find(|r| r.cell == at.cell)?;
+        let block = self.blocks.get(at.block)?;
+        let region = block.region(at.cell)?;
         region.content.with_text(|text| {
+            let code_line = (restrict_code_to_line && block.is_code && at.cell == CODE_BODY_CELL)
+                .then(|| {
+                    let offset = region.content.layout_offset(at.offset, true);
+                    let line = text.get_line_number_at_utf16_offset(offset)
+                        .or_else(|| text.line_number().checked_sub(1))?;
+                    let m = text.get_line_metrics_at(line)?;
+                    Some(Rect::from_ltrb(
+                        m.left as f32,
+                        (m.baseline - m.ascent) as f32,
+                        (m.left + m.width) as f32,
+                        (m.baseline + m.descent) as f32,
+                    ))
+                })
+                .flatten();
+            let blank = |line: Rect| [
+                region.rect.left + line.left,
+                region.rect.top + line.top,
+                region.rect.top + line.bottom,
+            ];
+            if let Some(line) = code_line.filter(|r| r.width() <= 0.) {
+                return Some(blank(line));
+            }
+            let in_line = |r: Rect| code_line.is_none_or(|line| {
+                let center = r.center_y();
+                center >= line.top && center <= line.bottom
+            });
             // SkParagraph only returns rects for complete graphemes. Look just
             // around the endpoint, independent of the selected range's size.
             let nearest = |trailing: bool| {
@@ -424,9 +634,9 @@ impl Layout {
                         skia_safe::textlayout::RectWidthStyle::Tight,
                     );
                     let glyph = if trailing {
-                        boxes.into_iter().rev().find(|b| b.rect.width() > 0.0)
+                        boxes.into_iter().rev().find(|b| b.rect.width() > 0.0 && in_line(b.rect))
                     } else {
-                        boxes.into_iter().find(|b| b.rect.width() > 0.0)
+                        boxes.into_iter().find(|b| b.rect.width() > 0.0 && in_line(b.rect))
                     };
                     if let Some(glyph) = glyph {
                         return Some((glyph, trailing));
@@ -434,7 +644,9 @@ impl Layout {
                 }
                 None
             };
-            let (box_, trailing) = nearest(end).or_else(|| nearest(!end))?;
+            let Some((box_, trailing)) = nearest(end).or_else(|| nearest(!end)) else {
+                return code_line.map(blank);
+            };
             let r = box_.rect;
             let rtl = box_.direct == skia_safe::textlayout::TextDirection::RTL;
             let x = if trailing != rtl { r.right } else { r.left };
@@ -555,5 +767,42 @@ impl Layout {
             }
         }
         result
+    }
+}
+
+#[cfg(all(test, feature = "editor"))]
+mod table_cell_tests {
+    use super::*;
+    use crate::{ParseOptions, ReaderDocument, Renderer, Theme};
+
+    #[test]
+    fn painted_grid_hits_empty_and_wrapped_cells_without_crossing_borders() {
+        let document = ReaderDocument::parse_with_options(
+            "| a | right |\n| --- | ---: |\n|  | 中文和 Emoji 😀，会多行折行。更多字。 |\n",
+            ParseOptions::default(),
+        );
+        for width in [154.0, 460.0] {
+            let layout = Renderer::default().layout_reader(&document, None, width, &Theme::light());
+            for cell in 0..4 {
+                let at = TextPosition { block: 0, cell, offset: 0 };
+                let rect = layout.editor_table_cell_bounds(at).unwrap();
+                for x in [rect.left + 0.25, rect.right - 0.25] {
+                    for y in [rect.top + 0.25, rect.bottom - 0.25] {
+                        assert_eq!(layout.editor_table_cell_hit([x, y]).unwrap().region(), cell);
+                    }
+                }
+            }
+            let empty = TextPosition { block: 0, cell: 2, offset: 0 };
+            let rect = layout.editor_table_cell_bounds(empty).unwrap();
+            assert_eq!(
+                layout.editor_table_cell_hit([rect.center_x(), rect.center_y()]),
+                Some(empty),
+            );
+            let line = layout.selection_caret_line(empty, false).unwrap();
+            assert!(line.top >= rect.top && line.bottom <= rect.bottom && line.height() > 1.);
+            let hit = layout.find("😀").remove(0);
+            assert_eq!(hit.from.region(), 3);
+            assert_eq!(hit.to.utf16_offset() - hit.from.utf16_offset(), 2);
+        }
     }
 }

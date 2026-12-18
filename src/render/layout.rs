@@ -416,6 +416,16 @@ impl Layout {
         Some(event)
     }
 
+    /// Return the local task block only when the point is inside the painted
+    /// checkbox, not its label or the broader reader click padding.
+    #[cfg(feature = "editor")]
+    pub fn task_checkbox_at(&self, point: [f32; 2]) -> Option<usize> {
+        use skia_safe::Contains;
+        let (index, _, rect) = self.task_at(point)?;
+        rect.contains(skia_safe::Point::from((point[0], point[1])))
+            .then_some(index)
+    }
+
     fn task_at(&self, point: [f32; 2]) -> Option<(usize, bool, Rect)> {
         use skia_safe::Contains;
         let index = self

@@ -1,6 +1,6 @@
 //! Literal search and atomic replacement of the original Markdown bytes.
 //! Rendered text has separate search semantics in `crate::search`.
-use super::{EditError, Editor, Selection, MAX_HISTORY_BYTES};
+use super::{EditError, Editor, Selection, history::check_budget};
 use std::{fmt, ops::Range, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -92,77 +92,28 @@ impl Editor {
         &self,
         needle: &str,
         case: SourceFindCase,
-        mut cancelled: impl FnMut() -> bool,
+        cancelled: impl FnMut() -> bool,
     ) -> Result<SourceFindResults, SourceFindError> {
-        if needle.len() > MAX_SOURCE_FIND_QUERY_BYTES {
-            return Err(SourceFindError::QueryTooLong);
-        }
-        if cancelled() {
-            return Err(SourceFindError::Cancelled);
-        }
-        let mut results = SourceFindResults {
-            document: Arc::clone(&self.id),
+        find_snapshot(
+            &self.id,
+            self.revision(),
+            self.source(),
+            self.editable_start(),
+            needle,
+            case,
+            cancelled,
+        )
+    }
+
+    /// Capture source bytes and their identity for a worker search. Results
+    /// remain valid only for this document at the captured revision.
+    pub fn source_find_snapshot(&self) -> SourceFindSnapshot {
+        SourceFindSnapshot {
+            id: Arc::clone(&self.id),
             revision: self.revision(),
-            ranges: Vec::new(),
-            truncated: false,
-        };
-        if needle.is_empty() {
-            return Ok(results);
+            source: self.source().into(),
+            start: self.editable_start(),
         }
-
-        // KMP keeps mixed-case or repetitive documents linear without cloning
-        // all source bytes to case-fold them.
-        let fold = |byte: u8| match case {
-            SourceFindCase::Exact => byte,
-            SourceFindCase::AsciiInsensitive => byte.to_ascii_lowercase(),
-        };
-        let pattern: Vec<_> = needle.bytes().map(fold).collect();
-        let mut fallback = vec![0; pattern.len()];
-        let mut matched = 0;
-        for i in 1..pattern.len() {
-            while matched > 0 && pattern[matched] != pattern[i] {
-                matched = fallback[matched - 1];
-            }
-            matched += usize::from(pattern[matched] == pattern[i]);
-            fallback[i] = matched;
-        }
-
-        matched = 0;
-        let start = self.editable_start();
-        let source = self.source();
-        let body = &source[start..];
-        // Both endpoints advance monotonically. Walking grapheme boundaries
-        // once per endpoint avoids re-scanning long combining or RI runs.
-        let mut starts = boundaries(body).peekable();
-        let mut ends = boundaries(body).peekable();
-        for (offset, byte) in body.bytes().enumerate() {
-            if offset & 0x3fff == 0 && cancelled() {
-                return Err(SourceFindError::Cancelled);
-            }
-            let byte = fold(byte);
-            while matched > 0 && pattern[matched] != byte {
-                matched = fallback[matched - 1];
-            }
-            matched += usize::from(pattern[matched] == byte);
-            if matched == pattern.len() {
-                let end = offset + 1;
-                let begin = end - matched;
-                if has_boundary(&mut starts, begin) && has_boundary(&mut ends, end) {
-                    if results.ranges.len() == MAX_SOURCE_FIND_MATCHES {
-                        results.truncated = true;
-                        break;
-                    }
-                    results.ranges.push(start + begin..start + end);
-                    matched = 0;
-                } else {
-                    matched = fallback[matched - 1];
-                }
-            }
-        }
-        if cancelled() {
-            return Err(SourceFindError::Cancelled);
-        }
-        Ok(results)
     }
 
     /// Replace one match from the current snapshot. Replacement bytes are
@@ -174,12 +125,44 @@ impl Editor {
         index: usize,
         replacement: &str,
     ) -> Result<bool, SourceFindError> {
+        self.replace_one(results, index, replacement, false)
+    }
+
+    /// Host edit that preserves the existing selection relative to source text.
+    /// None replaces all complete matches, atomically; Some selects one hit.
+    pub fn replace_source_matches_preserving_selection(
+        &mut self,
+        results: &SourceFindResults,
+        index: Option<usize>,
+        replacement: &str,
+    ) -> Result<usize, SourceFindError> {
+        match index {
+            Some(index) => self
+                .replace_one(results, index, replacement, true)
+                .map(usize::from),
+            None => self.replace_all(results, replacement, true),
+        }
+    }
+
+    fn replace_one(
+        &mut self,
+        results: &SourceFindResults,
+        index: usize,
+        replacement: &str,
+        preserve_selection: bool,
+    ) -> Result<bool, SourceFindError> {
         self.check_source_replacement(results, replacement)?;
         let range = results.ranges.get(index).ok_or(SourceFindError::NoMatch)?;
         if self.source().get(range.clone()) == Some(replacement) {
             return Ok(false);
         }
-        self.commit_source_replacement(range.clone(), replacement)
+        let selection = preserve_selection.then(|| {
+            remap_selection(
+                self.selection(),
+                std::iter::once((range, replacement.len())),
+            )
+        });
+        self.commit_source_replacement(range.clone(), replacement, selection)
     }
 
     /// Replace all complete matches from a single current snapshot as one
@@ -189,6 +172,15 @@ impl Editor {
         &mut self,
         results: &SourceFindResults,
         replacement: &str,
+    ) -> Result<usize, SourceFindError> {
+        self.replace_all(results, replacement, false)
+    }
+
+    fn replace_all(
+        &mut self,
+        results: &SourceFindResults,
+        replacement: &str,
+        preserve_selection: bool,
     ) -> Result<usize, SourceFindError> {
         self.check_source_replacement(results, replacement)?;
         if results.truncated {
@@ -222,7 +214,9 @@ impl Editor {
             text.push_str(replacement);
             last = hit.end;
         }
-        self.commit_source_replacement(range, &text)?;
+        let selection = preserve_selection
+            .then(|| remap_selection(self.selection(), ranges().map(|r| (r, replacement.len()))));
+        self.commit_source_replacement(range, &text, selection)?;
         Ok(count)
     }
 
@@ -243,25 +237,173 @@ impl Editor {
         Ok(())
     }
 
-    fn commit_source_replacement(
+    pub(super) fn commit_source_replacement(
         &mut self,
         range: Range<usize>,
         text: &str,
+        preserved: Option<Selection>,
     ) -> Result<bool, SourceFindError> {
         check_history_budget(range.len(), text.len())?;
-        // Literal replacement can create a CRLF from previously unrelated
-        // bytes; keep the caret out of the newly formed two-byte boundary.
-        let before = text.as_bytes().last().copied().or_else(|| {
-            range
-                .start
-                .checked_sub(1)
-                .map(|i| self.source().as_bytes()[i])
-        });
-        let after = self.source().as_bytes().get(range.end).copied();
-        let at =
-            range.start + text.len() + usize::from((before, after) == (Some(b'\r'), Some(b'\n')));
-        Ok(self.replace(self.revision(), range, text, Selection::caret(at))?)
+        // Inspect the virtual result instead of cloning unaffected bytes. A
+        // replacement can form a CRLF across either splice boundary or a
+        // literal BOM at the document start.
+        let src = self.source().as_bytes();
+        let new_end = range.start + text.len();
+        let byte = |at: usize| {
+            if at < range.start {
+                src.get(at).copied()
+            } else if at < new_end {
+                text.as_bytes().get(at - range.start).copied()
+            } else {
+                src.get(range.end + (at - new_end)).copied()
+            }
+        };
+        let start =
+            usize::from([byte(0), byte(1), byte(2)] == [Some(0xef), Some(0xbb), Some(0xbf)]) * 3;
+        let legalize = |at: usize| {
+            let at = at.max(start);
+            at + usize::from(at > 0 && (byte(at - 1), byte(at)) == (Some(b'\r'), Some(b'\n')))
+        };
+        let selection = preserved.unwrap_or(Selection::caret(new_end));
+        let selection = Selection {
+            anchor: legalize(selection.anchor),
+            focus: legalize(selection.focus),
+        };
+        Ok(
+            self.with_edit_cause(super::EditCause::FindReplace, |editor| {
+                editor.replace(editor.revision(), range, text, selection)
+            })?,
+        )
     }
+}
+
+pub(super) fn remap_selection<'a>(
+    selection: Selection,
+    edits: impl Iterator<Item = (&'a Range<usize>, usize)> + Clone,
+) -> Selection {
+    let remap = |at| {
+        let (mut old, mut new) = (0, 0);
+        for (hit, insert_len) in edits.clone() {
+            if at <= hit.start {
+                return new + (at - old);
+            }
+            new += hit.start - old + insert_len;
+            old = hit.end;
+            if at <= hit.end {
+                return new;
+            }
+        }
+        new + (at - old)
+    };
+    Selection {
+        anchor: remap(selection.anchor),
+        focus: remap(selection.focus),
+    }
+}
+
+/// Immutable source and identity for a cancellable worker search.
+pub struct SourceFindSnapshot {
+    id: Arc<()>,
+    revision: u64,
+    source: String,
+    start: usize,
+}
+
+impl SourceFindSnapshot {
+    pub fn find(
+        &self,
+        needle: &str,
+        case: SourceFindCase,
+        cancelled: impl FnMut() -> bool,
+    ) -> Result<SourceFindResults, SourceFindError> {
+        find_snapshot(
+            &self.id,
+            self.revision,
+            &self.source,
+            self.start,
+            needle,
+            case,
+            cancelled,
+        )
+    }
+}
+
+fn find_snapshot(
+    id: &Arc<()>,
+    revision: u64,
+    source: &str,
+    start: usize,
+    needle: &str,
+    case: SourceFindCase,
+    mut cancelled: impl FnMut() -> bool,
+) -> Result<SourceFindResults, SourceFindError> {
+    if needle.len() > MAX_SOURCE_FIND_QUERY_BYTES {
+        return Err(SourceFindError::QueryTooLong);
+    }
+    if cancelled() {
+        return Err(SourceFindError::Cancelled);
+    }
+    let mut results = SourceFindResults {
+        document: Arc::clone(id),
+        revision,
+        ranges: Vec::new(),
+        truncated: false,
+    };
+    if needle.is_empty() {
+        return Ok(results);
+    }
+
+    // KMP keeps mixed-case or repetitive documents linear without cloning
+    // all source bytes to case-fold them.
+    let fold = |byte: u8| match case {
+        SourceFindCase::Exact => byte,
+        SourceFindCase::AsciiInsensitive => byte.to_ascii_lowercase(),
+    };
+    let pattern: Vec<_> = needle.bytes().map(fold).collect();
+    let mut fallback = vec![0; pattern.len()];
+    let mut matched = 0;
+    for i in 1..pattern.len() {
+        while matched > 0 && pattern[matched] != pattern[i] {
+            matched = fallback[matched - 1];
+        }
+        matched += usize::from(pattern[matched] == pattern[i]);
+        fallback[i] = matched;
+    }
+
+    matched = 0;
+    let body = &source[start..];
+    // Both endpoints advance monotonically. Walking grapheme boundaries
+    // once per endpoint avoids re-scanning long combining or RI runs.
+    let mut starts = boundaries(body).peekable();
+    let mut ends = boundaries(body).peekable();
+    for (offset, byte) in body.bytes().enumerate() {
+        if offset & 0x3fff == 0 && cancelled() {
+            return Err(SourceFindError::Cancelled);
+        }
+        let byte = fold(byte);
+        while matched > 0 && pattern[matched] != byte {
+            matched = fallback[matched - 1];
+        }
+        matched += usize::from(pattern[matched] == byte);
+        if matched == pattern.len() {
+            let end = offset + 1;
+            let begin = end - matched;
+            if has_boundary(&mut starts, begin) && has_boundary(&mut ends, end) {
+                if results.ranges.len() == MAX_SOURCE_FIND_MATCHES {
+                    results.truncated = true;
+                    break;
+                }
+                results.ranges.push(start + begin..start + end);
+                matched = 0;
+            } else {
+                matched = fallback[matched - 1];
+            }
+        }
+    }
+    if cancelled() {
+        return Err(SourceFindError::Cancelled);
+    }
+    Ok(results)
 }
 
 fn boundaries(text: &str) -> impl Iterator<Item = usize> + '_ {
@@ -278,16 +420,13 @@ fn has_boundary(points: &mut std::iter::Peekable<impl Iterator<Item = usize>>, a
 }
 
 fn check_history_budget(old: usize, new: usize) -> Result<(), SourceFindError> {
-    if old.saturating_add(new) > MAX_HISTORY_BYTES {
-        Err(SourceFindError::ReplacementTooLarge)
-    } else {
-        Ok(())
-    }
+    check_budget(old, new).map_err(|_| SourceFindError::ReplacementTooLarge)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::editor::history::MAX_HISTORY_BYTES;
 
     fn find(editor: &Editor, text: &str, case: SourceFindCase) -> SourceFindResults {
         editor.find_source(text, case, || false).unwrap()
@@ -307,12 +446,16 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["Café", "CAFé"]
         );
-        assert!(find(&editor, "\u{feff}", SourceFindCase::Exact)
-            .ranges()
-            .is_empty());
-        assert!(find(&editor, "\n", SourceFindCase::Exact)
-            .ranges()
-            .is_empty());
+        assert!(
+            find(&editor, "\u{feff}", SourceFindCase::Exact)
+                .ranges()
+                .is_empty()
+        );
+        assert!(
+            find(&editor, "\n", SourceFindCase::Exact)
+                .ranges()
+                .is_empty()
+        );
         assert_eq!(
             find(&editor, "**猫😀**\r\n", SourceFindCase::Exact)
                 .ranges()
@@ -371,6 +514,44 @@ mod tests {
         assert!(editor.redo());
         assert_eq!(editor.source(), next);
         assert_eq!(seen.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn worker_snapshot_keeps_live_identity_and_replace_remaps_selection() {
+        let original = "\u{feff}needle\r\n**needle**\r\n";
+        let mut editor = Editor::new(original.into());
+        let selected = Selection {
+            anchor: original.len(),
+            focus: 3,
+        };
+        editor.set_selection(selected).unwrap();
+        let snap = editor.source_find_snapshot();
+        let hits = snap
+            .find("needle", SourceFindCase::Exact, || false)
+            .unwrap();
+        assert!(hits.is_current(&editor));
+        let mut foreign = Editor::new(original.into());
+        assert_eq!(
+            foreign.replace_source_matches_preserving_selection(&hits, None, "\u{732b}"),
+            Err(EditError::Stale.into())
+        );
+        assert_eq!(
+            editor.replace_source_matches_preserving_selection(&hits, None, "\u{732b}"),
+            Ok(2)
+        );
+        assert_eq!(editor.source(), "\u{feff}\u{732b}\r\n**\u{732b}**\r\n");
+        assert_eq!(
+            editor.selection(),
+            Selection {
+                anchor: editor.source().len(),
+                focus: 3
+            }
+        );
+        assert!(editor.undo());
+        assert_eq!(editor.selection(), selected);
+        assert_eq!(editor.source(), original);
+        assert!(!hits.is_current(&editor));
+        assert!(!editor.can_undo());
     }
 
     #[test]

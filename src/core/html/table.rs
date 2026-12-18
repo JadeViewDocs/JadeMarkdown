@@ -69,7 +69,12 @@ pub(in crate::core) fn standalone_table(source: &str) -> Option<Table> {
         }
         grid.push(cells);
     }
-    Some(Table { align: vec![Alignment::None; width?], rows: grid })
+    Some(Table {
+        align: vec![Alignment::None; width?],
+        rows: grid,
+        #[cfg(feature = "editor")]
+        source_rows: None,
+    })
 }
 
 fn significant(nodes: &[Node]) -> impl Iterator<Item = &Node> {

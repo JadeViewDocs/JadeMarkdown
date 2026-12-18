@@ -7,6 +7,7 @@ pub(super) struct PressedRenderAction {
     generation: u64,
     pointer: [f32; 2],
     copy: Option<usize>,
+    task: Option<usize>,
 }
 
 impl App {
@@ -43,22 +44,49 @@ impl App {
             })
     }
 
+    fn task_checkbox_hit(&self) -> Option<usize> {
+        if self.mode != super::Mode::Visual || self.rendered_read_only() || self.preedit.is_some() {
+            return None;
+        }
+        let (page, point) = self.shown_rich()?;
+        let block = page.layout()?.task_checkbox_at(point)?;
+        page.projection
+            .can_toggle_task(&self.editor, block)
+            .then_some(block)
+    }
+
+    pub(super) fn toggle_rendered_task(&mut self, block: usize) {
+        if self.mode != super::Mode::Visual || self.rendered_read_only() || self.preedit.is_some() {
+            return;
+        }
+        if let Some(page) = &self.page {
+            let result = page.projection.toggle_task(&mut self.editor, block);
+            self.result(result);
+            // Discrete checkbox action must not scroll back to the existing caret.
+            if result == Ok(true) {
+                self.reveal = None;
+            }
+        }
+    }
+
     pub(super) fn press_render_action(&mut self) -> bool {
         let Some((page, _)) = self.shown_rich() else {
             return false;
         };
         let copy = self.code_copy_hit().map(|code| code.index);
-        if self.rendered_read_only() || copy.is_some() {
+        let task = self.task_checkbox_hit();
+        if self.rendered_read_only() || copy.is_some() || task.is_some() {
             self.render_press = Some(PressedRenderAction {
                 generation: page.generation,
                 pointer: self.pointer,
                 copy,
+                task,
             });
         }
         if copy.is_some() {
             self.redraw();
         }
-        copy.is_some()
+        copy.is_some() || task.is_some()
     }
 
     pub(super) fn render_copy_pressed(&self) -> Option<usize> {
@@ -75,6 +103,17 @@ impl App {
         let Some(press) = self.render_press.take() else {
             return false;
         };
+        if let Some(block) = press.task {
+            if self
+                .page
+                .as_ref()
+                .is_some_and(|page| page.generation == press.generation)
+                && self.task_checkbox_hit() == Some(block)
+            {
+                self.toggle_rendered_task(block);
+            }
+            return true;
+        }
         let event = self.shown_rich().and_then(|(page, point)| {
             if page.generation != press.generation {
                 return None;

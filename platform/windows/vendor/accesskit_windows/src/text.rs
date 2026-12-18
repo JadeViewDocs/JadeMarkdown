@@ -356,14 +356,23 @@ impl PlatformRange {
         self
     }
 
+    pub(crate) fn with_logical_selection(mut self, projection: &LogicalProjection, span: Span<i32>) -> Self {
+        self.source = Some(SourceRange {
+            document: projection.document.clone(),
+            span: RwLock::new(span),
+        });
+        self
+    }
+
     fn current_source(&self, context: &Context) -> Result<Arc<LogicalProjection>> {
         let source = self.source.as_ref().ok_or_else(invalid_arg)?;
         context
             .logical
             .read()
             .unwrap()
-            .clone()
-            .filter(|projection| Arc::ptr_eq(&source.document, &projection.document))
+            .iter()
+            .find(|projection| Arc::ptr_eq(&source.document, &projection.document))
+            .cloned()
             .ok_or_else(element_not_available)
     }
 
@@ -375,7 +384,7 @@ impl PlatformRange {
     ) -> Result<(FullNodeId, Span<i32>)> {
         let state = self.state.read().unwrap();
         let node = upgrade_range_node(&state, tree)?;
-        if node.role() != Role::Document {
+        if !projection.belongs_to(&node) {
             return Err(invalid_arg());
         }
         if let Some(source) = &self.source {

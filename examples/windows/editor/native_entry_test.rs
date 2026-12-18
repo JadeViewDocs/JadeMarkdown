@@ -6,7 +6,15 @@ use super::{
 };
 use crate::view::Button;
 use jade_markdown::{editor::MarkdownCommand, skia::Rect};
-use std::ops::Range;
+use std::{fs, ops::Range};
+#[path = "task_host_test.rs"]
+mod task_host_test;
+#[path = "keyboard_host_test.rs"]
+mod keyboard_host_test;
+#[path = "table_host_test.rs"]
+mod table_host_test;
+#[path = "code_host_test.rs"]
+mod code_host_test;
 use winit::event::Ime;
 use winit::{
     dpi::PhysicalPosition, event::DeviceId, platform::windows::EventLoopBuilderExtWindows,
@@ -34,6 +42,7 @@ fn native_entry_uses_one_renderer_for_source_preview_and_visual() {
         original,
         finished: false,
         uia: None,
+        find_test: None,
     };
     el.run_app(&mut test).unwrap();
     assert!(test.finished);
@@ -44,11 +53,23 @@ struct Test {
     original: String,
     finished: bool,
     uia: Option<std::thread::JoinHandle<()>>,
+    find_test: Option<super::find_panel::tests::FindTest>,
 }
 
 fn event(root: &mut App, el: &ActiveEventLoop, event: WindowEvent) {
     let id = root.window.as_ref().unwrap().id();
     root.window_event(el, id, event);
+}
+
+fn finish_ime(root: &mut App, el: &ActiveEventLoop, text: &str) {
+    event(root, el, WindowEvent::Ime(Ime::Preedit(String::new(), None)));
+    event(root, el, WindowEvent::Ime(Ime::Commit(text.into())));
+    event(root, el, WindowEvent::Ime(Ime::Disabled));
+}
+
+fn commit_ime(root: &mut App, el: &ActiveEventLoop, text: &str) {
+    event(root, el, WindowEvent::Ime(Ime::Enabled));
+    finish_ime(root, el, text);
 }
 
 fn point(root: &mut App, el: &ActiveEventLoop, x: f32, y: f32) {
@@ -237,13 +258,14 @@ fn visual_caret_formats(root: &mut App, el: &ActiveEventLoop) {
                 .contains(MarkdownCommand::Italic)
         );
         assert_eq!(root.editor.source(), before);
+        event(root, el, WindowEvent::Ime(Ime::Enabled));
         event(
             root,
             el,
             WindowEvent::Ime(Ime::Preedit("中".into(), Some((0, "中".len())))),
         );
         assert_eq!(root.editor.source(), before);
-        event(root, el, WindowEvent::Ime(Ime::Commit("中文👩‍💻".into())));
+        finish_ime(root, el, "中文👩‍💻");
         settle(root);
         assert_eq!(root.editor.source(), format!("{before}{prefix}*中文👩‍💻*"));
         assert!(root.rich_caret(root.editor.selection().focus).is_some());
@@ -317,7 +339,7 @@ fn visual_structural_keys(root: &mut App, el: &ActiveEventLoop) {
     tap_tail(root, "进入工具栏");
     assert!(root.blocked.is_none() && root.rich_caret(root.editor.selection().focus).is_some());
     let at = root.editor.selection().focus;
-    event(root, el, WindowEvent::Ime(Ime::Commit("新😀".into())));
+    commit_ime(root, el, "新😀");
     assert_eq!(
         root.editor.source(),
         format!("{}新😀{}", &SAMPLE[..at], &SAMPLE[at..])
@@ -349,6 +371,7 @@ fn visual_structural_keys(root: &mut App, el: &ActiveEventLoop) {
         assert_eq!(root.editor.source(), before);
     }
     root.mods = ModifiersState::empty();
+    event(root, el, WindowEvent::Ime(Ime::Enabled));
     event(
         root,
         el,
@@ -360,7 +383,7 @@ fn visual_structural_keys(root: &mut App, el: &ActiveEventLoop) {
         before,
         "IME gets Enter, not the text transaction"
     );
-    event(root, el, WindowEvent::Ime(Ime::Commit("中文👩‍💻".into())));
+    finish_ime(root, el, "中文👩‍💻");
     assert_eq!(root.editor.source(), format!("{before}中文👩‍💻"));
     undo(root);
     assert_eq!(root.editor.source(), before);
@@ -400,7 +423,7 @@ fn visual_structural_keys(root: &mut App, el: &ActiveEventLoop) {
     enter(root);
     assert_eq!(root.editor.source(), "## 标题 ##\n\n\n\n段落");
     assert!(root.rich_caret(root.editor.selection().focus).is_some());
-    event(root, el, WindowEvent::Ime(Ime::Commit("新正文".into())));
+    commit_ime(root, el, "新正文");
     assert_eq!(root.editor.source(), "## 标题 ##\n\n新正文\n\n段落");
 
     install_visual_fixture(root, "第一句😀第二句");
@@ -420,7 +443,7 @@ fn visual_structural_keys(root: &mut App, el: &ActiveEventLoop) {
         tap_tail(root, "普通");
         let at = root.editor.selection().focus;
         assert!(at >= mixed.find("普通").unwrap() && root.rich_caret(at).is_some());
-        event(root, el, WindowEvent::Ime(Ime::Commit("改😀".into())));
+        commit_ime(root, el, "改😀");
         assert_eq!(
             root.editor.source(),
             format!("{}改😀{}", &mixed[..at], &mixed[at..])
@@ -449,6 +472,188 @@ fn visual_structural_keys(root: &mut App, el: &ActiveEventLoop) {
     root.reveal = None;
     root.rich_scroll = 0.;
     root.source_scroll = 0.;
+    settle(root);
+}
+
+fn visual_blank_clicks(root: &mut App, el: &ActiveEventLoop) {
+    use winit::keyboard::{Key, ModifiersState};
+    let original = std::mem::replace(&mut root.editor, Editor::new(String::new()));
+    let mode = root.mode;
+    let active = root.active;
+    let fixture = "# Heading\n\n- last list item\n";
+    install_visual_fixture(root, fixture);
+    let heading_start = fixture.find("Heading").unwrap();
+    let v = root.viewport().unwrap();
+    let page = root.page.as_ref().unwrap();
+    let layout = page.layout().unwrap();
+    let x = v.area.left + page.theme.margin + 24.;
+    let first_top = layout.block_bounds(0).unwrap().start;
+    assert!(first_top > 0.);
+    let top = v.area.top + first_top / 2.;
+    let below = v.area.top + layout.content_bottom() + 10.;
+    assert!(below < v.area.bottom);
+
+    // Real window mouse event path. A leading H1 marker remains intact.
+    click(root, el, x, top);
+    assert_eq!(root.editor.selection(), Selection::caret(heading_start));
+    assert!(root.rich_caret(heading_start).is_some());
+    root.key_pressed(Key::Character("X".into()), Some("X"));
+    assert!(root.editor.source().starts_with("# XHeading\n"));
+    root.mods = ModifiersState::CONTROL;
+    root.key_pressed(Key::Character("z".into()), None);
+    root.mods = ModifiersState::empty();
+    assert_eq!(root.editor.source(), fixture);
+
+    settle(root);
+    click(root, el, x, below);
+    assert_eq!(root.editor.selection(), Selection::caret(fixture.len()));
+    assert!(root.rich_caret(fixture.len()).is_some());
+    root.key_pressed(Key::Character("X".into()), Some("X"));
+    assert_eq!(root.editor.source(), format!("{fixture}\nX"));
+    root.mods = ModifiersState::CONTROL;
+    root.key_pressed(Key::Character("z".into()), None);
+    root.mods = ModifiersState::empty();
+    assert_eq!(root.editor.source(), fixture);
+
+    settle(root);
+    let selected = Selection::caret(heading_start + 1);
+    root.editor.set_selection(selected).unwrap();
+    root.set_read_only(true);
+    click(root, el, x, top);
+    assert_eq!(root.editor.selection(), selected);
+    click(root, el, x, below);
+    assert_eq!(root.editor.selection(), selected);
+
+    let between = "First\r\n\r\nSecond";
+    install_visual_fixture(root, between);
+    let area = root.viewport().unwrap().area;
+    let layout = root.page.as_ref().unwrap().layout().unwrap();
+    let prev = layout.block_bounds(0).unwrap().end;
+    let next = layout.block_top(1).unwrap();
+    assert!(next > prev);
+    click(root, el, area.left + 55., area.top + (prev + next) * 0.5);
+    let byte = "First\r\n".len();
+    assert_eq!(root.editor.selection(), Selection::caret(byte));
+    assert!(root.rich_caret(byte).is_some());
+    root.key_pressed(Key::Character("X".into()), Some("X"));
+    assert_eq!(root.editor.source(), "First\r\n\r\nX\r\n\r\nSecond");
+    root.mods = ModifiersState::CONTROL;
+    root.key_pressed(Key::Character("z".into()), None);
+    root.mods = ModifiersState::empty();
+    assert_eq!(root.editor.source(), between);
+
+    install_visual_fixture(root, "");
+    let area = root.viewport().unwrap().area;
+    click(root, el, area.left + 40., area.top + 55.);
+    assert_eq!(root.editor.selection(), Selection::caret(0));
+    assert!(root.rich_caret(0).is_some());
+    root.key_pressed(Key::Character("X".into()), Some("X"));
+    assert_eq!(root.editor.source(), "X");
+    install_visual_fixture(root, original.source());
+    root.editor = original;
+    root.mode = mode;
+    root.active = active;
+    root.page = None;
+    root.displayed = None;
+    settle(root);
+}
+
+fn visual_boundary_keys(root: &mut App, el: &ActiveEventLoop) {
+    use winit::keyboard::{Key, ModifiersState, NamedKey};
+    let original = std::mem::replace(&mut root.editor, Editor::new(String::new()));
+    let (mode, active) = (root.mode, root.active);
+
+    install_visual_fixture(root, "Before **bold**");
+    let last = glyph(root, Target::Rich, 12..13);
+    click(root, el, last.right + 4., last.center_y());
+    assert_eq!(root.editor.selection(), Selection::caret(15));
+    root.key_pressed(Key::Character("x".into()), Some("x"));
+    settle(root);
+    assert_eq!(root.editor.source(), "Before **bold**x");
+    root.key_pressed(Key::Named(NamedKey::Space), Some(" "));
+    settle(root);
+    assert_eq!(root.editor.source(), "Before **bold**x ");
+    assert!(root.rich_caret(root.editor.selection().focus).is_some());
+    root.key_pressed(Key::Named(NamedKey::Backspace), None);
+    settle(root);
+    assert_eq!(root.editor.source(), "Before **bold**x");
+
+    install_visual_fixture(root, "\\*a");
+    let star = glyph(root, Target::Rich, 0..2);
+    click(root, el, star.right - star.width() * 0.12, star.center_y());
+    assert_eq!(root.editor.selection(), Selection::caret(2));
+    root.key_pressed(Key::Named(NamedKey::Backspace), None);
+    settle(root);
+    assert_eq!(root.editor.source(), "a");
+
+    for source in [
+        "![alt](img.png)",
+        "| A | B |\n|---|---|\n| a | b |",
+        "```\ncode\n```",
+    ] {
+        install_visual_fixture(root, source);
+        let v = root.viewport().unwrap();
+        let bottom = root
+            .page
+            .as_ref()
+            .unwrap()
+            .layout()
+            .unwrap()
+            .content_bottom();
+        click(root, el, v.area.left + 65., v.area.top + bottom + 18.);
+        root.key_pressed(Key::Character("x".into()), Some("x"));
+        root.key_pressed(Key::Named(NamedKey::Enter), None);
+        settle(root);
+        assert_eq!(root.editor.source(), source);
+        assert!(!root.editor.can_undo());
+    }
+
+    let complex = "\u{feff}# Title\r\n\r\n| A | B |\r\n|---|---|\r\n| a | b |\r\n\r\n```\r\ncode\r\n```";
+    install_visual_fixture(root, complex);
+    let ctrl = |root: &mut App, key: &str| {
+        root.mods = ModifiersState::CONTROL;
+        root.key_pressed(Key::Character(key.into()), None);
+        root.mods = ModifiersState::empty();
+    };
+    ctrl(root, "a");
+    assert_eq!(root.editor.selection().range(), 3..complex.len());
+    root.key_pressed(Key::Named(NamedKey::Backspace), None);
+    settle(root);
+    assert_eq!(root.editor.source(), "\u{feff}");
+    ctrl(root, "z");
+    settle(root);
+    assert_eq!(root.editor.source(), complex);
+    ctrl(root, "a");
+    root.key_pressed(Key::Character("x".into()), Some("x"));
+    settle(root);
+    assert_eq!(root.editor.source(), "\u{feff}x");
+
+    install_visual_fixture(root, "Before **boldword** after");
+    let w = glyph(root, Target::Rich, 13..14);
+    click(root, el, w.left + w.width() * 0.12, w.center_y());
+    assert_eq!(root.editor.selection(), Selection::caret(13));
+    assert!(root.format_available(MarkdownCommand::Bold));
+    ctrl(root, "b");
+    assert_eq!(root.editor.source(), "Before **boldword** after");
+    root.key_pressed(Key::Character("x".into()), Some("x"));
+    settle(root);
+    root.key_pressed(Key::Character("y".into()), Some("y"));
+    settle(root);
+    assert_eq!(root.editor.source(), "Before **bold**xy**word** after");
+    ctrl(root, "z");
+    settle(root);
+    assert_eq!(root.editor.source(), "Before **boldword** after");
+
+    install_visual_fixture(root, "");
+    root.editor = original;
+    root.mode = mode;
+    root.active = active;
+    root.document_serial += 1;
+    root.page = None;
+    root.source_page = None;
+    root.outline = None;
+    root.displayed = None;
+    root.reveal = None;
     settle(root);
 }
 
@@ -744,6 +949,8 @@ fn native_context_menus(root: &mut App, el: &ActiveEventLoop) {
         .with_offset((v.area.left, v.area.top - root.rich_scroll));
     root.set_active(Target::Source);
     let menu = right(root, link);
+    assert_eq!(root.active, Target::Source, "native popup preparation cannot take document focus");
+    assert_eq!(root.editor.selection(), selected);
     assert_eq!(menu.request.content, ContextContent::Visual);
     assert!(!menu.request.editable && !menu.request.editor_locked);
     assert_eq!(
@@ -754,6 +961,8 @@ fn native_context_menus(root: &mut App, el: &ActiveEventLoop) {
     assert!(
         matches!(&menu.request.target, ContextTarget::Link { url, can_open: true } if url == "https://example.com/jade-editor")
     );
+    assert!(!root.context_command(&menu, EditorAction::Delete, false));
+    assert_eq!(root.active, Target::Source);
     assert!(root.context_command(&menu, EditorAction::CopyLink, false));
     assert_eq!(
         root.context_link_evidence.last().unwrap(),
@@ -763,6 +972,12 @@ fn native_context_menus(root: &mut App, el: &ActiveEventLoop) {
     assert!(
         matches!(root.render_evidence.last(), Some(Event::LinkClick { url, .. }) if url == "https://example.com/jade-editor")
     );
+    let preview = right(root, code);
+    assert!(root.context_command(&preview, EditorAction::SelectAll, false));
+    assert_eq!(root.active, Target::Source, "preview command cannot move editing focus");
+    assert_eq!(root.editor.selection(), selected, "preview selection stays separate");
+    assert!(root.copy_value_from(Target::Rich).unwrap().contains("本机验证"));
+    root.preview_selection = None;
     let menu = right(root, code);
     assert!(matches!(&menu.request.target, ContextTarget::Code { .. }));
     assert!(root.context_command(&menu, EditorAction::CopyCode, false));
@@ -1128,8 +1343,17 @@ impl ApplicationHandler<Wake> for Test {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         let root = &mut self.app;
         root.initialize(el, false).unwrap();
+        event(root, el, WindowEvent::Focused(true));
+        save_as_alias_preserves_external_bytes(root);
+        task_host_test::pointer(root, el);
+        keyboard_host_test::native_keys(root, el);
+        table_host_test::exercise(el, root.proxy.clone());
+        code_host_test::exercise(el, root.proxy.clone());
         visual_caret_formats(root, el);
         visual_structural_keys(root, el);
+        visual_boundary_keys(root, el);
+        visual_blank_clicks(root, el);
+        super::history_host_test::exercise(el, root.proxy.clone());
         root.draw().unwrap();
 
         // A known blank source line has insertion geometry but no baked-in caret
@@ -1265,6 +1489,7 @@ impl ApplicationHandler<Wake> for Test {
         assert_eq!(root.editor.source(), self.original);
         event(root, el, WindowEvent::Focused(false));
         assert!(root.divider_drag.is_none());
+        event(root, el, WindowEvent::Focused(true));
         let ratio = root.split_ratio;
         point(root, el, v.area.left, 102.);
         assert_eq!(root.split_ratio, ratio);
@@ -1322,6 +1547,7 @@ impl ApplicationHandler<Wake> for Test {
         assert_eq!(root.editor.source(), self.original);
         root.draw().unwrap();
         let before = root.editor.source().to_owned();
+        event(root, el, WindowEvent::Ime(Ime::Enabled));
         event(
             root,
             el,
@@ -1331,7 +1557,18 @@ impl ApplicationHandler<Wake> for Test {
         assert_eq!(root.editor.source(), before);
         event(root, el, WindowEvent::Ime(Ime::Disabled));
         assert_eq!(root.editor.source(), before);
-        event(root, el, WindowEvent::Ime(Ime::Commit("👩‍💻🇨🇳".into())));
+        event(root, el, WindowEvent::Ime(Ime::Commit("late".into())));
+        assert_eq!(root.editor.source(), before);
+
+        // A real Windows window-event dispatch with a synthetic focus change:
+        // losing focus after preedit clears must still retire the pending commit.
+        event(root, el, WindowEvent::Ime(Ime::Enabled));
+        event(root, el, WindowEvent::Ime(Ime::Preedit(String::new(), None)));
+        event(root, el, WindowEvent::Focused(false));
+        event(root, el, WindowEvent::Focused(true));
+        event(root, el, WindowEvent::Ime(Ime::Commit("late after focus".into())));
+        assert_eq!(root.editor.source(), before);
+        commit_ime(root, el, "👩‍💻🇨🇳");
         assert!(root.editor.source().contains("😀👩‍💻🇨🇳"));
         root.delete(false);
         assert!(root.editor.source().contains("😀👩‍💻 **"));
@@ -1373,7 +1610,7 @@ impl ApplicationHandler<Wake> for Test {
         let bold = glyph(root, Target::Rich, first..second);
         click(root, el, bold.right - 0.5, bold.center_y());
         assert_eq!(root.editor.selection(), Selection::caret(second));
-        event(root, el, WindowEvent::Ime(Ime::Commit("中👩🏽‍💻".into())));
+        commit_ime(root, el, "中👩🏽‍💻");
         assert!(root.editor.source().contains("**粗中👩🏽‍💻体**"));
         root.delete(false);
         assert!(root.editor.source().contains("**粗中体**"));
@@ -1383,28 +1620,65 @@ impl ApplicationHandler<Wake> for Test {
 
         root.draw().unwrap();
         let table = root.editor.source().find("|a|b|").unwrap();
-        let page = root.page.as_ref().unwrap();
-        let block = page.projection.block_at_source(table).unwrap();
-        let positions = page.layout().unwrap().block_bounds(block).unwrap();
+        let cell = root.rich_position_at(table + 1).unwrap();
+        let cell_bounds = root
+            .page
+            .as_ref()
+            .unwrap()
+            .layout()
+            .unwrap()
+            .editor_table_cell_bounds(cell)
+            .unwrap();
         let area = root.viewport().unwrap().area;
         click(
             root,
             el,
-            area.left + 50.,
-            area.top + positions.start + 8. - root.rich_scroll,
+            area.left + cell_bounds.center_x(),
+            area.top + cell_bounds.center_y() - root.rich_scroll,
         );
-        assert_eq!(root.blocked, Some(table));
+        assert!(root.blocked.is_none(), "plain table cell is editable");
+        let picked = root
+            .rich_position_at(root.editor.selection().focus)
+            .unwrap();
+        assert_eq!(
+            (picked.block(), picked.region()),
+            (cell.block(), cell.region())
+        );
+
+        // A genuine protected hit: the painted code header, not the editable body.
+        let fence = root.editor.source().find("```rust").unwrap();
+        let code = root.editor.source().find("let value = 42;").unwrap();
+        let body = root
+            .page
+            .as_ref()
+            .unwrap()
+            .layout()
+            .unwrap()
+            .editor_code_body_bounds(root.rich_position_at(code).unwrap())
+            .unwrap();
+        click(
+            root,
+            el,
+            area.left + body.left + 13.,
+            area.top + body.top - 3. - root.rich_scroll,
+        );
+        assert_eq!(root.blocked, Some(fence));
+        root.insert("标题不能写入");
+        assert_eq!(root.editor.source(), before);
         root.button(Button::SourceAt);
         root.draw().unwrap();
         assert_eq!(root.mode, Mode::Source);
         assert!(root.page.is_none());
+        assert_eq!(root.editor.selection(), Selection::caret(fence));
         assert_eq!(
             root.viewport().unwrap().source.unwrap().width(),
             root.viewport().unwrap().width
         );
         let source_color = glyph(root, Target::Source, span.clone());
         assert!(colors(root, source_color) > 5);
-        assert_eq!(root.editor.selection(), Selection::caret(table));
+
+        // The following save/reopen round trip still edits the raw table prefix.
+        root.editor.set_selection(Selection::caret(table)).unwrap();
 
         let dir = std::env::current_dir()
             .unwrap()
@@ -1544,6 +1818,14 @@ impl ApplicationHandler<Wake> for Test {
 
     fn user_event(&mut self, el: &ActiveEventLoop, event: Wake) {
         match event {
+            Wake::Find(action) => {
+                if let Some(test) = &mut self.find_test {
+                    if test.action(action) {
+                        self.finished = true;
+                        el.exit();
+                    }
+                }
+            }
             Wake::Accessibility(request) => {
                 self.app.accessibility_event(request);
                 self.app.draw().unwrap();
@@ -1551,11 +1833,20 @@ impl ApplicationHandler<Wake> for Test {
             Wake::Probe(Probe::Visual) => {
                 assert_eq!(
                     self.app.editor.source(),
-                    format!("\u{feff}{}", native_uia_test::EDITED)
+                    format!("\u{feff}{}", native_uia_test::EDITED.replace('\n', "\r\n"))
                 );
                 self.app.switch(Mode::Visual);
                 let at = self.app.editor.source().find('😀').unwrap();
                 self.app.editor.set_selection(Selection::caret(at)).unwrap();
+                self.app.draw().unwrap();
+            }
+            Wake::Probe(Probe::LongVisual) => {
+                self.app.switch(Mode::Visual);
+                self.app.draw().unwrap();
+            }
+            Wake::Probe(Probe::LongSplit) => {
+                self.app.switch(Mode::Split);
+                self.app.set_active(Target::Source);
                 self.app.draw().unwrap();
             }
             #[cfg(feature = "editor-toolbar")]
@@ -1585,11 +1876,104 @@ impl ApplicationHandler<Wake> for Test {
             }
             Wake::Probe(Probe::Finish) => {
                 self.uia.take().unwrap().join().unwrap();
-                self.finished = true;
-                el.exit();
+                self.find_test = Some(super::find_panel::tests::FindTest::new(el, self.app.proxy.clone()));
             }
         }
     }
 
     fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+}
+
+fn save_as_alias_preserves_external_bytes(root: &mut App) {
+    let base = std::env::temp_dir().join(format!(
+        "jade-save-as-native-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    struct Fixture(PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir(self.0.join("alias"));
+            let _ = fs::remove_file(self.0.join("real/jade.md"));
+            let _ = fs::remove_file(self.0.join("real/new.md"));
+            let _ = fs::remove_file(self.0.join("hard.md"));
+            let _ = fs::remove_file(self.0.join("copy.md"));
+            let _ = fs::remove_dir(self.0.join("real"));
+            let _ = fs::remove_dir(&self.0);
+        }
+    }
+    fs::create_dir(&base).unwrap();
+    let _fixture = Fixture(base.clone());
+    let real = base.join("real");
+    fs::create_dir(&real).unwrap();
+    let file = real.join("jade.md");
+    let alias = base.join("alias");
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&alias)
+        .arg(&real)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let original = "first\r\n";
+    let external = "other\r\n";
+    fs::write(&file, original).unwrap();
+    let hard = base.join("hard.md");
+    fs::hard_link(&file, &hard).unwrap();
+    let old_file = root.file.replace(file.clone());
+    let old_snapshot = root
+        .file_snapshot
+        .replace(files::FileSnapshot::read(&file).unwrap().1);
+    let old_editor = std::mem::replace(&mut root.editor, Editor::new(original.into()));
+    let old_notice = std::mem::take(&mut root.notice);
+    root.editor
+        .set_selection(Selection::caret(original.len()))
+        .unwrap();
+    root.editor.insert_source("dirty").unwrap();
+    let selection = root.editor.selection();
+    let revision = root.editor.revision();
+    let draft = root.editor.source().to_owned();
+    fs::write(&file, external).unwrap();
+    for path in [alias.join("jade.md"), file.with_file_name("JADE.md"), hard.clone()] {
+        assert_eq!(fs::read(&path).unwrap(), external.as_bytes());
+        assert!(!root.persist_selected(path.clone()), "overwrote Save As alias {path:?}");
+        assert_eq!(fs::read(&file).unwrap(), external.as_bytes());
+        assert_eq!(fs::read(&path).unwrap(), external.as_bytes());
+        assert_eq!(root.file.as_deref(), Some(file.as_path()));
+        assert!(root.editor.is_dirty());
+        assert!(root.editor.can_undo());
+        assert_eq!(root.editor.selection(), selection);
+        assert_eq!(root.editor.revision(), revision);
+        assert_eq!(root.editor.source(), draft);
+        assert_eq!(fs::read_dir(&real).unwrap().count(), 1, "stray save temp file");
+    }
+    // A different process can publish a new ID by replacing the original directory entry.
+    let new = real.join("new.md");
+    fs::write(&new, b"reset\r\n").unwrap();
+    fs::rename(&new, &file).unwrap();
+    assert!(!root.persist_selected(alias.join("jade.md")));
+    assert_eq!(fs::read(&file).unwrap(), b"reset\r\n");
+    assert!(!root.persist_selected(hard.clone()));
+    assert_eq!(fs::read(&hard).unwrap(), external.as_bytes());
+
+    fs::remove_file(&file).unwrap();
+    assert!(!root.persist_selected(alias.join("jade.md")));
+    assert!(!file.exists());
+    assert!(root.editor.is_dirty());
+    assert_eq!(root.editor.source(), draft);
+
+    let copy = base.join("copy.md");
+    assert!(root.persist_selected(copy.clone()));
+    assert_eq!(fs::read(&copy).unwrap(), draft.as_bytes());
+    assert!(!file.exists());
+    assert_eq!(fs::read(&hard).unwrap(), external.as_bytes());
+    assert!(!root.editor.is_dirty());
+    root.editor = old_editor;
+    root.file = old_file;
+    root.file_snapshot = old_snapshot;
+    root.notice = old_notice;
+    root.update_title();
 }

@@ -83,3 +83,22 @@ pub(crate) fn grapheme_at_utf16(text: &str, utf16: usize, trailing: bool) -> Opt
 pub fn byte_to_utf16(text: &str, byte: usize) -> Option<usize> {
     Some(text.get(..byte)?.encode_utf16().count())
 }
+
+/// Move to the next directional word edge, counting punctuation as a segment.
+/// The input and returned positions are UTF-8 byte offsets on grapheme boundaries.
+pub fn word_edge(text: &str, at: usize, forward: bool) -> Option<usize> {
+    use unicode_segmentation::UnicodeSegmentation;
+    let offset = if forward {
+        text.get(at..)?
+            .split_word_bound_indices()
+            .find(|(_, word)| !word.trim().is_empty())
+            .map_or(text.len(), |(i, word)| at + i + word.len())
+    } else {
+        text.get(..at)?
+            .split_word_bound_indices()
+            .rev()
+            .find(|(_, word)| !word.trim().is_empty())
+            .map_or(0, |(i, _)| i)
+    };
+    snap_grapheme(text, offset, forward)
+}

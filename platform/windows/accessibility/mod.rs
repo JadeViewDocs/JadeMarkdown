@@ -4,6 +4,7 @@
 pub mod editor;
 mod frame;
 mod measured_text;
+mod literal_text;
 mod provider;
 mod snapshot;
 mod source;
@@ -118,10 +119,19 @@ impl State {
     }
 
     fn make_frame(&self, tree: TreeUpdate) -> AccessibilityFrame {
-        let source = self.text_source.as_ref()
+        AccessibilityFrame { tree, sources: self.bound_source().into_iter().collect() }
+    }
+
+    fn bound_source(&self) -> Option<source::BoundSource> {
+        self.text_source.as_ref()
             .filter(|(revision, _)| *revision == self.revision)
-            .map(|(revision, source)| (*revision, source.clone(), self.reading.logical_runs()));
-        AccessibilityFrame { tree, source }
+            .map(|(revision, source)| source::BoundSource {
+                root: self.document_id(),
+                revision: *revision,
+                document: source.clone(),
+                runs: self.reading.logical_runs(),
+                selection: None,
+            })
     }
 
     /// Supply the immutable source owned by this committed frame. No text is

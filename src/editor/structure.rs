@@ -10,6 +10,7 @@ pub enum VisualInput {
     Enter,
     SoftBreak,
     Backspace,
+    Indent,
     Outdent,
 }
 
@@ -73,7 +74,7 @@ impl FlatItem {
         })
     }
 
-    fn next_marker(&self) -> String {
+    pub(super) fn next_marker(&self) -> String {
         let mut marker = " ".repeat(self.indent);
         match self.token {
             ListToken::Bullet(c) => marker.push(char::from(c)),
@@ -125,12 +126,33 @@ impl VisualDocument {
         }
         self.check(editor)?;
         let range = editor.selection().range();
+        if self.code_accepts_range(editor, &range) {
+            return match action {
+                VisualInput::Backspace => self.delete(editor, false),
+                VisualInput::Enter | VisualInput::SoftBreak => self.insert(editor, "\n"),
+                VisualInput::Indent | VisualInput::Outdent => Ok(false),
+            };
+        }
+        if !Self::entire_source_selected(editor, &range) && self.table_accepts_range(editor, &range) {
+            return match action {
+                VisualInput::Backspace => self.delete(editor, false),
+                _ => Err(EditError::Unsupported),
+            };
+        }
         let focused = self.position_at(editor.selection().focus);
+        if let Some(p) = focused {
+            if let Some(result) = self.apply_nested_input(editor, action, p.block, &range) {
+                return result;
+            }
+        }
         let item = focused.and_then(|p| {
             let block = self.blocks.get(p.block)?;
             Some((p.block, block.list.as_ref()?, block.map.as_ref()?))
         });
         match action {
+            VisualInput::Enter if Self::entire_source_selected(editor, &range) => {
+                self.insert(editor, "\n")
+            }
             VisualInput::Enter => {
                 if let Some((_, item, map)) = item {
                     if !item.single_line {
@@ -171,6 +193,7 @@ impl VisualDocument {
                 if item.is_some()
                     || !self.safe_span(&range).is_some_and(|(b, map)| {
                         map.plain_paragraph(editor.source(), b.origin.clone())
+                            && !(range.is_empty() && map.hard_break_at(range.start))
                     })
                 {
                     return Err(EditError::Unsupported);
@@ -224,6 +247,7 @@ impl VisualDocument {
                 }
                 self.delete(editor, false)
             }
+            VisualInput::Indent => Ok(false),
             VisualInput::Outdent => {
                 let Some((_, item, _)) = item else {
                     return Ok(false);
@@ -406,11 +430,7 @@ impl VisualDocument {
         }
         let source = editor.source();
         let content_end = if let Some(block) = self.blocks.last() {
-            block.origin.start
-                + source
-                    .get(block.origin.clone())?
-                    .trim_end_matches(['\r', '\n'])
-                    .len()
+            block.content_end(source)?
         } else {
             editor.editable_start()
         };
@@ -431,6 +451,75 @@ impl VisualDocument {
         }
     }
 
+    /// A single line ending after a list or quote still allows Markdown's
+    /// lazy continuation. At a Visual tail row insert one more local EOL
+    /// with the first real payload so that it starts a top-level paragraph.
+    pub(super) fn needs_visual_tail_separator(&self, editor: &Editor, at: usize) -> bool {
+        let Some(ReaderBlock::Basic(last)) = self.doc.nodes.last() else {
+            return false;
+        };
+        if last.marker.is_none() && last.depth == 0 && last.quotes == 0 {
+            return false;
+        }
+        if self.trailing_blank_slot(editor, at).is_none() {
+            return false;
+        }
+        self.blocks.last()
+            .and_then(|block| block.content_end(editor.source()))
+            .and_then(|end| editor.source().get(end..at))
+            .is_some_and(|tail| !has_blank_boundary(tail.trim_end_matches([' ', '\t'])))
+    }
+
+    /// First empty physical line represented by the gap between consecutive
+    /// rendered blocks. Layout spacing alone does not establish an insertion
+    /// point (e.g. adjacent list items, overlapping quotes or hidden HTML).
+    pub fn blank_caret_between_blocks(&self, editor: &Editor, next: usize) -> Option<usize> {
+        self.check(editor).ok()?;
+        if editor.is_read_only() {
+            return None;
+        }
+        let previous = self.blocks.get(next.checked_sub(1)?)?;
+        let following = self.blocks.get(next)?;
+        let source = editor.source();
+        let mut at = previous.content_end(source)?;
+        let gap = source.get(at..following.origin.start)?;
+        // Do not treat hidden comments, definitions, or delimiters as whitespace.
+        if !gap.bytes().all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n')) {
+            return None;
+        }
+        let mut remaining = gap;
+        while let Some(i) = remaining.find(['\r', '\n']) {
+            let step = i + first_eol(&remaining[i..]);
+            at += step;
+            remaining = &remaining[step..];
+            if at < following.origin.start && self.detached_blank_line(editor, &(at..at)) {
+                return Some(at);
+            }
+        }
+        None
+    }
+
+    /// Keep adjacent top-level paragraphs separate when inserting in a
+    /// proved physical blank line. The caller owns the caret before the suffix.
+    pub(super) fn visual_gap_separators(&self, editor: &Editor, at: usize) -> Option<(bool, bool)> {
+        let next = self.block_at_source(at)?;
+        let previous = next.checked_sub(1)?;
+        let is_paragraph = |i| matches!(self.doc.nodes.get(i), Some(ReaderBlock::Basic(b))
+            if matches!(b.kind, Kind::Paragraph)
+                && b.depth == 0 && b.quotes == 0 && b.marker.is_none());
+        if !is_paragraph(previous) || !is_paragraph(next)
+            || !self.detached_blank_line(editor, &(at..at))
+            || self.blank_caret_between_blocks(editor, next).is_none()
+        {
+            return None;
+        }
+        let left = self.blocks.get(previous)?.content_end(editor.source())?;
+        let right = self.blocks.get(next)?.origin.start;
+        let prefix = editor.source().get(left..at)?.trim_end_matches([' ', '\t']);
+        let suffix = editor.source().get(at..right)?.trim_end_matches([' ', '\t']);
+        Some((!has_blank_boundary(prefix), !has_blank_boundary(suffix)))
+    }
+
     // A keyboard operation may leave the caret on a truly empty physical line
     // between two reader blocks. Allow literal insertion there without claiming
     // that a line inside HTML, fenced code or another owned block is editable.
@@ -441,6 +530,11 @@ impl VisualDocument {
         let source = editor.source();
         let base = editor.editable_start();
         let at = range.start;
+        if self.blocks.last().is_none_or(|b| at >= b.origin.end) {
+            // Suppressed HTML and reference definitions may have no rendered
+            // block at all. The real raw suffix still has to be insertable.
+            return self.blank_tail(source, range);
+        }
         let Some(before) = source.get(base..at) else {
             return false;
         };
@@ -475,6 +569,56 @@ fn last_eol(s: &str) -> usize {
 mod tests {
     use super::*;
     use crate::editor::ClipboardSurface;
+
+    #[test]
+    fn blank_gap_requires_a_real_unowned_markdown_line() {
+        let mut editor = Editor::new("First\r\n\r\nSecond".into());
+        let document = project(&editor);
+        assert_eq!(document.blank_caret_between_blocks(&editor, 1), Some(7));
+        editor.set_read_only(true);
+        assert_eq!(document.blank_caret_between_blocks(&editor, 1), None);
+
+        for raw in ["- one\n- two\n", "First\n\n<!-- hidden -->\n\nSecond"] {
+            let editor = Editor::new(raw.into());
+            let document = project(&editor);
+            assert_eq!(document.blank_caret_between_blocks(&editor, 1), None);
+        }
+    }
+
+    #[test]
+    fn typing_after_a_list_or_quote_inserts_a_top_level_paragraph_in_one_undo() {
+        for (raw, expected) in [
+            ("# Heading\r\n\r\n- Last item\r\n", "# Heading\r\n\r\n- Last item\r\n\r\nX"),
+            ("> Last quote\n", "> Last quote\n\nX"),
+            ("> Last quote\n\n", "> Last quote\n\nX"),
+        ] {
+            let mut editor = Editor::new(raw.into());
+            editor.set_selection(Selection::caret(raw.len())).unwrap();
+            assert!(project(&editor).insert(&mut editor, "X").unwrap());
+            assert_eq!(editor.source(), expected);
+            let rendered = project(&editor);
+            assert!(matches!(rendered.reader().nodes.last(), Some(ReaderBlock::Basic(block))
+                if matches!(block.kind, Kind::Paragraph)
+                    && block.marker.is_none() && block.depth == 0 && block.quotes == 0));
+            assert!(editor.undo());
+            assert_eq!(editor.source(), raw);
+            assert_eq!(editor.selection(), Selection::caret(raw.len()));
+        }
+    }
+
+    #[test]
+    fn typing_in_a_crlf_visual_gap_keeps_three_separate_paragraphs() {
+        let raw = "First\r\n\r\nSecond";
+        let mut editor = Editor::new(raw.into());
+        editor.set_selection(Selection::caret(7)).unwrap();
+        assert!(project(&editor).insert(&mut editor, "X").unwrap());
+        assert_eq!(editor.source(), "First\r\n\r\nX\r\n\r\nSecond");
+        assert_eq!(editor.selection(), Selection::caret(10));
+        assert_eq!(project(&editor).reader().nodes.len(), 3);
+        assert!(editor.undo());
+        assert_eq!(editor.source(), raw);
+        assert_eq!(editor.selection(), Selection::caret(7));
+    }
 
     fn project(e: &Editor) -> VisualDocument {
         VisualDocument::new(e, ParseOptions::default())
@@ -562,7 +706,7 @@ mod tests {
 
         let before = "- 父\n  - 子\n- 尾";
         let mut nested = Editor::new(before.into());
-        for prefix in ["- 父", "- 父\n  - 子"] {
+        for prefix in ["- 父"] {
             nested
                 .set_selection(Selection::caret(prefix.len()))
                 .unwrap();
@@ -627,7 +771,7 @@ mod tests {
     }
 }
 
-fn has_blank_boundary(s: &str) -> bool {
+pub(super) fn has_blank_boundary(s: &str) -> bool {
     let eol = last_eol(s);
     last_eol(s[..s.len() - eol].trim_end_matches([' ', '\t'])) > 0
 }

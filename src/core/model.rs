@@ -72,6 +72,24 @@ pub(crate) struct Heading {
     pub source_range: Option<Range<usize>>,
 }
 
+#[cfg(feature = "editor")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum InlineSourceKind {
+    Code,
+    InlineLink,
+    Link,
+    Html,
+    Footnote,
+}
+
+#[cfg(feature = "editor")]
+#[derive(Clone, Debug)]
+pub(crate) struct InlineSource {
+    pub(crate) kind: InlineSourceKind,
+    pub(crate) raw: Range<usize>,
+    pub(crate) displayed: Range<usize>,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Block {
     pub kind: Kind,
@@ -81,6 +99,8 @@ pub(crate) struct Block {
     pub quotes: usize,
     pub marker: Option<Marker>,
     pub align: Alignment,
+    #[cfg(feature = "editor")]
+    pub(crate) inline_sources: Vec<InlineSource>,
 }
 
 impl Default for Block {
@@ -93,6 +113,8 @@ impl Default for Block {
             quotes: 0,
             marker: None,
             align: Alignment::None,
+            #[cfg(feature = "editor")]
+            inline_sources: Vec::new(),
         }
     }
 }
@@ -105,6 +127,10 @@ pub(crate) struct Marker {
     pub position: usize,
     #[cfg(feature = "editor")]
     pub(crate) source_single_line: bool,
+    #[cfg(feature = "editor")]
+    pub(crate) source_task_marker: Option<usize>,
+    #[cfg(feature = "editor")]
+    pub(crate) source_item: Option<Range<usize>>,
     count: Arc<AtomicUsize>,
 }
 
@@ -128,6 +154,10 @@ impl ListState {
             position: self.count.fetch_add(1, Ordering::Relaxed) + 1,
             #[cfg(feature = "editor")]
             source_single_line: false,
+            #[cfg(feature = "editor")]
+            source_task_marker: None,
+            #[cfg(feature = "editor")]
+            source_item: None,
             count: Arc::clone(&self.count),
         }
     }
@@ -139,8 +169,9 @@ impl Marker {
         self.count.load(Ordering::Relaxed)
     }
 
-    pub fn set_task(previous: &mut Option<Self>, checked: bool) {
+    pub fn set_task(previous: &mut Option<Self>, checked: bool) -> &mut Self {
         let marker = previous.get_or_insert_with(|| ListState::default().item());
         marker.checked = Some(checked);
+        marker
     }
 }

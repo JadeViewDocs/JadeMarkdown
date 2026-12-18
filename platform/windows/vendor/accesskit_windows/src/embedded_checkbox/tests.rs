@@ -597,7 +597,7 @@ fn cached_document_range_is_complete_and_does_not_depend_on_measured_nodes() {
         Arc::new(NoAction),
         false,
     );
-    *context.logical.write().unwrap() = Some(Arc::new(initial));
+    *context.logical.write().unwrap() = vec![Arc::new(initial)];
     let provider = text_provider(&provider(&context, DOCUMENT));
     unsafe {
         let cached = provider.DocumentRange().unwrap();
@@ -622,7 +622,7 @@ fn cached_document_range_is_complete_and_does_not_depend_on_measured_nodes() {
 
         let (tree, next) = tree_and_projection(source.clone(), 2, actions.clone());
         *context.tree.write().unwrap() = tree;
-        *context.logical.write().unwrap() = Some(Arc::new(next));
+        *context.logical.write().unwrap() = vec![Arc::new(next)];
         assert_eq!(paragraph.GetText(-1).unwrap().to_string(), LINES[1]);
         assert_eq!(paragraph.Move(TextUnit_Paragraph, 1).unwrap(), 1);
         assert_eq!(paragraph.GetText(-1).unwrap().to_string(), LINES[2]);
@@ -635,7 +635,7 @@ fn cached_document_range_is_complete_and_does_not_depend_on_measured_nodes() {
 
         let (tree, new) = tree_and_projection(Arc::new(Source), 0, actions);
         *context.tree.write().unwrap() = tree;
-        *context.logical.write().unwrap() = Some(Arc::new(new));
+        *context.logical.write().unwrap() = vec![Arc::new(new)];
         assert!(
             cached.GetText(-1).is_err(),
             "old document revision must not be reused"

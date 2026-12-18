@@ -146,6 +146,19 @@ impl LogicalText {
         None
     }
 
+    #[cfg(windows)]
+    pub(crate) fn offset_for_position(&self, position: crate::TextPosition) -> Option<i32> {
+        let spans = &self.index().spans;
+        let block = position.block();
+        let first = spans.partition_point(|span| span.source.block < block);
+        spans[first..].iter().take_while(|span| span.source.block == block).find_map(|span| {
+            let start = self.source.accessibility_text_position(span.source, 0)?;
+            if start.region() != position.region() { return None; }
+            let offset = position.utf16_offset().checked_sub(start.utf16_offset())?;
+            self.offset_for(span.source, offset)
+        })
+    }
+
     pub(crate) fn source_point(&self, offset: i32) -> Option<(AccessibilityId, usize)> {
         let index = self.index();
         let span = if offset == index.total {

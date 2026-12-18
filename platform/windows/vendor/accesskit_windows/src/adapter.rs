@@ -464,13 +464,13 @@ impl Adapter {
         &mut self,
         update_factory: impl FnOnce() -> TreeUpdate,
     ) -> Option<QueuedEvents> {
-        self.update_if_active_with_source(update_factory, None)
+        self.update_if_active_with_sources(update_factory, Vec::new())
     }
 
-    pub(crate) fn update_if_active_with_source(
+    pub(crate) fn update_if_active_with_sources(
         &mut self,
         update_factory: impl FnOnce() -> TreeUpdate,
-        source: Option<crate::LogicalProjection>,
+        sources: Vec<crate::LogicalProjection>,
     ) -> Option<QueuedEvents> {
         match &self.state {
             State::Inactive { .. } => None,
@@ -479,7 +479,7 @@ impl Adapter {
                 let tree = Tree::new(update_factory(), is_window_focused);
                 {
                     let mut storage = context.tree.write().unwrap();
-                    *context.logical.write().unwrap() = source.map(Arc::new);
+                    *context.logical.write().unwrap() = sources.into_iter().map(Arc::new).collect();
                     *storage = tree;
                 }
                 context.is_placeholder.store(false, Ordering::SeqCst);
@@ -494,7 +494,7 @@ impl Adapter {
             State::Active(context) => {
                 let mut handler = AdapterChangeHandler::new(context);
                 let mut tree = context.tree.write().unwrap();
-                *context.logical.write().unwrap() = source.map(Arc::new);
+                *context.logical.write().unwrap() = sources.into_iter().map(Arc::new).collect();
                 tree.update_and_process_changes(update_factory(), &mut handler);
                 handler.enqueue_selection_changes(&tree);
                 Some(QueuedEvents(handler.queue))

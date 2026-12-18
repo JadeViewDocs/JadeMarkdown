@@ -2,7 +2,8 @@
 use super::Mode;
 use jade_markdown::{
     Layout, LayoutJob, ReaderDocument, Renderer, TextPosition, Theme,
-    editor::EditorScrollbar,
+    editor::{EditorPreeditStyle, EditorScrollbar},
+    search::SearchOverlay,
     skia::{
         AlphaType, Canvas, Color, ColorType, Contains, Font, ImageInfo, Paint, Point, Rect,
         surfaces,
@@ -243,6 +244,14 @@ impl<P> Page<P> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct PreeditPaint<'a> {
+    pub origin: [f32; 2],
+    pub layout: &'a Layout,
+    pub width: f32,
+    pub target: Option<(TextPosition, TextPosition)>,
+}
+
 pub struct Pane<'a> {
     pub area: Rect,
     pub layout: Option<&'a Layout>,
@@ -251,7 +260,8 @@ pub struct Pane<'a> {
     pub scrollbar: Option<EditorScrollbar>,
     pub code_toolbar: Option<(&'a Font, [f32; 2], Option<usize>)>,
     pub selection: Option<(TextPosition, TextPosition)>,
-    pub preedit: Option<([f32; 2], &'a Layout, f32)>,
+    pub search: Option<SearchOverlay<'a>>,
+    pub preedit: Option<PreeditPaint<'a>>,
 }
 
 pub struct PaintFrame<'a> {
@@ -261,6 +271,7 @@ pub struct PaintFrame<'a> {
     pub source: Option<Pane<'a>>,
     pub editing_source: bool,
     pub status: &'a str,
+    pub preedit_style: EditorPreeditStyle,
     pub toolbar: ToolbarState,
     #[cfg(feature = "editor-toolbar")]
     pub toolbar_config: &'a jade_markdown::editor::toolbar::ToolbarConfig,
@@ -393,10 +404,10 @@ pub fn paint(
             );
         }
         if let Some(source) = &frame.source {
-            paint_pane(c, source, blue);
+            paint_pane(c, source, frame.preedit_style);
         }
         if let Some(rich) = &frame.rich {
-            paint_pane(c, rich, blue);
+            paint_pane(c, rich, frame.preedit_style);
         }
         c.draw_rect(
             Rect::from_xywh(0., v.height - 27., v.width, 27.),
@@ -408,7 +419,7 @@ pub fn paint(
     surface.present()
 }
 
-fn paint_pane(c: &Canvas, pane: &Pane<'_>, blue: Color) {
+fn paint_pane(c: &Canvas, pane: &Pane<'_>, preedit_style: EditorPreeditStyle) {
     let view = pane.area;
     c.save();
     c.clip_rect(view, None, false);
@@ -416,7 +427,13 @@ fn paint_pane(c: &Canvas, pane: &Pane<'_>, blue: Color) {
     c.translate((view.left, view.top - pane.scroll));
     let visible = pane.scroll..pane.scroll + view.height();
     if let Some(layout) = pane.layout {
-        layout.paint_overlays(c, visible.clone(), pane.theme, &[]);
+        if let Some(search) = &pane.search {
+            layout.paint_document_search(c, visible.clone(), pane.theme, SearchOverlay {
+                hits: search.hits, active: search.active, first_block: search.first_block,
+            }, false);
+        } else {
+            layout.paint_overlays(c, visible.clone(), pane.theme, &[]);
+        }
         if let Some((font, pointer, pressed)) = pane.code_toolbar {
             layout.paint_code_copy(c, visible.clone(), pointer, pressed, pane.theme, font);
         }
@@ -424,21 +441,31 @@ fn paint_pane(c: &Canvas, pane: &Pane<'_>, blue: Color) {
             layout.paint_selection(c, a, b, visible, pane.theme.selection);
         }
     }
-    if let Some(([x, top], preedit, width)) = pane.preedit {
-        let height = preedit.content_bottom().max(19.);
-        c.draw_rect(
-            Rect::from_xywh(x + 2., top, width + 6., height + 2.),
-            &solid(Color::from_rgb(231, 241, 253)),
-        );
+    if let Some(PreeditPaint { origin: [x, top], layout, width, target }) = pane.preedit {
+        let height = layout.content_bottom().max(19.);
+        if let Some(background) = preedit_style.background {
+            c.draw_rect(
+                Rect::from_xywh(x + 2., top, width + 6., height + 2.),
+                &solid(background),
+            );
+        }
         c.save();
         c.translate((x + 5., top));
-        preedit.paint_overlays(c, 0. ..height, pane.theme, &[]);
+        layout.paint_overlays(c, 0. ..height, pane.theme, &[]);
+        if let Some(((a, b), clause)) = target
+            .filter(|(a, b)| a != b)
+            .zip(preedit_style.marked_clause)
+        {
+            layout.paint_selection(c, a, b, 0. ..height, clause);
+        }
         c.restore();
-        c.draw_line(
-            (x + 3., top + height + 1.),
-            (x + width + 6., top + height + 1.),
-            &solid(blue),
-        );
+        if let Some(underline) = preedit_style.underline {
+            c.draw_line(
+                (x + 3., top + height + 1.),
+                (x + width + 6., top + height + 1.),
+                &solid(underline),
+            );
+        }
     }
     c.restore();
     if let Some(bar) = pane.scrollbar {

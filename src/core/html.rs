@@ -7,6 +7,8 @@ use pulldown_cmark::Alignment;
 
 mod table;
 pub(super) use table::standalone_table;
+#[cfg(feature = "editor")]
+pub(super) mod editor_island;
 
 /// 丢弃标签及其内部内容的外部元素。
 const DROPPED: &[&str] = &[
@@ -789,6 +791,8 @@ impl HtmlRenderer {
                     quotes: self.quotes,
                     depth: self.depth,
                     marker,
+                    #[cfg(feature = "editor")]
+                    inline_sources: Vec::new(),
                 });
             }
             "hr" => {

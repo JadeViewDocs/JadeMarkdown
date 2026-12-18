@@ -29,10 +29,13 @@ pub struct PaneView<'a> {
     pub view: PresentedView<'a>,
     pub document: &'a Arc<ReaderDocument>,
     pub selection: Option<(TextPosition, TextPosition)>,
+    /// Renderer generation for this pane's current document and geometry.
     pub generation: u64,
     pub label: &'a str,
     /// Exact editable source, without the encoding mark. Never pass it for a rendered pane.
     pub source_value: Option<&'a str>,
+    /// Exact parsed task markers supported by this visual view, by document block.
+    pub task_editable: Option<&'a dyn Fn(usize) -> bool>,
     pub writable: bool,
 }
 
@@ -41,11 +44,15 @@ struct Surface {
     generation: u64,
     visible: bool,
     writable: bool,
+    tasks_enabled: bool,
+    logical_selection: Option<(TextPosition, TextPosition)>,
+    logical_ticket: u64,
 }
 
 pub enum EditorEffect {
     Pane(Pane, Effect),
     SetSourceValue(Box<str>),
+    ToggleTask(usize),
 }
 
 /// Holds only the platform projection. Before UIA asks to discover this window,
@@ -54,6 +61,8 @@ pub struct EditorAccessibility {
     active: bool,
     surfaces: [Surface; 3],
     focus: Option<(Pane, Option<NodeId>)>,
+    editable_tasks: Vec<(NodeId, usize)>,
+    next_logical_ticket: u64,
 }
 
 impl Default for EditorAccessibility {
@@ -68,8 +77,13 @@ impl Default for EditorAccessibility {
                 generation: 0,
                 visible: false,
                 writable: false,
+                tasks_enabled: false,
+                logical_selection: None,
+                logical_ticket: 0,
             }),
             focus: None,
+            editable_tasks: Vec::new(),
+            next_logical_ticket: 0,
         }
     }
 }
@@ -96,8 +110,12 @@ impl EditorAccessibility {
         let mut changed = chrome_changed || self.focus != Some(focus_key);
         self.focus = Some(focus_key);
         let mut source_value = None;
+        let task_editable = panes[Pane::Visual.slot()]
+            .as_ref()
+            .and_then(|view| view.task_editable);
         for (pane, view) in Pane::ALL.into_iter().zip(panes) {
             let surface = &mut self.surfaces[pane.slot()];
+            let was_visible = surface.visible;
             changed |= surface.visible != view.is_some();
             surface.visible = view.is_some();
             let Some(view) = view else {
@@ -109,21 +127,36 @@ impl EditorAccessibility {
                     surface.state.text_source = None;
                 }
                 surface.writable = false;
+                surface.tasks_enabled = false;
+                surface.logical_selection = None;
+                surface.logical_ticket = 0;
                 continue;
             };
+            if !was_visible || surface.generation != view.generation || surface.writable != view.writable {
+                self.next_logical_ticket = self.next_logical_ticket.wrapping_add(1).max(1);
+                surface.logical_ticket = self.next_logical_ticket;
+            }
             changed |= view.writable != surface.writable;
+            changed |= view.task_editable.is_some() != surface.tasks_enabled;
+            surface.tasks_enabled = view.task_editable.is_some();
             surface.writable = view.writable;
             surface.generation = view.generation;
             if pane == Pane::Source {
                 source_value = view.source_value;
-            }
-            if pane == Pane::Preview {
+                if surface.state.text_source.as_ref().is_none_or(|(bound, _)| *bound != view.generation) {
+                    surface.state.text_source = source_value
+                        .and_then(|value| super::source::SourceText::literal(view.document.clone(), value))
+                        .map(|source| (view.generation, Arc::new(source)));
+                }
+            } else {
                 surface.state.bind_document_source(
                     view.generation,
                     view.document.clone(),
                     view.view.theme,
                 );
             }
+            changed |= surface.logical_selection != view.selection;
+            surface.logical_selection = view.selection;
             changed |= surface
                 .state
                 .present(
@@ -144,6 +177,7 @@ impl EditorAccessibility {
         let mut children = Vec::with_capacity(3);
         let mut nodes = Vec::new();
         let mut focus = ROOT;
+        self.editable_tasks.clear();
         for pane in Pane::ALL {
             let surface = &self.surfaces[pane.slot()];
             let state = &surface.state;
@@ -176,6 +210,25 @@ impl EditorAccessibility {
                     // Visual uses actual TextRuns and native text-selection
                     // queries, not a fake Value setter which would lose markup.
                 }
+                if node.role() == Role::CheckBox {
+                    let editable = task_editable
+                        .filter(|_| pane == Pane::Visual)
+                        .and_then(|is_editable| {
+                            state.visible.iter().find_map(|(&owner, slot)| {
+                                (slot.native == *id && owner.part == 0 && is_editable(owner.block))
+                                    .then_some(owner.block)
+                            })
+                        });
+                    if let Some(block) = editable {
+                        node.clear_read_only();
+                        node.add_action(Action::Click);
+                        self.editable_tasks.push((*id, block));
+                    } else {
+                        // Keep the checked state available to UIA, but do not
+                        // expose a successful no-op Toggle for preview/locked tasks.
+                        node.set_disabled();
+                    }
+                }
                 nodes.push((*id, node));
             }
         }
@@ -191,19 +244,23 @@ impl EditorAccessibility {
             focus: chrome_focus.unwrap_or(focus),
         };
         decorate(&mut tree);
-        // The read-only preview keeps the reader's complete logical document
-        // provider. Editable ranges are the renderer's committed geometry;
-        // the Source value additionally exposes its full exact text.
-        let preview = &self.surfaces[Pane::Preview.slot()];
-        Some(if preview.visible {
-            preview.state.make_frame(tree)
-        } else {
-            AccessibilityFrame::plain(tree)
+        // Each pane owns its own full-text transcript. Measured ranges and
+        // bounding boxes continue to come only from the committed viewport.
+        Some(AccessibilityFrame {
+            tree,
+            sources: self.surfaces.iter().filter(|surface| surface.visible)
+                .filter_map(|surface| {
+                    let mut source = surface.state.bound_source()?;
+                    source.revision = surface.logical_ticket;
+                    source.selection = surface.logical_selection;
+                    Some(source)
+                }).collect(),
         })
     }
 
     pub fn receive(&mut self, request: Request) -> EditorEffect {
         if matches!(request, Request::Initialize) {
+            self.editable_tasks.clear();
             self.active = true;
             self.focus = None;
             for pane in &mut self.surfaces {
@@ -216,7 +273,12 @@ impl EditorAccessibility {
             Request::Action(action) if action.target_node != ROOT => {
                 Pane::from_node(action.target_node)
             }
-            Request::RevealSource(..) | Request::SelectSource(..) => Some(Pane::Preview),
+            Request::RevealSource(ticket, ..) | Request::SelectSource(ticket, ..) => {
+                Pane::ALL.into_iter().find(|&pane| {
+                    let surface = &self.surfaces[pane.slot()];
+                    surface.visible && surface.logical_ticket == *ticket
+                })
+            }
             _ => Some(focused),
         };
         let Some(target) = target else {
@@ -227,6 +289,18 @@ impl EditorAccessibility {
             return EditorEffect::Pane(target, Effect::None);
         }
         if let Request::Action(action) = &request {
+            if target == Pane::Visual
+                && action.target_tree == TreeId::ROOT
+                && action.action == Action::Click
+            {
+                if let Some(&(_, block)) = self
+                    .editable_tasks
+                    .iter()
+                    .find(|(id, _)| *id == action.target_node)
+                {
+                    return EditorEffect::ToggleTask(block);
+                }
+            }
             if target == Pane::Source
                 && surface.writable
                 && action.target_tree == TreeId::ROOT
@@ -238,6 +312,13 @@ impl EditorAccessibility {
                 }
             }
         }
+        // Pending logical actions cannot cross a pane switch or read-only
+        // transition, even when those panes share the same renderer revision.
+        let request = match request {
+            Request::RevealSource(_, anchor, top) => Request::RevealSource(surface.generation, anchor, top),
+            Request::SelectSource(_, from, to) => Request::SelectSource(surface.generation, from, to),
+            other => other,
+        };
         EditorEffect::Pane(target, surface.state.receive(request, surface.generation))
     }
 
@@ -246,6 +327,16 @@ impl EditorAccessibility {
     pub fn focus_document(&mut self, pane: Pane) {
         if self.active {
             self.surfaces[pane.slot()].state.focus_document();
+        }
+    }
+
+    /// Match the standalone reader: on a real pointer press only a painted
+    /// text run may seed the pane's reading caret, and real controls retain
+    /// their own semantic focus. Coordinates are physical client pixels.
+    pub fn focus_pointer(&mut self, pane: Pane, point: [f64; 2], anchor: Option<TextPosition>) {
+        let surface = &mut self.surfaces[pane.slot()];
+        if self.active && surface.visible {
+            surface.state.focus_pointer(surface.generation, point, anchor);
         }
     }
 }

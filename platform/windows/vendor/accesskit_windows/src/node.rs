@@ -852,6 +852,7 @@ fn enqueue_property_change(
     ISelectionItemProvider,
     ISelectionProvider,
     ITextProvider,
+    ITextProvider2,
     IExpandCollapseProvider,
     IWindowProvider
 )]
@@ -1539,20 +1540,33 @@ patterns! {
     )),
     (UIA_TextPatternId, ITextProvider, ITextProvider_Impl, is_text_pattern_supported, (), (
         fn GetSelection(&self) -> Result<*mut SAFEARRAY> {
-            self.resolve_for_text_pattern(|node| {
-                if let Some(range) = node.text_selection() {
-                    let platform_range: ITextRangeProvider = PlatformTextRange::new(&self.context, range).into();
-                    let iunknown: IUnknown = platform_range.cast()?;
-                    Ok(safe_array_from_com_slice(&[iunknown]))
-                } else {
-                    Ok(std::ptr::null_mut())
-                }
-            })
+            let (logical, measured) = self.resolve_with_context_for_text_pattern(|node, context| {
+                let projection = context.logical.read().unwrap().iter()
+                    .find(|p| p.belongs_to(&node) && p.selection.is_some()).cloned();
+                let logical = projection.map(|projection| (
+                    PlatformTextRange::new(&self.context, node.document_range()), projection,
+                ));
+                let measured = node.text_selection().map(|range| PlatformTextRange::new(&self.context, range));
+                Ok((logical, measured))
+            })?;
+            // A long reader transcript may build its scalar index on this
+            // first query. Do not hold the live tree or geometry lock.
+            let range = logical.and_then(|(range, projection)| {
+                let span = projection.selection.as_ref()?()?;
+                Some(range.with_logical_selection(&projection, span))
+            }).or(measured);
+            if let Some(range) = range {
+                let platform_range: ITextRangeProvider = range.into();
+                let iunknown: IUnknown = platform_range.cast()?;
+                Ok(safe_array_from_com_slice(&[iunknown]))
+            } else {
+                Ok(std::ptr::null_mut())
+            }
         },
 
         fn GetVisibleRanges(&self) -> Result<*mut SAFEARRAY> {
             self.resolve_for_text_pattern(|node| {
-                if node.role() != Role::Document {
+                if !matches!(node.role(), Role::Document | Role::MultilineTextInput) {
                     return Ok(safe_array_from_com_slice(&[]));
                 }
                 let ranges = visible_ranges(&node)
@@ -1601,23 +1615,40 @@ patterns! {
         fn DocumentRange(&self) -> Result<ITextRangeProvider> {
             let (range, source) = self.resolve_with_context_for_text_pattern(|node, context| {
                 let range = PlatformTextRange::new_document_range(&self.context, node.document_range());
-                let source = if node.role() == Role::Document {
-                    context.logical.read().unwrap().as_ref().map(|p| p.document.clone())
-                } else {
-                    None
-                };
+                let source = context.logical.read().unwrap().iter()
+                    .find(|p| p.belongs_to(&node)).map(|p| p.document.clone());
                 Ok((range, source))
             })?;
             Ok(range.with_document_source(source).into())
         },
 
         fn SupportedTextSelection(&self) -> Result<SupportedTextSelection> {
-            self.resolve_for_text_pattern(|node| {
-                if node.has_text_selection() {
+            self.resolve_with_context_for_text_pattern(|node, context| {
+                if node.has_text_selection() || context.logical.read().unwrap().iter()
+                    .any(|source| source.belongs_to(&node) && source.selection.is_some()) {
                     Ok(SupportedTextSelection_Single)
                 } else {
                     Ok(SupportedTextSelection_None)
                 }
+            })
+        }
+    )),
+    (UIA_TextPattern2Id, ITextProvider2, ITextProvider2_Impl, is_text_pattern_supported, (), (
+        fn RangeFromAnnotation(&self, _: Ref<IRawElementProviderSimple>) -> Result<ITextRangeProvider> {
+            Err(not_supported())
+        },
+
+        fn GetCaretRange(&self, active: *mut BOOL) -> Result<ITextRangeProvider> {
+            if active.is_null() {
+                return Err(invalid_arg());
+            }
+            self.resolve_with_context_for_text_pattern(|node, _| {
+                // The caret is the focus endpoint, not the start of a reversed
+                // selection or the start of the document. UIA uses this range
+                // to resume speech from the actual place in the control.
+                unsafe { active.write(node.is_focused().into()) };
+                let focus = node.text_selection_focus().ok_or_else(element_not_available)?;
+                Ok(PlatformTextRange::new(&self.context, focus.to_degenerate_range()).into())
             })
         }
     )),
