@@ -1,0 +1,27 @@
+[package]
+name = "jade-markdown-web"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["editor"]
+editor = []
+
+[dependencies]
+pulldown-cmark = { version = "=0.13.6", default-features = false, features = ["html"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+unicode-segmentation = "=1.14.0"
+wasm-bindgen = "=0.2.130"
+
+# Web has its own lock/toolchain; the native crate and workspace are untouched.
+[workspace]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1

@@ -1,0 +1,14 @@
+{
+  "name": "jade-markdown-web-workbench",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "wasm-pack build --release --target web --no-pack -- --locked && node build-demo.mjs",
+    "test": "node smoke.mjs",
+    "serve": "node serve.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "1.66.1",
+    "wasm-pack": "0.15.2"
+  }
+}
