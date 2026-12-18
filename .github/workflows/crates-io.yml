@@ -1,5 +1,7 @@
 name: Rust crates
 on:
+  pull_request:
+    branches: [main]
   workflow_dispatch:
   push:
     tags: ['v*']
@@ -51,6 +53,12 @@ jobs:
           cargo package --locked --features "$JADE_VERIFY_FEATURES" \
             -p jade-markdown-accesskit-windows -p jade-markdown-accesskit-unix -p jade-markdown
           python tools/release/crates.py --verify-archives target/package
+      - name: Run Rust tests for pull requests
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          JADE_VERIFY_FEATURES: ${{ matrix.features }}
+        run: cargo test --locked -p jade-markdown --lib --tests --features "$JADE_VERIFY_FEATURES"
 
   publish-adapters:
     needs: verify
