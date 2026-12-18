@@ -3,7 +3,7 @@
 </p>
 
 <h1 align="center">JadeMarkdown</h1>
-<p align="center"><strong>Markdown that reads well on every device.</strong></p>
+<p align="center"><strong>One renderer. Consistent Markdown across platforms.</strong></p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-395aec" alt="MIT License"></a>
@@ -19,7 +19,7 @@
   <a href="docs/developer-sdk.md">Developer SDK</a>
 </p>
 
-JadeMarkdown is a **native Markdown rendering library** for application developers. It lays out and draws documents with Rust and Skia, without a browser or WebView. Embed it in a notes app, document reader, developer tool, or knowledge base to show Markdown that users can search, select, and copy.
+JadeMarkdown is a **native Markdown rendering library** for application developers. A shared Rust and Skia engine keeps Markdown layout and styling consistent across platforms, without a browser or WebView. Embed it in a notes app, document reader, developer tool, or knowledge base to show Markdown that users can search, select, and copy.
 
 ## Features
 

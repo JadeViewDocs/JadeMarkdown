@@ -4,7 +4,7 @@
 
 <h1 align="center">JadeMarkdown</h1>
 
-<p align="center"><strong>同一份 Markdown，换台设备也一样好读。</strong></p>
+<p align="center"><strong>同一份 Markdown，一套渲染核心，各平台一致呈现。</strong></p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-395aec" alt="MIT 许可证"></a>
@@ -20,7 +20,7 @@
   <a href="docs/developer-sdk.md">开发者 SDK</a>
 </p>
 
-JadeMarkdown 是面向应用开发者的**原生 Markdown 渲染库**。它用 Rust 和 Skia 排版、绘制文档，不依赖浏览器或 WebView。可嵌入笔记、文档阅读器、开发工具或知识库，提供可读、可查找、可选取和复制的 Markdown 正文。
+JadeMarkdown 是面向应用开发者的**原生 Markdown 渲染库**。它以 Rust 和 Skia 共用一套排版与绘制逻辑，让同一份 Markdown 在各平台保持一致的布局与样式，不依赖浏览器或 WebView。可嵌入笔记、文档阅读器、开发工具或知识库，提供可读、可查找、可选取和复制的 Markdown 正文。
 
 ## 核心特性
 
