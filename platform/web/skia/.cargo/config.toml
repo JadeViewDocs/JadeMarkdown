@@ -8,5 +8,5 @@ rustflags = [
     "-C", "link-arg=-sSTACK_SIZE=1048576",
     "-C", "link-arg=-sFILESYSTEM=0",
     "-C", "link-arg=-sEXPORTED_RUNTIME_METHODS=HEAPU8",
-    "-C", "link-arg=-sEXPORTED_FUNCTIONS=_main,_jade_input,_jade_font,_jade_set_document,_jade_layout,_jade_paint,_jade_outline,_jade_outline_len,_jade_source_anchor,_jade_scroll_offset,_jade_ink_count",
+    "-C", "link-arg=-sEXPORTED_FUNCTIONS=_main,_jade_input,_jade_font,_jade_set_document,_jade_layout,_jade_paint,_jade_outline,_jade_outline_len,_jade_source_anchor,_jade_scroll_offset,_jade_ink_count,_jade_editor,_jade_editor_len",
 ]

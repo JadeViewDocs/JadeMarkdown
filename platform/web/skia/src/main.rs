@@ -7,6 +7,10 @@ use jade_markdown::{
 use std::cell::RefCell;
 
 mod scroll;
+mod editor_bridge;
+
+#[cfg(all(target_os = "emscripten", feature = "host-glyph-gate"))]
+mod host_glyph_gate;
 
 const MAX_INPUT: usize = 24 * 1024 * 1024;
 const MAX_FRAME_PIXELS: usize = 8 * 1024 * 1024;
@@ -23,6 +27,7 @@ struct State {
     pixels: Vec<u8>,
     outline: Vec<u8>,
     source_anchor: scroll::SourceAnchor,
+    editor_input: editor_bridge::InputState,
 }
 impl State {
     fn new() -> Self {
@@ -38,10 +43,15 @@ impl State {
             pixels: Vec::new(),
             outline: Vec::new(),
             source_anchor: scroll::SourceAnchor::default(),
+            editor_input: editor_bridge::InputState::default(),
         }
     }
 
     fn configure_font(&mut self, role: u32) -> bool {
+        #[cfg(all(target_os = "emscripten", feature = "host-glyph-gate"))]
+        if role == 0 {
+            host_glyph_gate::run(&self.input);
+        }
         let font = FontSource::bytes(self.input.clone());
         let (mut latin, mut chinese, mut emoji) =
             (self.latin.clone(), self.chinese.clone(), self.emoji.clone());
@@ -55,7 +65,10 @@ impl State {
             // Neutral characters can inherit the Latin lane in mixed text.
             // Keep CJK punctuation available when the Latin face lacks it.
             latin: latin.clone().into_iter().chain(chinese.clone()).collect(),
-            chinese: chinese.clone().into_iter().collect(),
+            // Neutral digits after a Han glyph inherit its lane, but the
+            // web CJK face does not contain ASCII. Reuse the loaded Latin
+            // face for missing glyphs without changing Han face priority.
+            chinese: chinese.clone().into_iter().chain(latin.clone()).collect(),
             emoji: emoji.clone().into_iter().collect(),
             code: latin.clone().into_iter().chain(chinese.clone()).collect(),
             // There is no installed system fallback on this target. Common
@@ -103,13 +116,11 @@ pub extern "C" fn jade_set_document(len: usize, allow_html: u32) -> u32 {
         else {
             return 0;
         };
-        let source = Editor::new(text.to_owned());
-        let projection = VisualDocument::new(
-            &source,
-            ParseOptions {
-                html: allow_html != 0,
-            },
-        );
+        let mut source = Editor::new(text.to_owned());
+        source.set_read_only(state.editor_input.read_only());
+        let options = ParseOptions { html: allow_html != 0 };
+        let projection = VisualDocument::new(&source, options);
+        state.editor_input.open(options);
         state.document = Some((source, projection));
         state.layout = None;
         1
@@ -167,7 +178,11 @@ pub extern "C" fn jade_paint(width: u32, height: u32, y: f32, scale: f32) -> *co
         canvas.clear(state.theme.background);
         canvas.scale((scale, scale));
         canvas.translate((0., -y));
-        layout.paint(canvas, y..y + height as f32 / scale, &state.theme);
+        let visible = y..y + height as f32 / scale;
+        layout.paint(canvas, visible.clone(), &state.theme);
+        if let Some(range) = state.editor_input.painted_selection() {
+            layout.paint_selection(canvas, range.anchor, range.focus, visible, state.theme.selection);
+        }
         drop(surface);
         state.pixels.as_ptr()
     })

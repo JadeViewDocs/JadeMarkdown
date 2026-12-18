@@ -1,5 +1,5 @@
-import { mountEditor } from './sdk/browser.mjs';
-import { createSkiaView, installDemoEmojiFont } from './renderer/browser.mjs';
+import { bindSkiaEditor } from './renderer/editor.mjs';
+import { createSkiaView } from './renderer/browser.mjs';
 import { mountToolbar } from './renderer/toolbar.mjs';
 import { createSplitScrollSync } from './scroll-sync.mjs';
 
@@ -29,11 +29,11 @@ try {
   const [latin, chinese, emoji] = await Promise.all([
     font('DejaVuSans.ttf'), font('DroidSansFallbackFull.ttf'), font('NotoEmojiDemoSubset.ttf'),
   ]);
-  await installDemoEmojiFont(emoji);
-  let scrollSync;
+  let scrollSync, editor;
   const renderer = await createSkiaView({ viewport, canvas, spacer: document.querySelector('#spacer'),
     fonts: { latin, chinese, emoji }, onError: report,
     onLayout(info) { scrollSync?.onLayout(info); },
+    onPaint() { editor?.redraw(); },
     onOutline({headings, serial}) {
       const list = document.createElement('ul');
       for (const item of headings) {
@@ -51,30 +51,38 @@ try {
     },
   });
   scrollSync = createSplitScrollSync({source, viewport, renderer});
-  // No DOM preview is passed to this adapter: actual parsed layout happens
-  // once, in the Skia module. The other Wasm module supplies only transactions.
-  let toolbar;
-  const editor = await mountEditor({source, markdown, onError:report,
-    onUpdate({state}) {
-      scrollSync.setDocument(state.source, renderer.setMarkdown(state.source));
-      toolbar?.setState({canUndo: state.canUndo, canRedo: state.canRedo});
+  // Explicit open is the only call that creates the Rust editor. Both modes
+  // transact against this exact instance and render its current projection.
+  renderer.setMarkdown(markdown);
+  let toolbar, serial;
+  const toolbarState = ({mode,readOnly,canUndo,canRedo,formats}) => {
+    toolbar?.setState({mode,readOnly,canUndo,canRedo,formats});
+    const visual = mode === 'visual';
+    const label = document.querySelector('#rendered-label');
+    const labelText = visual ? (readOnly ? 'Skia 可视化 · 只读' : 'Skia 可视化编辑') : 'Skia 实时预览';
+    const description = visual ? (readOnly ? '可视化文档，只读' : '可视化文档，点击文字开始编辑') : '滚动预览';
+    if (label.textContent !== labelText) label.textContent = labelText;
+    if (viewport.getAttribute('aria-label') !== description) viewport.setAttribute('aria-label', description);
+  };
+  editor = bindSkiaEditor({renderer,source,viewport,canvas,onError:report,
+    onUpdate(state) {
+      if (state.serial !== serial) {
+        serial = state.serial;
+        scrollSync.setDocument(state.text, serial, state.raw);
+      }
+      toolbarState(state);
     },
   });
-  let mode = 'split', locked = false;
   toolbar = mountToolbar(document.querySelector('#editor-toolbar'), {
     onAction({type, id, value}) {
       if (type === 'format') editor.format(id);
       if (type === 'history') editor[id]();
-      if (type === 'view') mode = id;
-      if (type === 'lock') locked = value;
-      if (type === 'view' || type === 'lock') {
-        panes.dataset.mode = mode;
-        source.readOnly = locked || mode === 'preview';
-        toolbar.setState({mode, readOnly: locked});
+      if (type === 'view' && ['source', 'visual', 'split'].includes(id)) {
+        panes.dataset.mode = id;
+        editor.setMode(id);
       }
+      if (type === 'lock') editor.setReadOnly(value);
     },
   });
-  const {canUndo, canRedo} = editor.getState();
-  toolbar.setState({canUndo, canRedo});
-  source.disabled = false;
+  toolbarState(editor.getState());
 } catch (error) { report(`无法载入 Skia：${String(error)}`); }

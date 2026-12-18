@@ -19,6 +19,8 @@ include = [
 # Optional authoring; reader settings and output are unchanged.
 editor = ["dep:windows-sys"]
 editor-toolbar = ["editor"]
+# Internal adapter seam; inert outside the Wasm target.
+web-host-glyphs = []
 # Upstream's smallest Windows Paragraph prebuild includes PDF.
 # 语法高亮默认开启；不需要时用 --no-default-features --features upstream-cache 关闭。
 default = ["upstream-cache", "syntax"]

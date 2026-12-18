@@ -269,6 +269,23 @@ impl Layout {
         None
     }
 
+    /// A reader selection edge at a point in the whole measured layout.
+    /// The top and bottom margins resolve to the actual beginning/end, not
+    /// the nearest character on whichever line shares the pointer's x.
+    pub fn selection_hit(&self, point: [f32; 2]) -> Option<TextPosition> {
+        if !self.selectable || !point.into_iter().all(f32::is_finite) {
+            return None;
+        }
+        let last = self.blocks.len().checked_sub(1)?;
+        if point[1] < self.blocks[0].top {
+            Some(TextPosition { block: 0, cell: 0, offset: 0 })
+        } else if point[1] >= self.blocks[last].bottom {
+            Some(TextPosition { block: last, cell: usize::MAX, offset: usize::MAX })
+        } else {
+            self.hit(point)
+        }
+    }
+
     /// Returns the word at a painted glyph, or a whole grapheme (for example an emoji).
     /// Unlike drag hit testing, a point in the margin never snaps to the nearest text.
     pub fn word_at(&self, p: [f32; 2]) -> Option<(TextPosition, TextPosition)> {
@@ -804,5 +821,32 @@ mod table_cell_tests {
             assert_eq!(hit.from.region(), 3);
             assert_eq!(hit.to.utf16_offset() - hit.from.utf16_offset(), 2);
         }
+    }
+}
+
+#[cfg(test)]
+mod document_selection_tests {
+    use crate::{ParseOptions, ReaderDocument, Renderer, Theme};
+
+    #[test]
+    fn margins_use_document_edges_independent_of_horizontal_position() {
+        let reader = ReaderDocument::parse_with_options("Header\n\nLast **body**", ParseOptions::default());
+        let full = reader.full_selection().unwrap();
+        let mut theme = Theme::light();
+        let renderer = Renderer::default();
+        for width in [210., 430.] {
+            let layout = renderer.layout_reader(&reader, None, width, &theme);
+            for x in [-40., width + 40.] {
+                assert_eq!(layout.selection_hit([x, -1.]), Some(full.anchor));
+                assert_eq!(
+                    layout.selection_hit([x, layout.content_bottom() + 1.]),
+                    Some(full.focus)
+                );
+            }
+            assert_eq!(layout.selection_hit([f32::NAN, 0.]), None);
+        }
+        theme.selection.enabled = false;
+        let layout = renderer.layout_reader(&reader, None, 210., &theme);
+        assert_eq!(layout.selection_hit([0., 0.]), None);
     }
 }

@@ -1,4 +1,8 @@
 //! Shaping, positioning, painting and hit-testing share one Skia paragraph per text region.
+#[cfg(not(all(target_os = "emscripten", feature = "web-host-glyphs")))]
+mod inline_padding;
+#[cfg(all(target_os = "emscripten", feature = "web-host-glyphs"))]
+#[path = "paragraph/web_slots.rs"]
 mod inline_padding;
 #[cfg(all(test, target_os = "windows", feature = "editor"))]
 mod windows_weight_test;
@@ -63,6 +67,12 @@ impl Content {
         }
     }
 
+    fn has_host_glyphs(&self) -> bool {
+        #[cfg(all(target_os = "emscripten", feature = "web-host-glyphs"))]
+        if self.inline_padding.as_ref().is_some_and(|offsets| offsets.has_glyphs()) { return true; }
+        false
+    }
+
     pub(super) fn reusable_geometry(&self, width: f32, hard_lines: bool) -> Option<TextGeometry> {
         let intrinsic_width = self.intrinsic_width;
         // Code can have multiple hard lines; if the widest fits, none rewrap.
@@ -71,7 +81,8 @@ impl Content {
             && intrinsic_width.ceil() + 1.0 <= self.width.min(width.floor())
             && self.links.is_empty()
             && self.underlines.is_empty()
-            && self.backgrounds.is_empty())
+            && self.backgrounds.is_empty()
+            && !self.has_host_glyphs())
         .then_some(TextGeometry {
             height: self.height,
             intrinsic_width,
@@ -337,6 +348,23 @@ fn shape_with(
     let mut bytes = 0;
     let mut padding = Offsets::default();
     let mut inline_start = None;
+    macro_rules! write_run {
+        ($style:expr, $text:expr, $code:expr) => {{
+            #[cfg(not(all(target_os = "emscripten", feature = "web-host-glyphs")))]
+            writer.push(&mut builder, $style, $text, $code);
+            #[cfg(all(target_os = "emscripten", feature = "web-host-glyphs"))]
+            {
+                let run: &str = $text;
+                let mut last = bytes;
+                let mut unit = offset;
+                writer.push_web(&mut builder, $style, run, $code, |builder, style, start, grapheme| {
+                    unit += block.display_text()[last..start].encode_utf16().count();
+                    last = start;
+                    padding.replace_glyph(builder, style, (unit, start), grapheme)
+                });
+            }
+        }};
+    }
     #[cfg(feature = "syntax")]
     let mut code_cursor = 0usize;
     let mut runs = block.styled_text().peekable();
@@ -374,14 +402,10 @@ fn shape_with(
         let end = offset + s.encode_utf16().count();
         let inline_code = face.code && !fenced && !face.highlight;
         if inline_code && inline_start.is_none() {
-            inline_start = Some(offset + padding.added_utf16());
+            inline_start = Some(padding.to_shaped(offset, false));
             padding.reserve(&mut builder, &style, (offset, bytes), true);
         }
-        let shaped_start = offset + padding.added_utf16();
-        let shaped_end = end + padding.added_utf16();
-        if face.highlight {
-            backgrounds.push((shaped_start..shaped_end, theme.mark_background, 2.0, 2.0, 3.0));
-        }
+        let shaped_start = padding.to_shaped(offset, true);
         let mut underline = None;
         if let Some(url) = &run.link {
             if theme.link.underline {
@@ -399,9 +423,6 @@ fn shape_with(
                 theme.ink
             });
         }
-        if let Some(color) = underline {
-            underlines.push((shaped_start..shaped_end, color, run_size.size));
-        }
         style.set_decoration_type(decoration);
         if fenced {
             #[cfg(feature = "syntax")]
@@ -412,7 +433,7 @@ fn shape_with(
             };
             match highlight {
                 Highlight::None(_) => {
-                    writer.push(&mut builder, &style, s, face.code);
+                    write_run!(&style, s, face.code);
                 }
                 #[cfg(feature = "syntax")]
                 Highlight::Spans(spans) => {
@@ -429,19 +450,27 @@ fn shape_with(
                         writer.push(&mut builder, &style, s, face.code);
                     }
                     #[cfg(not(feature = "syntax"))]
-                    writer.push(&mut builder, &style, s, face.code);
+                    write_run!(&style, s, face.code);
                 }
             }
             offset = end;
+            bytes += s.len();
             continue;
         }
-        writer.push(&mut builder, &style, s, face.code);
+        write_run!(&style, s, face.code);
+        let shaped_end = padding.to_shaped(end, false);
+        if face.highlight {
+            backgrounds.push((shaped_start..shaped_end, theme.mark_background, 2.0, 2.0, 3.0));
+        }
+        if let Some(color) = underline {
+            underlines.push((shaped_start..shaped_end, color, run_size.size));
+        }
         offset = end;
         bytes += s.len();
         if inline_code && !runs.peek().is_some_and(|(_, next)| next.face.code && !next.face.highlight) {
             padding.reserve(&mut builder, &style, (offset, bytes), false);
             let left = inline_start.take().expect("inline code opened");
-            backgrounds.push((left..offset + padding.added_utf16(), theme.code_inline_background, 0.0, 2.0, 4.0));
+            backgrounds.push((left..padding.to_shaped(offset, true), theme.code_inline_background, 0.0, 2.0, 4.0));
         }
     }
     let mut text = builder.build();
@@ -606,6 +635,10 @@ pub fn paint(content: &Content, canvas: &Canvas, x: f32, y: f32) {
 
 pub(super) fn paint_foreground(content: &Content, canvas: &Canvas, x: f32, y: f32) {
     content.with_text(|text| text.paint(canvas, (x, y)));
+    #[cfg(all(target_os = "emscripten", feature = "web-host-glyphs"))]
+    if let Some(offsets) = &content.inline_padding {
+        content.with_text(|text| offsets.paint(text, canvas, x, y));
+    }
     paint_underlines(content, canvas, x, y);
 }
 
@@ -636,13 +669,12 @@ pub fn text_style(theme: &Theme, size: Type, face: Face) -> TextStyle {
     } else {
         &theme.fonts.body
     };
-    use skia_safe::font_style::Weight;
     let weight = if face.bold {
-        Weight::BOLD
+        skia_safe::font_style::Weight::BOLD
     } else if face.code {
-        Weight::NORMAL
+        skia_safe::font_style::Weight::NORMAL
     } else {
-        Weight::from(i32::from(theme.body_weight.clamp(1, 1000)))
+        skia_safe::font_style::Weight::from(i32::from(theme.body_weight.clamp(1, 1000)))
     };
     let slant = if face.italic {
         skia_safe::font_style::Slant::Italic

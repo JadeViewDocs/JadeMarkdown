@@ -24,7 +24,17 @@ try {
     return c.width > 300 && c.getContext('2d').getImageData(0, 0, c.width, c.height)
       .data.some((v,i) => i % 4 === 0 && v < 85);
   });
-  assert.equal(await button('双栏').getAttribute('aria-pressed'), 'true');
+  const choices = row.getByRole('group',{name:'视图'});
+  const chosen = () => choices.locator('[aria-pressed=true]').evaluateAll(nodes => nodes.map(e=>e.getAttribute('aria-label')));
+  assert.deepEqual(await choices.getByRole('button').evaluateAll(nodes=>nodes.map(e=>e.getAttribute('aria-label'))),
+    ['仅源码','可视化','双栏']);
+  assert.equal(await button('预览').count(),0);
+  assert.deepEqual(await chosen(),['双栏']);
+  const active = await button('双栏').evaluate(e=>getComputedStyle(e).backgroundColor);
+  await button('仅源码').hover();
+  assert.notEqual(await button('仅源码').evaluate(e=>getComputedStyle(e).backgroundColor),active,
+    'unselected hover must not use the same selection swatch');
+  assert.deepEqual(await chosen(),['双栏']);
   for (const [command, expected] of [
     ['加粗','**正文**'], ['斜体','*正文*'], ['二级标题','## 正文'],
     ['引用','> 正文'], ['无序列表','- 正文'], ['有序列表','1. 正文'],
@@ -49,15 +59,27 @@ try {
   await button('仅源码').click();
   assert.equal(await preview.isVisible(), false);
   assert.equal(await source.evaluate(e => e.readOnly), true, 'lock persists independent of view');
-  await button('预览').click();
+  assert.deepEqual(await chosen(),['仅源码']);
+  await button('仅源码').focus();
+  await button('仅源码').press('ArrowRight');
+  assert.equal(await button('可视化').evaluate(e=>e === document.activeElement),true);
+  await button('可视化').press('Enter');
+  assert.deepEqual(await chosen(),['可视化']);
   assert.equal(await source.isVisible(), false);
   assert.equal(await preview.isVisible(), true);
+  assert.equal(await button('只读').getAttribute('aria-pressed'),'true');
+  assert.equal(await button('加粗').isDisabled(),true, 'read-only Visual keeps rendering');
+  assert.equal(await page.locator('#rendered-label').textContent(), 'Skia 可视化 · 只读');
   await button('只读').click();
   assert.equal(await button('只读').getAttribute('aria-pressed'), 'false');
-  assert.equal(await button('加粗').isDisabled(), true, 'preview is not a WYSIWYG editor');
+  assert.deepEqual(await chosen(),['可视化'], 'locking does not switch modes');
   await button('双栏').click();
+  assert.deepEqual(await chosen(),['双栏']);
   assert.equal(await source.evaluate(e => e.readOnly), false);
-  assert.equal(await button('加粗').isEnabled(), true);
+  assert.equal(await button('加粗').isDisabled(), true, 'source caret without a selection has no bold range');
+  await source.evaluate(e => e.setSelectionRange(1,3));
+  await button('加粗').waitFor();
+  await page.waitForFunction(() => !document.querySelector('[data-action=bold]').disabled);
   assert.equal(await preview.isVisible(), true);
   await page.setViewportSize({width: 390, height: 780});
   assert.equal(await button('只读').isVisible(), true);

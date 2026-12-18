@@ -18,6 +18,8 @@ for (const name of ['index.html', 'main.mjs', 'canvas.css', 'scroll-sync.mjs']) 
 }
 await copy(join(own, '../../../examples/web/style.css'), 'style.css');
 await copy(join(own, 'browser.mjs'), 'renderer/browser.mjs');
+await copy(join(own, 'editor.mjs'), 'renderer/editor.mjs');
+await copy(join(own, 'object-properties.mjs'), 'renderer/object-properties.mjs');
 for (const name of ['toolbar.mjs', 'toolbar.css', 'toolbar.d.mts']) {
   await copy(join(own, name), 'renderer/' + name);
 }

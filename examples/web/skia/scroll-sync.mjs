@@ -12,16 +12,21 @@ function leadingIndex(text, index) {
 
 function pointWidth(point) { return point <= 0x7f ? 1 : point <= 0x7ff ? 2 : point <= 0xffff ? 3 : 4; }
 
-function sourceOffsets(text) {
-  // Sparse checkpoints: browser selections use UTF-16, the renderer uses UTF-8.
-  // Do not rescan a large document on every scroll event.
-  const points = [{index:0, byte:0}];
-  let index = 0, byte = 0;
-  while (index < text.length) {
-    const point = text.codePointAt(index);
-    index += point > 0xffff ? 2 : 1;
-    byte += pointWidth(point);
-    if (index - points.at(-1).index >= CHECKPOINT) points.push({index, byte});
+function sourceOffsets(text, raw) {
+  // Sparse UTF-16/UTF-8 checkpoints over the same source. Textarea normalizes
+  // CRLF to one unit; the bridge preserves the original UTF-8 bytes and BOM.
+  const bom = raw.startsWith('\uFEFF');
+  const first = {index:0, byte:bom ? 3 : 0, rawIndex:bom ? 1 : 0};
+  const points = [first];
+  function step({index,byte,rawIndex}) {
+    if (raw[rawIndex] === '\r' && raw[rawIndex + 1] === '\n')
+      return {index:index + 1, byte:byte + 2, rawIndex:rawIndex + 2};
+    const point = raw.codePointAt(rawIndex), size = point > 0xffff ? 2 : 1;
+    return {index:index + size, byte:byte + pointWidth(point), rawIndex:rawIndex + size};
+  }
+  for (let cursor = first; cursor.index < text.length; ) {
+    cursor = step(cursor);
+    if (cursor.index - points.at(-1).index >= CHECKPOINT) points.push(cursor);
   }
   function locate(key, target) {
     let lo = 0, hi = points.length;
@@ -35,23 +40,18 @@ function sourceOffsets(text) {
   return {
     byteAt(target) {
       target = leadingIndex(text, target);
-      let {index, byte} = locate('index', target);
-      while (index < target) {
-        const point = text.codePointAt(index);
-        index += point > 0xffff ? 2 : 1;
-        byte += pointWidth(point);
-      }
-      return byte;
+      let cursor = locate('index', target);
+      while (cursor.index < target) cursor = step(cursor);
+      return cursor.byte;
     },
     indexAt(target) {
-      let {index, byte} = locate('byte', target);
-      while (byte < target && index < text.length) {
-        const point = text.codePointAt(index), next = byte + pointWidth(point);
-        if (next > target) break;
-        byte = next;
-        index += point > 0xffff ? 2 : 1;
+      let cursor = locate('byte', target);
+      while (cursor.byte < target && cursor.index < text.length) {
+        const next = step(cursor);
+        if (next.byte > target) break;
+        cursor = next;
       }
-      return index;
+      return cursor.index;
     },
   };
 }
@@ -73,7 +73,7 @@ function textareaGeometry(source) {
     margin:'0', border:'0', contain:'layout style'});
   mirror.append(node);
   const range = doc.createRange();
-  let text = null, offsets, previousWidth = 0, styles = '', lineHeight = 0, firstTop = 0, topPadding = 0;
+  let text = null, rawText = null, offsets, previousWidth = 0, styles = '', lineHeight = 0, firstTop = 0, topPadding = 0;
 
   function rawTop(at) {
     const start = leadingIndex(text, at);
@@ -83,17 +83,17 @@ function textareaGeometry(source) {
   }
   const rowTop = (at) => rawTop(at) - firstTop + topPadding;
   return {
-    prepare(value) {
+    prepare(value, raw) {
       if (!mirror.isConnected) doc.body.append(mirror);
       const computed = view.getComputedStyle(source);
       const properties = mirrorProperties.map(key => computed[key]);
       const next = properties.join('\n');
       const width = source.clientWidth;
-      if (text !== value) {
-        text = value;
+      if (text !== value || rawText !== raw) {
+        text = value; rawText = raw;
         // A zero-width final character gives an empty trailing line geometry.
         node.data = `${text}\u200b`;
-        offsets = sourceOffsets(text);
+        offsets = sourceOffsets(text, raw);
         previousWidth = 0;
       }
       if (styles !== next || previousWidth !== width) {
@@ -130,7 +130,7 @@ export function createSplitScrollSync({ source, viewport, renderer }) {
   const geometry = textareaGeometry(source);
   const live = new AbortController();
   const panes = { source, preview:viewport }, reflected = {source:null, preview:null};
-  let text = '', serial = 0, layout = null, leader = 'source', last = null;
+  let text = '', rawText = '', serial = 0, layout = null, leader = 'source', last = null;
   let dimensions = '', dirty = false, frame = 0, queued = null;
   const size = () => `${source.clientWidth}:${source.clientHeight}:${viewport.clientWidth}:${viewport.clientHeight}`;
   const max = (element) => Math.max(0, element.scrollHeight - element.clientHeight);
@@ -152,7 +152,7 @@ export function createSplitScrollSync({ source, viewport, renderer }) {
     if (y <= EPSILON) return {edge:'top', serial};
     if (end > 0 && y >= end - EPSILON) return {edge:'bottom', serial};
     if (pane === 'preview') return renderer.getSourceAnchor(y + GUIDE);
-    geometry.prepare(text);
+    geometry.prepare(text, rawText);
     return {...geometry.anchorAt(y + GUIDE), serial};
   }
 
@@ -163,7 +163,7 @@ export function createSplitScrollSync({ source, viewport, renderer }) {
       const y = renderer.getScrollOffset(point);
       return y === null ? null : y - GUIDE;
     }
-    geometry.prepare(text);
+    geometry.prepare(text, rawText);
     return geometry.offsetFor(point) - GUIDE;
   }
 
@@ -215,8 +215,8 @@ export function createSplitScrollSync({ source, viewport, renderer }) {
   const resize = new ResizeObserver(() => schedule());
   resize.observe(source);
   return {
-    setDocument(value, revision) {
-      text = value; serial = revision; dirty = false; last = null; queued = null;
+    setDocument(value, revision, raw = value) {
+      text = value; rawText = raw; serial = revision; dirty = false; last = null; queued = null;
     },
     onLayout(info) { layout = info; schedule(); },
     dispose() {

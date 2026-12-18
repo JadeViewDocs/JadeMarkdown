@@ -10,7 +10,10 @@
   border-radius:5px; cursor:pointer;
 }
 .jade-web-toolbar button svg { width:19px; height:19px; pointer-events:none }
-.jade-web-toolbar button:enabled:hover { background:var(--jade-toolbar-wash,var(--wash,#e0f4ec)) }
+.jade-web-toolbar button:enabled:hover:not([aria-pressed=true]) {
+  background:rgba(127,127,127,.10);
+  background:var(--jade-toolbar-hover,color-mix(in srgb,currentColor 9%,transparent));
+}
 .jade-web-toolbar button:disabled { opacity:.5; cursor:default }
 .jade-web-toolbar button:focus-visible {
   outline:2px solid var(--jade-toolbar-focus,var(--accent,#176852)); outline-offset:-2px;

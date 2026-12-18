@@ -247,6 +247,25 @@ impl<'a> RunWriter<'a> {
         text: &str,
         code: bool,
     ) {
+        self.push_routed(builder, style, text, code,
+            #[cfg(all(target_os = "emscripten", feature = "web-host-glyphs"))]
+            None,
+        );
+    }
+
+    #[cfg(all(target_os = "emscripten", feature = "web-host-glyphs"))]
+    pub(in crate::render) fn push_web(
+        &mut self, builder: &mut ParagraphBuilder, style: &TextStyle, text: &str, code: bool,
+        mut slot: impl FnMut(&mut ParagraphBuilder, &TextStyle, usize, &str) -> bool,
+    ) {
+        self.push_routed(builder, style, text, code, Some(&mut slot));
+    }
+
+    fn push_routed(
+        &mut self, builder: &mut ParagraphBuilder, style: &TextStyle, text: &str, code: bool,
+        #[cfg(all(target_os = "emscripten", feature = "web-host-glyphs"))]
+        mut slot: Option<&mut dyn FnMut(&mut ParagraphBuilder, &TextStyle, usize, &str) -> bool>,
+    ) {
         let Some(config) = self.fonts.resolved.as_deref() else {
             builder.push_style(style).add_text(text).pop();
             return;
@@ -281,6 +300,15 @@ impl<'a> RunWriter<'a> {
             }
             let record = self.current.as_ref().unwrap();
             let edge = record.range.end.min(end);
+            #[cfg(all(target_os = "emscripten", feature = "web-host-glyphs"))]
+            if record.choice.emoji && self.offset == record.range.start && edge == record.range.end && slot.is_some() {
+                if let Some(chunk) = pending.take() { self.write(builder, style, chunk); }
+                let cluster = &self.source[self.offset..edge];
+                if slot.as_mut().unwrap()(builder, style, self.offset, cluster) {
+                    self.offset = edge;
+                    continue;
+                }
+            }
             let part = Routed {
                 range: self.offset..edge,
                 choice: record.choice,

@@ -2,7 +2,10 @@
 #![allow(dead_code, unused_imports)]
 #[path = "../../../src/core/mod.rs"]
 mod core;
+#[path = "../../../src/search.rs"]
+mod search;
 // The native anchor carries Skia geometry. A Web anchor only needs its block ID.
+#[derive(Clone, Copy, Debug)]
 struct ViewportAnchor(usize);
 impl ViewportAnchor {
     fn for_block(block: usize) -> Self {
@@ -18,7 +21,9 @@ mod editor {
 }
 mod preview;
 
-use core::{Document, ParseOptions, ReaderDocument, TextPosition};
+use core::{
+    Document, HeadingId, OutlineHeading, ParseOptions, ReaderDocument, TextPosition, TextSelection,
+};
 use editor::{
     byte_to_utf16, normalized_source, source_to_view, utf16_to_byte, view_to_source, Editor,
     FormatSurface, MarkdownCommand, Selection,

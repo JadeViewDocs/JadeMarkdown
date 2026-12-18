@@ -13,23 +13,12 @@ function pixelBounds(rect, scale) {
     height: Math.floor(rect.bottom * scale + 1e-6) - top };
 }
 
-// Reuse the Skia demo font's already-loaded bytes. This does not register an
-// OS font or add another request. The range is the demo subset's cmap plus
-// VS16, so the browser can keep using its ordinary monospace/system fallbacks.
-export async function installDemoEmojiFont(bytes, document = globalThis.document) {
-  const font = new FontFace('Jade Demo Emoji', bytes, {
-    unicodeRange:'U+200D,U+FE0F,U+1F389,U+1F44D,U+1F4A1,U+1F4BB,U+1F600,U+1F603-1F604,U+1F60A,U+1F642,U+1F680,U+1F9D1',
-  });
-  await font.load();
-  document.fonts.add(font);
-}
-
 /**
  * Browser interaction shell for one real JadeMarkdown Skia canvas.
  * Host supplies byte-backed fonts: browser-installed fonts are inaccessible to
  * SkParagraph without browser permission, and this module never requests it.
  */
-export async function createSkiaView({ viewport, canvas, spacer, fonts, onOutline, onLayout, onError }) {
+export async function createSkiaView({ viewport, canvas, spacer, fonts, onOutline, onLayout, onPaint, onError }) {
   const module = await initializeSkia();
   for (const [role, source] of Object.entries(fonts)) {
     const bytes = source instanceof Uint8Array ? source : new Uint8Array(source);
@@ -48,7 +37,7 @@ export async function createSkiaView({ viewport, canvas, spacer, fonts, onOutlin
   slot.append(canvas);
   Object.assign(canvas.style, { position:'absolute', display:'block' });
   let fill, frame = 0, needLayout = true, width = 0, height = 0, source = null;
-  let outline = [], disposed = false, layoutHeight = 0, serial = 0;
+  let outline = [], disposed = false, layoutHeight = 0, serial = 0, paintedY = null;
   const queue = () => {
     if (!disposed && !frame) frame = win.requestAnimationFrame(() => {
       frame = 0;
@@ -65,9 +54,7 @@ export async function createSkiaView({ viewport, canvas, spacer, fonts, onOutlin
   };
   win.addEventListener('scroll', ancestorScroll, { capture:true, passive:true });
   win.addEventListener('resize', queue, { passive:true });
-  const paint = () => {
-    const w = viewport.clientWidth, h = viewport.clientHeight;
-    if (!w || !h || source === null) return;
+  const ensureLayout = (w,h) => {
     const layoutChanged = needLayout || w !== width || h !== height;
     if (needLayout || w !== width) {
       layoutHeight = module._jade_layout(w);
@@ -80,6 +67,11 @@ export async function createSkiaView({ viewport, canvas, spacer, fonts, onOutlin
     width = w; height = h;
     spacer.style.height = `${Math.max(0, layoutHeight - h)}px`;
     if (layoutChanged) onLayout?.({ serial, width, height });
+  };
+  const paint = () => {
+    const w = viewport.clientWidth, h = viewport.clientHeight;
+    if (!w || !h || source === null) return;
+    ensureLayout(w,h);
     const scale = win.devicePixelRatio || 1;
     const { left, top, width: pw, height: ph } = pixelBounds(slot.getBoundingClientRect(), scale);
     if (pw <= 0 || ph <= 0) return;
@@ -96,8 +88,43 @@ export async function createSkiaView({ viewport, canvas, spacer, fonts, onOutlin
     fill ??= new ImageData(pw, ph);
     fill.data.set(module.HEAPU8.subarray(ptr, ptr + fill.data.length));
     ctx.putImageData(fill, 0, 0);
+    paintedY = alignedY;
+    onPaint?.();
   };
   return {
+    editorAction(request) {
+      if (disposed) throw new Error('Skia view has been disposed');
+      if (request.op === 'navigate' && (request.kind === 'line' || request.kind === 'vertical')) {
+        // A key can immediately follow an edit/undo, before the next frame.
+        // Refresh just the measured layout, without rasterizing early.
+        const w = viewport.clientWidth, h = viewport.clientHeight;
+        if (w && h && source !== null) ensureLayout(w,h);
+      }
+      const bytes = encoder.encode(JSON.stringify(request));
+      const ptr = module._jade_input(bytes.length);
+      if (!ptr) throw new Error('Editor input exceeds the supported size');
+      module.HEAPU8.set(bytes, ptr);
+      const out = module._jade_editor(bytes.length);
+      const len = module._jade_editor_len();
+      const result = JSON.parse(decoder.decode(module.HEAPU8.subarray(out, out + len)));
+      if (result.changed) {
+        source = result.raw;
+        serial += 1;
+        needLayout = true;
+        queue();
+      } else if (result.repaint) {
+        queue();
+      }
+      return {...result, serial};
+    },
+    editorFrame({pendingScroll = false} = {}) {
+      if (disposed || needLayout || width !== viewport.clientWidth || height !== viewport.clientHeight) return null;
+      const scale = win.devicePixelRatio || 1;
+      const y = Math.round(viewport.scrollTop * scale) / scale;
+      if (!pendingScroll && y !== paintedY) return null;
+      const rect = canvas.getBoundingClientRect();
+      return rect.width && rect.height ? {x:rect.left,y,width:rect.width,height:rect.height,top:rect.top} : null;
+    },
     setMarkdown(text, { allowHtml = true } = {}) {
       if (disposed) return;
       const bytes = encoder.encode(text);

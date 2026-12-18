@@ -19,6 +19,8 @@ mod visual_words;
 mod nested_structure;
 #[path = "structure.rs"]
 mod structure;
+#[path = "blank_slots.rs"]
+mod blank_slots;
 #[path = "table.rs"]
 mod table;
 pub use table::VisualTableEdit;

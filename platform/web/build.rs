@@ -7,6 +7,10 @@ fn main() {
     let entry = editor.join("mod.rs");
     println!("cargo:rerun-if-changed={}", editor.display());
     println!("cargo:rerun-if-changed={}", native.join("core").display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        native.join("search.rs").display()
+    );
 
     let source = fs::read_to_string(&entry)
         .expect("Read JadeMarkdown editor entry point")
@@ -16,19 +20,26 @@ fn main() {
     // Absolute paths compile the canonical domain files, not a second copy.
     let canonical = editor.canonicalize().unwrap();
     let local = [
+        "clipboard",
+        "command_state",
         "commands",
         "events",
+        "execute_command",
+        "find",
+        "history",
         "offsets",
         "projection",
         "scroll",
         "source",
+        "task",
+        "targets",
         "views",
     ];
     const TOOLBAR: &str = "#[cfg(feature = \"editor-toolbar\")]\npub mod toolbar;\n";
     let (declarations, body) = source
-        .split_once("\npub use commands::")
+        .split_once("\npub use clipboard::")
         .expect("Editor module boundary changed");
-    let body = format!("pub use commands::{body}");
+    let body = format!("pub use clipboard::{body}");
     let declarations = declarations.replace(TOOLBAR, "");
     let mut declarations = declarations
         .lines()
@@ -41,17 +52,34 @@ fn main() {
         .iter()
         .map(|name| format!("mod {name};"))
         .collect::<Vec<_>>();
-    expected.push("mod presentation;".into());
+    expected.extend([
+        "pub mod context_menu;".into(),
+        "mod presentation;".into(),
+        "mod scrollbar;".into(),
+    ]);
     expected.sort_unstable();
     assert_eq!(
         declarations, expected,
         "New editor dependencies need Web review"
     );
-    let body = body.replace("pub use presentation::EditorPresentation;\n", "");
-    assert!(
-        !body.contains("presentation::"),
-        "Review presentation dependency"
-    );
+    let body = body
+        .lines()
+        .filter(|line| {
+            !line.starts_with("pub use presentation::") && !line.starts_with("pub use scrollbar::")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    for renderer_module in [
+        "context_menu::",
+        "presentation::",
+        "scrollbar::",
+        "toolbar::",
+    ] {
+        assert!(
+            !body.contains(renderer_module),
+            "Review {renderer_module} dependency"
+        );
+    }
     let mut linked = String::new();
     for name in local {
         let path = canonical.join(format!("{name}.rs"));

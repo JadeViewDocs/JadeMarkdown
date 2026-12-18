@@ -67,10 +67,10 @@ try {
         assert.equal(metrics.diff, 0, 'Browser-composited ink must not be resampled');
       }
       if (dpr === 1 && !process.env.MEASURE_BASELINE) {
-        // Inspect the physical Chromium font choice, rather than its CSS list.
-        // The source gets the same bytes as Skia without a second HTTP request.
+        // Inspect Chromium's real system font selection, not its CSS list.
+        // The one demo font download is only for the Skia renderer.
         await page.evaluate(() => {
-          for (const [id, text] of Object.entries({plain:'😀', variation:'👍️', joined:'🧑‍💻', latin:'Hello', missing:'🤖'})) {
+          for (const [id, text] of Object.entries({plain:'😀', variation:'👍️', joined:'🧑‍💻', latin:'Hello', globe:'🌍'})) {
             const span = document.createElement('span');
             span.id = id;
             span.style.fontFamily = getComputedStyle(document.querySelector('#source')).fontFamily;
@@ -82,17 +82,33 @@ try {
         await session.send('DOM.enable'); await session.send('CSS.enable');
         const {root: {nodeId}} = await session.send('DOM.getDocument');
         const result = {};
-        for (const id of ['plain','variation','joined','latin','missing']) {
+        for (const id of ['plain','variation','joined','latin','globe']) {
           const {nodeId: item} = await session.send('DOM.querySelector', {nodeId, selector:`#${id}`});
           result[id] = (await session.send('CSS.getPlatformFontsForNode', {nodeId:item})).fonts;
         }
-        for (const id of ['plain','variation','joined']) {
-          assert.ok(result[id].some(font => font.isCustomFont && /Noto Color Emoji/.test(font.familyName)), id);
+        for (const id of ['plain','variation','joined','globe','latin']) {
+          assert.ok(result[id].length > 0 && result[id].every(font => !font.isCustomFont), id);
+        }
+        for (const id of ['plain','joined','globe']) {
           assert.equal(result[id].reduce((n,font) => n + font.glyphCount, 0), 1, `${id} should be one glyph`);
         }
-        for (const id of ['latin','missing']) assert.ok(result[id].every(font => !font.isCustomFont), id);
         assert.equal(emojiRequests, 1);
-        console.log('PASS same subset for browser plain emoji / VS16 / ZWJ; regular and unsupported characters use native fallback');
+        const color = await page.evaluate(() => {
+          const canvas = new OffscreenCanvas(90,75), ctx = canvas.getContext('2d');
+          ctx.font = '36px ui-monospace,Consolas,monospace';
+          return ['🌍','🧑‍💻'].map(text => {
+            ctx.clearRect(0,0,canvas.width,canvas.height);
+            ctx.fillText(text,0,55);
+            const pixels = ctx.getImageData(0,0,canvas.width,canvas.height).data;
+            let count=0;
+            for(let i=0;i<pixels.length;i+=4) {
+              if (pixels[i+3]>100 && Math.max(pixels[i],pixels[i+1],pixels[i+2])-Math.min(pixels[i],pixels[i+1],pixels[i+2])>50) count++;
+            }
+            return count;
+          });
+        });
+        assert.ok(color.every(count => count > 20), 'system Canvas renders globe and ZWJ with color');
+        console.log(`PASS source uses browser system fonts; native Canvas colored globe/ZWJ: ${color.join('/')}; Skia separately loads its demo subset`);
       }
       await page.close();
     } finally {

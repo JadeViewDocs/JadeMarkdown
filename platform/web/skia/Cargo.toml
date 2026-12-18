@@ -16,3 +16,8 @@ lto = true
 codegen-units = 1
 # The pinned prebuilt's FreeType/libpng use Emscripten longjmp, not Wasm EH.
 panic = "abort"
+
+[features]
+# Internal geometry regression only; not a rendering capability.
+host-glyph-gate = []
+web-system-emoji = ["jade-markdown/web-host-glyphs"]

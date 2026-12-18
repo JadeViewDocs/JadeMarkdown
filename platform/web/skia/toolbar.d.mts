@@ -1,4 +1,4 @@
-export type ToolbarMode = 'source' | 'preview' | 'split';
+export type ToolbarMode = 'source' | 'preview' | 'visual' | 'split';
 export type ToolbarFormat = 'heading' | 'bold' | 'italic' | 'link' | 'quote' | 'bullet' | 'ordered' | 'code';
 export type ToolbarHistory = 'undo' | 'redo';
 export type BuiltinToolbarId = ToolbarMode | ToolbarFormat | ToolbarHistory | 'readOnly';
@@ -24,6 +24,7 @@ export interface ToolbarState {
   readOnly?: boolean;
   canUndo?: boolean;
   canRedo?: boolean;
+  formats?: readonly ToolbarFormat[] | null;
   custom?: ReadonlyMap<string, { enabled?: boolean; pressed?: boolean }>;
 }
 export interface Toolbar {

@@ -133,7 +133,8 @@ impl VisualDocument {
                 VisualInput::Indent | VisualInput::Outdent => Ok(false),
             };
         }
-        if !Self::entire_source_selected(editor, &range) && self.table_accepts_range(editor, &range) {
+        if !Self::entire_source_selected(editor, &range) && self.table_accepts_range(editor, &range)
+        {
             return match action {
                 VisualInput::Backspace => self.delete(editor, false),
                 _ => Err(EditError::Unsupported),
@@ -178,15 +179,31 @@ impl VisualDocument {
                         let end = block.origin.start + raw.trim_end_matches(['\r', '\n']).len();
                         // Place the new paragraph after optional ATX closing hashes,
                         // not inside a heading's rendered text or its raw suffix.
-                        let eol = preferred_eol(editor.source(), end);
+                        let source = editor.source();
+                        let eol = preferred_eol(source, end);
+                        let needs_suffix = matches!(
+                            self.doc.nodes.get(p.block + 1),
+                            Some(ReaderBlock::Basic(b))
+                                if matches!(b.kind, Kind::Paragraph)
+                                    && b.depth == 0
+                                    && b.quotes == 0
+                                    && b.marker.is_none()
+                        ) && self.blocks.get(p.block + 1).is_some_and(|next| {
+                            source.get(end..next.origin.start).is_some_and(|gap| {
+                                gap.bytes()
+                                    .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+                                    && !has_blank_boundary(gap.trim_end_matches([' ', '\t']))
+                            })
+                        });
                         return editor.replace(
                             self.revision,
                             end..end,
-                            &eol.repeat(2),
+                            &eol.repeat(2 + usize::from(needs_suffix)),
                             Selection::caret(end + 2 * eol.len()),
                         );
                     }
                 }
+                self.check_plain_paragraph_split(editor, &range)?;
                 self.insert(editor, "\n")
             }
             VisualInput::SoftBreak => {
@@ -258,6 +275,61 @@ impl VisualDocument {
                 self.lift_item(editor, item)
             }
         }
+    }
+
+    // Enter must not promote the untouched right (or left) half to a
+    // list, heading, code block, HTML block, etc. Reparse only this
+    // paragraph with the same options; the document isn't modified.
+    fn check_plain_paragraph_split(
+        &self,
+        editor: &Editor,
+        range: &Range<usize>,
+    ) -> Result<(), EditError> {
+        let Some((block, map)) = self.safe_span(range) else {
+            return Ok(());
+        };
+        let index = self
+            .position_at(range.start)
+            .ok_or(EditError::Unsupported)?
+            .block;
+        if !matches!(self.doc.nodes.get(index), Some(ReaderBlock::Basic(b))
+            if matches!(b.kind, Kind::Paragraph)
+                && b.depth == 0 && b.quotes == 0 && b.marker.is_none())
+            || !map.plain_paragraph(editor.source(), block.origin.clone())
+        {
+            return Ok(());
+        }
+        let source = editor.source();
+        let left = source
+            .get(block.origin.start..range.start)
+            .ok_or(EditError::Unsupported)?;
+        let right = source
+            .get(range.end..block.origin.end)
+            .ok_or(EditError::Unsupported)?;
+        let eol = preferred_eol(source, range.start);
+        if left
+            .len()
+            .saturating_add(right.len())
+            .saturating_add(2 * eol.len())
+            > 32 * 1024
+        {
+            return Err(EditError::Unsupported);
+        }
+        let sample = format!("{left}{eol}{eol}{right}");
+        let parsed = ReaderDocument::parse_with_options(&sample, self.doc.options);
+        let count = usize::from(!left.trim().is_empty()) + usize::from(!right.trim().is_empty());
+        if parsed.nodes.len() != count
+            || !parsed.nodes.iter().all(|node| {
+                matches!(node, ReaderBlock::Basic(b)
+                if matches!(b.kind, Kind::Paragraph)
+                    && b.depth == 0
+                    && b.marker.is_none()
+                    && b.quotes == 0)
+            })
+        {
+            return Err(EditError::Unsupported);
+        }
+        Ok(())
     }
 
     fn split_item(
@@ -464,7 +536,8 @@ impl VisualDocument {
         if self.trailing_blank_slot(editor, at).is_none() {
             return false;
         }
-        self.blocks.last()
+        self.blocks
+            .last()
             .and_then(|block| block.content_end(editor.source()))
             .and_then(|end| editor.source().get(end..at))
             .is_some_and(|tail| !has_blank_boundary(tail.trim_end_matches([' ', '\t'])))
@@ -484,7 +557,10 @@ impl VisualDocument {
         let mut at = previous.content_end(source)?;
         let gap = source.get(at..following.origin.start)?;
         // Do not treat hidden comments, definitions, or delimiters as whitespace.
-        if !gap.bytes().all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n')) {
+        if !gap
+            .bytes()
+            .all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+        {
             return None;
         }
         let mut remaining = gap;
@@ -504,10 +580,13 @@ impl VisualDocument {
     pub(super) fn visual_gap_separators(&self, editor: &Editor, at: usize) -> Option<(bool, bool)> {
         let next = self.block_at_source(at)?;
         let previous = next.checked_sub(1)?;
-        let is_paragraph = |i| matches!(self.doc.nodes.get(i), Some(ReaderBlock::Basic(b))
+        let is_paragraph = |i| {
+            matches!(self.doc.nodes.get(i), Some(ReaderBlock::Basic(b))
             if matches!(b.kind, Kind::Paragraph)
-                && b.depth == 0 && b.quotes == 0 && b.marker.is_none());
-        if !is_paragraph(previous) || !is_paragraph(next)
+                && b.depth == 0 && b.quotes == 0 && b.marker.is_none())
+        };
+        if !is_paragraph(previous)
+            || !is_paragraph(next)
             || !self.detached_blank_line(editor, &(at..at))
             || self.blank_caret_between_blocks(editor, next).is_none()
         {
@@ -516,7 +595,10 @@ impl VisualDocument {
         let left = self.blocks.get(previous)?.content_end(editor.source())?;
         let right = self.blocks.get(next)?.origin.start;
         let prefix = editor.source().get(left..at)?.trim_end_matches([' ', '\t']);
-        let suffix = editor.source().get(at..right)?.trim_end_matches([' ', '\t']);
+        let suffix = editor
+            .source()
+            .get(at..right)?
+            .trim_end_matches([' ', '\t']);
         Some((!has_blank_boundary(prefix), !has_blank_boundary(suffix)))
     }
 
@@ -588,7 +670,10 @@ mod tests {
     #[test]
     fn typing_after_a_list_or_quote_inserts_a_top_level_paragraph_in_one_undo() {
         for (raw, expected) in [
-            ("# Heading\r\n\r\n- Last item\r\n", "# Heading\r\n\r\n- Last item\r\n\r\nX"),
+            (
+                "# Heading\r\n\r\n- Last item\r\n",
+                "# Heading\r\n\r\n- Last item\r\n\r\nX",
+            ),
             ("> Last quote\n", "> Last quote\n\nX"),
             ("> Last quote\n\n", "> Last quote\n\nX"),
         ] {
@@ -597,9 +682,11 @@ mod tests {
             assert!(project(&editor).insert(&mut editor, "X").unwrap());
             assert_eq!(editor.source(), expected);
             let rendered = project(&editor);
-            assert!(matches!(rendered.reader().nodes.last(), Some(ReaderBlock::Basic(block))
+            assert!(
+                matches!(rendered.reader().nodes.last(), Some(ReaderBlock::Basic(block))
                 if matches!(block.kind, Kind::Paragraph)
-                    && block.marker.is_none() && block.depth == 0 && block.quotes == 0));
+                    && block.marker.is_none() && block.depth == 0 && block.quotes == 0)
+            );
             assert!(editor.undo());
             assert_eq!(editor.source(), raw);
             assert_eq!(editor.selection(), Selection::caret(raw.len()));
@@ -716,6 +803,63 @@ mod tests {
             );
             assert_eq!((nested.source(), nested.revision()), (before, 0));
         }
+    }
+
+    #[test]
+    fn heading_enter_keeps_adjacent_body_separate_after_typing() {
+        let original = "\u{feff}## Title ##\r\nFollowing\n";
+        let mut editor = Editor::new(original.into());
+        editor
+            .set_selection(Selection::caret("\u{feff}## Title".len()))
+            .unwrap();
+        assert!(key(&mut editor, VisualInput::Enter).unwrap());
+        assert_eq!(
+            editor.source(),
+            "\u{feff}## Title ##\r\n\r\n\r\n\r\nFollowing\n"
+        );
+        assert!(
+            project(&editor)
+                .insert(&mut editor, "New paragraph")
+                .unwrap()
+        );
+        assert_eq!(
+            editor.source(),
+            "\u{feff}## Title ##\r\n\r\nNew paragraph\r\n\r\nFollowing\n"
+        );
+        assert_eq!(project(&editor).reader().nodes.len(), 3);
+        assert!(editor.undo());
+        assert!(editor.undo());
+        assert_eq!(editor.source(), original);
+    }
+
+    #[test]
+    fn plain_enter_does_not_promote_a_paragraph_fragment_to_another_markdown_block() {
+        for tail in [
+            "- new list",
+            "1. new list",
+            "# new heading",
+            "> quote",
+            "```",
+        ] {
+            let raw = format!("\u{feff}Hello {tail}\r\n");
+            let mut editor = Editor::new(raw.clone());
+            let caret = Selection::caret("\u{feff}Hello ".len());
+            editor.set_selection(caret).unwrap();
+            assert_eq!(
+                key(&mut editor, VisualInput::Enter),
+                Err(EditError::Unsupported),
+                "{tail}"
+            );
+            assert_eq!(editor.source(), raw);
+            assert_eq!(editor.selection(), caret);
+            assert!(!editor.can_undo());
+        }
+        let mut editor = Editor::new("Hello world".into());
+        editor.set_selection(Selection::caret(6)).unwrap();
+        assert!(key(&mut editor, VisualInput::Enter).unwrap());
+        assert_eq!(editor.source(), "Hello \n\nworld");
+        assert!(editor.undo());
+        assert_eq!(editor.source(), "Hello world");
     }
 
     #[test]

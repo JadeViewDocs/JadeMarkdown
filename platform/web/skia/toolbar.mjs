@@ -12,13 +12,14 @@ const formats = {
 const views = {
   source: ['仅源码', 'source'],
   preview: ['预览', 'preview'],
+  visual: ['可视化', 'visual'],
   split: ['双栏', 'split'],
 };
 const history = { undo: ['撤销', 'undo', 'Control+Z'], redo: ['重做', 'redo', 'Control+Y'] };
 
 export const DEFAULT_TOOLBAR = Object.freeze([
   'undo', 'redo', 'heading', 'bold', 'italic', 'link', 'quote', 'bullet', 'ordered', 'code',
-  'source', 'preview', 'split', 'readOnly',
+  'source', 'visual', 'split', 'readOnly',
 ]);
 const icons = {
   heading: 'M3 4v12M11 4v12M3 10h8m3-4c1-2 4-2 4 0s-4 4-4 6h4',
@@ -31,6 +32,7 @@ const icons = {
   code: 'm7 6-4 4 4 4m6-8 4 4-4 4m-2-10-2 12',
   source: 'M3 4h14v12H3zm4 4-2 2 2 2m6-4 2 2-2 2m-2-5-2 6',
   preview: 'M3 4h14v12H3zm3 4h8m-8 3h5',
+  visual: 'M3 4h14v12H3zm4 4h6m-7 4h2m3 0h3m-4-4v7',
   split: 'M3 4h14v12H3zm7 0v12',
   readOnly: 'M4.5 9H15.5V16H4.5zm3 0V6a2.5 2.5 0 0 1 5 0v3m-2.5 3v1.5',
   unlocked: 'M4.5 9H15.5V16H4.5zm3 0V6a2.5 2.5 0 0 1 5 0m-2.5 6v1.5',
@@ -104,7 +106,7 @@ export function mountToolbar(root, {items = DEFAULT_TOOLBAR, label = 'Markdown �
   const doc = root.ownerDocument;
   const controller = new AbortController();
   let entries = [], active;
-  let state = {ready: true, mode: 'split', readOnly: false, canUndo: false, canRedo: false, custom: new Map()};
+  let state = {ready: true, mode: 'split', readOnly: false, canUndo: false, canRedo: false, formats: null, custom: new Map()};
   const eligible = () => entries.filter(({node}) => !node.disabled);
   const tabstops = () => {
     const enabled = eligible();
@@ -117,7 +119,7 @@ export function mountToolbar(root, {items = DEFAULT_TOOLBAR, label = 'Markdown �
       const {family,id} = item;
       const editable = state.ready && !state.readOnly && state.mode !== 'preview';
       const custom = state.custom.get(id);
-      node.disabled = family === 'format' ? !editable
+      node.disabled = family === 'format' ? !editable || (state.formats !== null && !state.formats.includes(id))
         : family === 'history' ? !editable || !(id === 'undo' ? state.canUndo : state.canRedo)
         : family === 'custom' ? custom?.enabled === false
         : !state.ready;

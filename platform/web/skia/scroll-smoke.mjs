@@ -108,6 +108,14 @@ try {
         await page.evaluate(id => { document.getElementById(id).scrollTop = 0; }, id);
         await page.waitForFunction(() => !document.querySelector('#source').scrollTop && !document.querySelector('#viewport').scrollTop);
       };
+      // fill() leaves the native caret at EOF; first move it to the beginning
+      // so its deferred reveal cannot race the exact programmatic edge check.
+      await source.press('Control+Home');
+      await page.waitForFunction(() => {
+        const source = document.querySelector('#source');
+        return source.selectionStart === 0 && source.selectionEnd === 0;
+      });
+      await frames(page);
       await toTop('source');
       await source.evaluate(el => { el.focus({preventScroll:true}); el.setSelectionRange(2, 7, 'backward'); });
       const before = await page.evaluate(data);
