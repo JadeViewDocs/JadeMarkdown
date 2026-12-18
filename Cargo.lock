@@ -833,6 +833,7 @@ dependencies = [
  "two-face",
  "unicode-segmentation",
  "windows 0.101.0",
+ "windows 0.62.2",
  "windows-sys 0.61.2",
  "winit",
  "x11-clipboard",

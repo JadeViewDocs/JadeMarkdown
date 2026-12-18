@@ -1,8 +1,11 @@
 //! A real hidden Windows HWND, Skia/GDI surface and the app event handler.
 //! Input events here do not move the desktop cursor or test an installed IME's candidate UI.
-use super::*;
+use super::{
+    native_uia_test::{self, Probe},
+    *,
+};
 use crate::view::Button;
-use jade_markdown::skia::Rect;
+use jade_markdown::{editor::MarkdownCommand, skia::Rect};
 use std::ops::Range;
 use winit::event::Ime;
 use winit::{
@@ -23,6 +26,7 @@ fn native_entry_uses_one_renderer_for_source_preview_and_visual() {
         app: App::new(Editor::new(original.clone()), None, el.create_proxy()),
         original,
         finished: false,
+        uia: None,
     };
     el.run_app(&mut test).unwrap();
     assert!(test.finished);
@@ -32,6 +36,7 @@ struct Test {
     app: App,
     original: String,
     finished: bool,
+    uia: Option<std::thread::JoinHandle<()>>,
 }
 
 fn event(root: &mut App, el: &ActiveEventLoop, event: WindowEvent) {
@@ -125,10 +130,6 @@ impl ApplicationHandler<Wake> for Test {
         root.initialize(el, false).unwrap();
         root.draw().unwrap();
 
-        let mut native = root.native_caret.take().unwrap();
-        native.test_win32_caret(|| root.surface.as_mut().unwrap().present());
-        root.native_caret = Some(native);
-
         // A known blank source line has insertion geometry but no baked-in caret
         // pixels: all its pixels come from Skia, not the separate HWND caret.
         let source = root.source_page.as_ref().unwrap();
@@ -153,6 +154,55 @@ impl ApplicationHandler<Wake> for Test {
         root.draw().unwrap();
         assert_eq!(root.mode, Mode::Split);
         assert_eq!(root.active, Target::Source);
+
+        let start = root.editor.source().find("普通😀").unwrap();
+        let selected = Selection {
+            anchor: start + "普通😀".len(),
+            focus: start,
+        };
+        root.editor.set_selection(selected).unwrap();
+        root.draw().unwrap();
+        assert!(root.format_available(MarkdownCommand::Bold));
+        assert!(root.format_available(MarkdownCommand::Italic));
+        #[cfg(feature = "editor-toolbar")]
+        {
+            assert!(root.toolbar_state().enabled(Button::Bold));
+            assert!(root.toolbar_state().enabled(Button::Italic));
+            let (_, bounds) = crate::view::buttons(false)
+                .into_iter()
+                .find(|(b, _)| *b == Button::Bold)
+                .unwrap();
+            click(root, el, bounds.center_x(), bounds.center_y());
+        }
+        #[cfg(not(feature = "editor-toolbar"))]
+        root.format(MarkdownCommand::Bold);
+        assert!(root.editor.source().contains("**普通😀** **粗体**"));
+        assert!(root.editor.selection().anchor > root.editor.selection().focus);
+        root.history(false);
+        assert_eq!(root.editor.source(), self.original);
+        assert_eq!(root.editor.selection(), selected);
+        root.switch(Mode::Source);
+        root.draw().unwrap();
+        root.format(MarkdownCommand::Italic);
+        assert!(root.editor.source().contains("*普通😀* **粗体**"));
+        root.history(false);
+        #[cfg(feature = "editor-toolbar")]
+        assert!(root.toolbar_state().enabled(Button::Formats));
+        root.format(MarkdownCommand::Link);
+        assert!(root.editor.source().contains("[普通😀](https://)"));
+        assert_eq!(
+            &root.editor.source()[root.editor.selection().range()],
+            "https://"
+        );
+        root.history(false);
+        root.format(MarkdownCommand::UnorderedList);
+        assert!(root.editor.source().contains("- 普通😀 **粗体**"));
+        root.history(false);
+        root.switch(Mode::Split);
+        root.editor
+            .set_selection(Selection::caret(root.editor.editable_start()))
+            .unwrap();
+        root.draw().unwrap();
         let cls: Vec<u16> = "RICHEDIT50W".encode_utf16().chain(Some(0)).collect();
         assert!(unsafe {
             windows_sys::Win32::UI::WindowsAndMessaging::FindWindowExW(
@@ -237,6 +287,8 @@ impl ApplicationHandler<Wake> for Test {
         assert_eq!(root.copy_value().as_deref(), Some("**粗体**"));
         click(root, el, preview_emoji.center_x(), preview_emoji.center_y());
         assert_eq!(root.active, Target::Rich);
+        assert!(!root.format_available(MarkdownCommand::Bold));
+        root.format(MarkdownCommand::Bold);
         event(root, el, WindowEvent::Ime(Ime::Commit("不会写入".into())));
         assert_eq!(root.editor.source(), self.original);
         root.select_everything();
@@ -273,6 +325,16 @@ impl ApplicationHandler<Wake> for Test {
         assert_eq!(root.editor.source(), before);
 
         root.switch(Mode::Visual);
+        root.editor.set_selection(selected).unwrap();
+        root.draw().unwrap();
+        assert!(root.format_available(MarkdownCommand::Italic));
+        assert!(!root.format_available(MarkdownCommand::Link));
+        root.format(MarkdownCommand::Italic);
+        assert!(root.editor.source().contains("*普通😀* **粗体**"));
+        root.history(false);
+        root.editor
+            .set_selection(Selection::caret(span.end))
+            .unwrap();
         root.draw().unwrap();
         assert!(root.source_page.is_none());
         let visual_emoji = glyph(root, Target::Rich, span.clone());
@@ -323,42 +385,40 @@ impl ApplicationHandler<Wake> for Test {
         files::save(&path, &before).unwrap();
         root.insert("原文  ");
         assert!(root.editor.source().contains("原文  |a|b|"));
+        let inserted = root.editor.source().to_owned();
+        let formatted = inserted.find("原文").unwrap();
+        root.editor
+            .set_selection(Selection {
+                anchor: formatted,
+                focus: formatted + "原文".len(),
+            })
+            .unwrap();
+        root.format(MarkdownCommand::Bold);
+        assert!(root.editor.source().contains("**原文**  |a|b|"));
+        root.history(false);
+        assert_eq!(root.editor.source(), inserted);
         files::save(&path, root.editor.source()).unwrap();
-        assert_eq!(fs::read(&path).unwrap(), root.editor.source().as_bytes());
+        let reopened = Editor::from_utf8(fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            reopened.source().as_bytes(),
+            root.editor.source().as_bytes()
+        );
+        fs::remove_file(&path).unwrap();
         assert!(root
             .editor
             .source()
             .starts_with("\u{feff}# 本机验证\r\n\r\n"));
         assert!(root.editor.source().ends_with("\t缩进和尾空格  \r\n\r\n"));
-        // The real HWND owns the normal UIA provider; simulate a client request
-        // without invoking or changing the user's installed screen reader.
-        root.accessibility_event(Request::Initialize);
-        root.draw().unwrap();
-        let input_id = root
-            .accessibility
-            .as_ref()
-            .unwrap()
-            .source_input_id()
-            .unwrap();
         let saved = root.editor.source().to_owned();
-        let replace = || {
-            Request::Action(accesskit::ActionRequest {
-                action: accesskit::Action::SetValue,
-                target_tree: accesskit::TreeId::ROOT,
-                target_node: input_id,
-                data: Some(accesskit::ActionData::Value("无障碍😀\n".into())),
-            })
-        };
-        root.accessibility_event(replace());
-        assert_eq!(root.editor.source(), "\u{feff}无障碍😀\n");
-        root.history(false);
-        assert_eq!(root.editor.source(), saved);
         root.switch(Mode::ReadOnly);
         root.draw().unwrap();
         assert!(root.source_page.is_none());
         assert!(root.page.is_some());
         assert!(!root.editable());
         assert!(!root.toolbar_state().enabled(Button::Save));
+        #[cfg(feature = "editor-toolbar")]
+        assert!(!root.toolbar_state().enabled(Button::Formats));
+        root.format(MarkdownCommand::Heading(1));
         root.insert("不能在只读编辑");
         root.delete(true);
         root.history(false);
@@ -371,20 +431,57 @@ impl ApplicationHandler<Wake> for Test {
         root.select_everything();
         assert!(root.copy_value().unwrap().contains("本机验证"));
         assert_eq!(root.editor.source(), saved);
-        assert!(root
-            .accessibility
-            .as_ref()
-            .unwrap()
-            .source_input_id()
-            .is_none());
-        root.accessibility_event(replace());
-        assert_eq!(root.editor.source(), saved);
         root.switch(Mode::Split);
         root.draw().unwrap();
         assert!(root.page.is_some() && root.source_page.is_some());
         assert_eq!(root.editor.source(), saved);
-        self.finished = true;
-        el.exit();
+
+        // Start the client from outside the provider thread, with the UIA
+        // adapter still dormant and a known selected grapheme under Skia.
+        assert!(root.toolbar_key(winit::keyboard::NamedKey::F10));
+        assert_eq!(root.toolbar_focus, Some(Button::View));
+        assert!(root.toolbar_key(winit::keyboard::NamedKey::ArrowRight));
+        assert_eq!(root.toolbar_focus, Some(Button::Open));
+        assert!(root.toolbar_key(winit::keyboard::NamedKey::Escape));
+        assert!(root.toolbar_focus.is_none());
+        root.source_scroll = 0.;
+        root.rich_scroll = 0.;
+        root.reveal = None;
+        root.editor.set_selection(selected).unwrap();
+        root.draw().unwrap();
+        self.uia = Some(native_uia_test::start(
+            root.hwnd,
+            root.proxy.clone(),
+            saved[root.editor.editable_start()..].to_owned(),
+        ));
+    }
+
+    fn user_event(&mut self, el: &ActiveEventLoop, event: Wake) {
+        match event {
+            Wake::Accessibility(request) => {
+                self.app.accessibility_event(request);
+                self.app.draw().unwrap();
+            }
+            Wake::Probe(Probe::Visual) => {
+                assert_eq!(
+                    self.app.editor.source(),
+                    format!("\u{feff}{}", native_uia_test::EDITED)
+                );
+                self.app.switch(Mode::Visual);
+                let at = self.app.editor.source().find('😀').unwrap();
+                self.app.editor.set_selection(Selection::caret(at)).unwrap();
+                self.app.draw().unwrap();
+            }
+            Wake::Probe(Probe::ReadOnly) => {
+                self.app.switch(Mode::ReadOnly);
+                self.app.draw().unwrap();
+            }
+            Wake::Probe(Probe::Finish) => {
+                self.uia.take().unwrap().join().unwrap();
+                self.finished = true;
+                el.exit();
+            }
+        }
     }
 
     fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}

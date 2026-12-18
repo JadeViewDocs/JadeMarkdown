@@ -1,5 +1,5 @@
 //! Bind stable source objects to native UIA roles, text ranges, and focus.
-use super::{measured_text::WindowsText, visible_text, Projection, Slot, State, TreeUpdate, DOCUMENT, ROOT};
+use super::{measured_text::WindowsText, visible_text, Projection, Slot, State, TreeUpdate, ROOT};
 use accesskit::{Action, ListStyle, Node, NodeId, Role, Toggled, TreeId, TreeInfo};
 use crate::{AccessibilityNode, AccessibilityRole};
 use std::collections::HashMap;
@@ -49,25 +49,26 @@ impl State {
             }
             self.visible.insert(node.id, slot);
         }
+        let document_id = self.document_id();
         let mut children = HashMap::<NodeId, Vec<NodeId>>::new();
         for item in &semantic {
             let parent = item
                 .parent
                 .and_then(|id| self.visible.get(&id).map(|slot| slot.native))
-                .unwrap_or(DOCUMENT);
+                .unwrap_or(document_id);
             let slot = self.visible[&item.id];
             children.entry(parent).or_default().push(slot.native);
         }
         let mut root = Node::new(Role::Window);
         root.set_label("JadeMarkdown");
-        root.set_children(vec![DOCUMENT]);
+        root.set_children(vec![document_id]);
         root.add_action(Action::Focus);
         let mut document = Node::new(Role::Document);
         document.set_label(title);
         document.set_bounds(geometry.viewport());
         document.set_clips_children();
         document.set_read_only();
-        document.set_children(children.remove(&DOCUMENT).unwrap_or_default());
+        document.set_children(children.remove(&document_id).unwrap_or_default());
         document.add_action(Action::Focus);
         self.scroll = (geometry.factor, geometry.scroll_max);
         if geometry.scroll_max > 0.0 {
@@ -80,7 +81,9 @@ impl State {
             document.set_scroll_y(pixel(geometry.offset[1].clamp(0.0, geometry.scroll_max)));
         }
 
-        let measured = self.reading.project(text, geometry, &mut self.counter, !self.chrome_focused);
+        let measured = self.reading.project(
+            text, geometry, &mut self.counter, document_id, !self.chrome_focused,
+        );
         if let Some(selection) = measured.selection {
             document.add_action(Action::SetTextSelection);
             document.set_text_selection(selection);
@@ -90,7 +93,7 @@ impl State {
         // rectangles in AccessKit. If geometry is available, unsupported
         // fragments remain named semantic nodes, not part of that range.
         let use_fallback_runs = measured.is_empty();
-        let mut nodes = vec![(ROOT, root), (DOCUMENT, document)];
+        let mut nodes = vec![(ROOT, root), (document_id, document)];
         let mut text_budget = visible_text::MAX_RUNS;
         for item in semantic {
             let slot = self.visible[&item.id];
@@ -153,7 +156,7 @@ impl State {
             self.visible.values().any(|slot| slot.native == *id && slot.focusable())
         });
         let default_focus = if !self.chrome_focused {
-            DOCUMENT
+            document_id
         } else {
             ROOT
         };

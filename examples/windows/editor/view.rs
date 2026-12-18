@@ -88,6 +88,8 @@ pub enum Button {
     Bold = 7,
     #[cfg(feature = "editor-toolbar")]
     Italic = 8,
+    #[cfg(feature = "editor-toolbar")]
+    Formats = 9,
 }
 
 impl Button {
@@ -105,6 +107,8 @@ impl Button {
             Self::Bold => "加粗",
             #[cfg(feature = "editor-toolbar")]
             Self::Italic => "斜体",
+            #[cfg(feature = "editor-toolbar")]
+            Self::Formats => "更多格式",
         }
     }
 
@@ -122,6 +126,8 @@ impl Button {
             Self::Bold => "Ctrl+B",
             #[cfg(feature = "editor-toolbar")]
             Self::Italic => "Ctrl+I",
+            #[cfg(feature = "editor-toolbar")]
+            Self::Formats => "Alt+M",
         }
     }
 }
@@ -153,6 +159,9 @@ pub fn buttons(blocked: bool) -> Vec<(Button, Rect)> {
     }
     if blocked {
         push(Button::SourceAt, 74., 0.);
+    } else {
+        #[cfg(feature = "editor-toolbar")]
+        push(Button::Formats, 72., 0.);
     }
     list
 }
@@ -164,18 +173,23 @@ pub fn button_at(at: [f32; 2], blocked: bool) -> Option<Button> {
         .map(|(b, _)| b)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ToolbarState {
     pub mode: Mode,
     pub blocked: bool,
     pub hovered: Option<Button>,
     pub pressed: Option<Button>,
+    pub focused: Option<Button>,
     #[cfg(feature = "editor-toolbar")]
     pub undo: bool,
     #[cfg(feature = "editor-toolbar")]
     pub redo: bool,
     #[cfg(feature = "editor-toolbar")]
-    pub format: bool,
+    pub bold: bool,
+    #[cfg(feature = "editor-toolbar")]
+    pub italic: bool,
+    #[cfg(feature = "editor-toolbar")]
+    pub more_formats: bool,
 }
 
 impl ToolbarState {
@@ -189,7 +203,11 @@ impl ToolbarState {
             #[cfg(feature = "editor-toolbar")]
             Button::Redo => self.redo,
             #[cfg(feature = "editor-toolbar")]
-            Button::Bold | Button::Italic => self.format,
+            Button::Bold => self.bold,
+            #[cfg(feature = "editor-toolbar")]
+            Button::Italic => self.italic,
+            #[cfg(feature = "editor-toolbar")]
+            Button::Formats => self.more_formats,
         }
     }
 }
@@ -401,6 +419,11 @@ fn paint_toolbar(canvas: &Canvas, frame: &PaintFrame<'_>) {
         let color = if enabled { ink } else { disabled };
         let hover = enabled && toolbar.hovered == Some(button);
         let pressed = enabled && toolbar.pressed == Some(button);
+        if enabled && toolbar.focused == Some(button) {
+            let ring = rect.with_outset((1., 1.));
+            canvas.draw_round_rect(ring, 6., 6., &solid(Color::from_rgb(62, 111, 181)));
+            canvas.draw_round_rect(rect, 5., 5., &solid(Color::from_rgb(247, 249, 252)));
+        }
         if button == Button::View {
             canvas.draw_round_rect(rect, 6., 6., &line);
             let inner = rect.with_inset((1., 1.));
@@ -471,6 +494,20 @@ fn paint_toolbar(canvas: &Canvas, frame: &PaintFrame<'_>) {
             #[cfg(feature = "editor-toolbar")]
             Button::Undo | Button::Redo | Button::Bold | Button::Italic => {
                 toolbar_icon(canvas, button, rect.center_x() - 7., rect.top + 8., color);
+            }
+            #[cfg(feature = "editor-toolbar")]
+            Button::Formats => {
+                label(
+                    canvas,
+                    frame.font,
+                    "格式",
+                    (rect.left + 12., rect.top + 20.),
+                    color,
+                );
+                let pen = solid(color);
+                let (x, y) = (rect.right - 14., rect.center_y());
+                canvas.draw_line((x - 3., y - 1.), (x, y + 2.), &pen);
+                canvas.draw_line((x, y + 2.), (x + 3., y - 1.), &pen);
             }
             Button::View => unreachable!(),
         }
@@ -630,10 +667,25 @@ mod toolbar_tests {
                 None
             );
         }
+        #[cfg(feature = "editor-toolbar")]
+        {
+            let (button, bounds) = *buttons(false).last().unwrap();
+            assert_eq!(button, Button::Formats);
+            assert!(bounds.right <= 530. - 8.);
+            assert_eq!(
+                button_at([bounds.center_x(), bounds.center_y()], false),
+                Some(button)
+            );
+        }
         let source_at = items.last().unwrap().1;
+        let alternate = if cfg!(feature = "editor-toolbar") {
+            buttons(false).last().map(|(button, _)| *button)
+        } else {
+            None
+        };
         assert_eq!(
             button_at([source_at.center_x(), source_at.center_y()], false),
-            None
+            alternate
         );
     }
 }

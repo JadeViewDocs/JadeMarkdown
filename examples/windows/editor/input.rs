@@ -4,7 +4,10 @@ use super::{
     App, Drag, Mode, Target,
 };
 use jade_markdown::{
-    editor::{adjacent_grapheme, Editor, Format, Selection, VisualDocument, VisualPosition},
+    editor::{
+        adjacent_grapheme, Editor, FormatSurface, MarkdownCommand, Selection, VisualDocument,
+        VisualPosition,
+    },
     platform::windows::clipboard,
     TextPosition,
 };
@@ -13,6 +16,23 @@ use winit::{
     keyboard::{Key, NamedKey},
     window::CursorIcon,
 };
+#[cfg(feature = "editor-toolbar")]
+#[derive(Clone, Copy, Default)]
+pub(super) struct FormatButtons {
+    bold: bool,
+    italic: bool,
+    more: bool,
+}
+
+#[cfg(feature = "editor-toolbar")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct FormatStamp {
+    revision: u64,
+    selection: Selection,
+    source: bool,
+    projection: Option<u64>,
+}
+
 impl App {
     pub(super) fn area_at(&self, viewport: Viewport) -> Option<Target> {
         if viewport
@@ -176,7 +196,9 @@ impl App {
         let Some(target) = self.area_at(v) else {
             return;
         };
+        self.set_toolbar_focus(None);
         self.set_active(target);
+        self.focus_accessible_document();
         self.reveal = None;
         if let Some(hit) = self.hit(target) {
             if self.mode.rich_read_only() && target == Target::Rich {
@@ -226,20 +248,55 @@ impl App {
         self.notice.clear();
     }
 
+    #[cfg(feature = "editor-toolbar")]
+    fn formats(&self) -> FormatButtons {
+        if self.preedit.is_some() || !self.editable() {
+            return FormatButtons::default();
+        }
+        let source = self.editing_source();
+        let stamp = FormatStamp {
+            revision: self.editor.revision(),
+            selection: self.editor.selection(),
+            source,
+            projection: (!source)
+                .then(|| self.page.as_ref().map(|p| p.projection.revision()))
+                .flatten(),
+        };
+        if let Some((old, result)) = self.format_buttons.get() {
+            if old == stamp {
+                return result;
+            }
+        }
+        let result = FormatButtons {
+            bold: self.format_available(MarkdownCommand::Bold),
+            italic: self.format_available(MarkdownCommand::Italic),
+            more: super::view_menu::FORMAT_COMMANDS
+                .iter()
+                .any(|&(cmd, _)| self.format_available(cmd)),
+        };
+        self.format_buttons.set(Some((stamp, result)));
+        result
+    }
+
     pub(super) fn toolbar_state(&self) -> ToolbarState {
+        #[cfg(feature = "editor-toolbar")]
+        let formats = self.formats();
         ToolbarState {
             mode: self.mode,
             blocked: self.blocked.is_some(),
             hovered: self.toolbar_hover,
             pressed: self.pressed_button,
+            focused: self.toolbar_focus,
             #[cfg(feature = "editor-toolbar")]
             undo: self.mode != Mode::ReadOnly && self.editor.can_undo(),
             #[cfg(feature = "editor-toolbar")]
             redo: self.mode != Mode::ReadOnly && self.editor.can_redo(),
             #[cfg(feature = "editor-toolbar")]
-            format: self.mode == Mode::Visual
-                && self.editable()
-                && !self.editor.selection().range().is_empty(),
+            bold: formats.bold,
+            #[cfg(feature = "editor-toolbar")]
+            italic: formats.italic,
+            #[cfg(feature = "editor-toolbar")]
+            more_formats: formats.more,
         }
     }
 
@@ -257,9 +314,11 @@ impl App {
             #[cfg(feature = "editor-toolbar")]
             Button::Redo => self.history(true),
             #[cfg(feature = "editor-toolbar")]
-            Button::Bold => self.format(Format::Bold),
+            Button::Bold => self.format(MarkdownCommand::Bold),
             #[cfg(feature = "editor-toolbar")]
-            Button::Italic => self.format(Format::Italic),
+            Button::Italic => self.format(MarkdownCommand::Italic),
+            #[cfg(feature = "editor-toolbar")]
+            Button::Formats => self.show_format_menu(),
         }
     }
 
@@ -285,7 +344,11 @@ impl App {
             Ok(true) => self.changed(),
             Ok(false) => {}
             Err(error) => {
-                self.notice = error.to_string();
+                self.notice = if error == jade_markdown::editor::EditError::Unsupported {
+                    "当前选区不适用该命令。复杂格式可在源码中修改。".into()
+                } else {
+                    error.to_string()
+                };
                 self.redraw();
             }
         }
@@ -340,9 +403,30 @@ impl App {
         }
     }
 
-    fn format(&mut self, kind: Format) {
-        if self.preedit.is_none() {
-            self.visual_edit(|p, e| p.toggle(e, kind));
+    #[cfg(any(feature = "editor-toolbar", test))]
+    pub(super) fn format_available(&self, command: MarkdownCommand) -> bool {
+        if self.preedit.is_some() || !self.editable() {
+            return false;
+        }
+        if self.editing_source() {
+            self.editor.can_format(FormatSurface::Source, command)
+        } else {
+            self.page.as_ref().is_some_and(|page| {
+                self.editor
+                    .can_format(FormatSurface::Visual(&page.projection), command)
+            })
+        }
+    }
+
+    pub(super) fn format(&mut self, command: MarkdownCommand) {
+        if self.preedit.is_some() || !self.editable() {
+            return;
+        }
+        if self.editing_source() {
+            let result = self.editor.format(FormatSurface::Source, command);
+            self.result(result);
+        } else {
+            self.visual_edit(|page, editor| editor.format(FormatSurface::Visual(page), command));
         }
     }
 
@@ -545,6 +629,60 @@ impl App {
         self.redraw();
     }
 
+    pub(super) fn set_toolbar_focus(&mut self, button: Option<Button>) {
+        if self.toolbar_focus != button {
+            self.toolbar_focus = button;
+            self.clear_caret();
+            if let Some(window) = &self.window {
+                window.set_ime_allowed(button.is_none() && self.editable());
+            }
+            if button.is_none() {
+                self.focus_accessible_document();
+            }
+            self.redraw();
+        }
+    }
+
+    pub(super) fn toolbar_key(&mut self, key: NamedKey) -> bool {
+        if self.preedit.is_some() {
+            return false;
+        }
+        if key == NamedKey::F10 {
+            self.set_toolbar_focus(self.toolbar_focus.is_none().then_some(Button::View));
+            return true;
+        }
+        let Some(current) = self.toolbar_focus else {
+            return false;
+        };
+        match key {
+            NamedKey::ArrowLeft | NamedKey::ArrowRight | NamedKey::Home | NamedKey::End => {
+                let state = self.toolbar_state();
+                let enabled: Vec<_> = view::buttons(state.blocked)
+                    .into_iter()
+                    .map(|(button, _)| button)
+                    .filter(|&button| state.enabled(button))
+                    .collect();
+                let old = enabled
+                    .iter()
+                    .position(|&button| current == button)
+                    .unwrap_or(0);
+                let next = match key {
+                    NamedKey::ArrowLeft => (old + enabled.len() - 1) % enabled.len(),
+                    NamedKey::ArrowRight => (old + 1) % enabled.len(),
+                    NamedKey::Home => 0,
+                    _ => enabled.len() - 1,
+                };
+                self.set_toolbar_focus(Some(enabled[next]));
+            }
+            NamedKey::Enter | NamedKey::Space | NamedKey::ArrowDown => {
+                self.button(current);
+            }
+            NamedKey::Tab | NamedKey::Escape => self.set_toolbar_focus(None),
+            _ => return false,
+        }
+        true
+    }
+
     pub(super) fn keyboard(&mut self, key: KeyEvent) {
         if key.state != ElementState::Pressed {
             return;
@@ -558,6 +696,25 @@ impl App {
             return;
         }
         if self.preedit.is_some() {
+            return;
+        }
+        if !self.mods.control_key() && !self.mods.alt_key() {
+            if let Key::Named(named) = key.logical_key.clone() {
+                if self.toolbar_key(named) {
+                    return;
+                }
+            }
+        }
+        #[cfg(feature = "editor-toolbar")]
+        if self.mods.alt_key()
+            && !self.mods.control_key()
+            && matches!(&key.logical_key, Key::Character(ch) if ch.eq_ignore_ascii_case("m"))
+        {
+            self.show_format_menu();
+            return;
+        }
+        // Toolbar keystrokes never insert text into an unfocused canvas.
+        if self.toolbar_focus.is_some() {
             return;
         }
         let ctrl = self.mods.control_key() && !self.mods.alt_key();
@@ -593,8 +750,9 @@ impl App {
                             self.redraw();
                         }
                     },
-                    "b" => self.format(Format::Bold),
-                    "i" => self.format(Format::Italic),
+                    "b" => self.format(MarkdownCommand::Bold),
+                    "i" => self.format(MarkdownCommand::Italic),
+                    "k" => self.format(MarkdownCommand::Link),
                     "a" => self.select_everything(),
                     _ => {}
                 }

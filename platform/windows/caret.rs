@@ -1,6 +1,6 @@
 //! The HWND owns one Windows insertion caret. Skia only computes its location.
-use jade_markdown::skia::Rect;
-use std::{io, ptr};
+use skia_safe::Rect;
+use std::{io, num::NonZeroIsize, ptr};
 use windows_sys::Win32::{
     Foundation::HWND,
     Graphics::Gdi::GdiFlush,
@@ -14,12 +14,13 @@ use windows_sys::Win32::{
     },
 };
 
+/// Client-pixel bounds for the system insertion caret.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct Placement {
-    pub x: i32,
-    pub y: i32,
-    pub width: i32,
-    pub height: i32,
+pub struct Placement {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
 }
 
 impl Placement {
@@ -54,7 +55,8 @@ impl Placement {
     }
 }
 
-pub(super) struct NativeCaret {
+/// UI-thread owner of a single window's native insertion caret.
+pub struct NativeCaret {
     hwnd: HWND,
     thread_id: u32,
     shown: bool,
@@ -62,16 +64,21 @@ pub(super) struct NativeCaret {
 }
 
 impl NativeCaret {
-    pub(super) fn new(hwnd: HWND) -> Self {
+    /// # Safety
+    /// Pass a live HWND owned by the calling UI thread. Drop this adapter on
+    /// that thread before destroying or replacing the window.
+    pub unsafe fn new(hwnd: NonZeroIsize) -> Self {
         Self {
-            hwnd,
+            hwnd: hwnd.get() as HWND,
             thread_id: unsafe { GetCurrentThreadId() },
             shown: false,
             current: None,
         }
     }
 
-    pub(super) fn placement(&self, line: Rect, pane: Rect, scale: f32) -> Option<Placement> {
+    /// Convert renderer client-logical geometry to a caret inside the visible edit pane.
+    /// Returns None for an unfocused window or clipped or empty line geometry.
+    pub fn placement(&self, line: Rect, pane: Rect, scale: f32) -> Option<Placement> {
         if unsafe { GetFocus() } != self.hwnd {
             return None;
         }
@@ -88,7 +95,8 @@ impl NativeCaret {
         (unsafe { GetGUIThreadInfo(self.thread_id, &mut info) } != 0).then_some(info)
     }
 
-    pub(super) fn clear(&mut self) {
+    /// Drop the caret on loss of edit focus or when transferring input to a menu/dialog.
+    pub fn clear(&mut self) {
         // The thread can also own an Open/Save dialog. Never destroy that control's caret.
         if self.current.take().is_some() && self.info().is_some_and(|i| i.hwndCaret == self.hwnd) {
             unsafe { DestroyCaret() };
@@ -96,7 +104,9 @@ impl NativeCaret {
         self.shown = false;
     }
 
-    pub(super) fn present(
+    /// Temporarily hide the Win32 XOR caret while the host blits a frame without BeginPaint.
+    /// Do not additionally draw an insertion caret into that frame.
+    pub fn present(
         &mut self,
         next: Option<Placement>,
         paint: impl FnOnce() -> io::Result<()>,
@@ -163,7 +173,7 @@ impl NativeCaret {
     }
 
     #[cfg(test)]
-    pub(super) fn test_win32_caret(&mut self, paint: impl FnOnce() -> io::Result<()>) {
+    fn test_win32_caret(&mut self, paint: impl FnOnce() -> io::Result<()>) {
         use windows_sys::Win32::UI::WindowsAndMessaging::GUI_CARETBLINKING;
         // This test never activates the hidden HWND. Explicitly exercise the
         // OS caret lifecycle separate from the production GetFocus gate.
@@ -226,6 +236,60 @@ impl Drop for NativeCaret {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_caret_lifecycle_brackets_a_real_gdi_blit_without_activating_desktop() {
+        use windows_sys::Win32::{
+            Graphics::Gdi::{
+                BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+                PatBlt, ReleaseDC, SelectObject, SRCCOPY, WHITENESS,
+            },
+            UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow},
+        };
+        let class: Vec<u16> = "STATIC".encode_utf16().chain(Some(0)).collect();
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                ptr::null(),
+                0,
+                0,
+                0,
+                150,
+                110,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        let raw = NonZeroIsize::new(hwnd as isize).unwrap();
+        let mut caret = unsafe { NativeCaret::new(raw) };
+        let target = unsafe { GetDC(hwnd) };
+        assert!(!target.is_null());
+        let source = unsafe { CreateCompatibleDC(target) };
+        assert!(!source.is_null());
+        let bitmap = unsafe { CreateCompatibleBitmap(target, 100, 100) };
+        assert!(!bitmap.is_null());
+        let stock = unsafe { SelectObject(source, bitmap) };
+        assert!(!stock.is_null());
+        assert_ne!(unsafe { PatBlt(source, 0, 0, 100, 100, WHITENESS) }, 0);
+        caret.test_win32_caret(|| {
+            assert_ne!(
+                unsafe { BitBlt(target, 0, 0, 100, 100, source, 0, 0, SRCCOPY) },
+                0
+            );
+            Ok(())
+        });
+        drop(caret);
+        unsafe {
+            SelectObject(source, stock);
+            DeleteObject(bitmap);
+            DeleteDC(source);
+            ReleaseDC(hwnd, target);
+            DestroyWindow(hwnd);
+        }
+    }
 
     #[test]
     fn physical_caret_respects_zoom_parent_clip_and_system_width() {

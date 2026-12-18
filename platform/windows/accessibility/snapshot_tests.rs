@@ -1,5 +1,6 @@
 use super::super::{PresentedView, Request};
 use super::*;
+use super::super::DOCUMENT;
 use crate::{
     skia::{surfaces, Color, Font, Image},
     ImageLoader, Renderer, Theme,

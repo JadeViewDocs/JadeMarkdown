@@ -211,3 +211,169 @@ fn source_and_visual_delete_entire_emoji_sequences_then_restore_them() {
     assert_eq!(visual.position_at(internal), None);
     assert_eq!(visual.nearest_position(internal).unwrap().utf16, 3);
 }
+
+#[test]
+fn source_emphasis_is_atomic_across_lines_and_keeps_bom_crlf_whitespace_and_selection_direction() {
+    let base = "\u{feff}  甲😀  \r\n\r\n\t乙👩🏽‍💻\rlast\n";
+    for (command, marker) in [
+        (MarkdownCommand::Bold, "**"),
+        (MarkdownCommand::Italic, "*"),
+    ] {
+        let mut e = Editor::new(base.into());
+        let one = e.source().find('甲').unwrap();
+        let two = e.source().find("\rlast").unwrap();
+        let selection = Selection {
+            anchor: two,
+            focus: one,
+        };
+        e.set_selection(selection).unwrap();
+        assert!(e.can_format(FormatSurface::Source, command));
+        assert!(e.format(FormatSurface::Source, command).unwrap());
+        assert_eq!(
+            e.source(),
+            format!("\u{feff}  {marker}甲😀{marker}  \r\n\r\n\t{marker}乙👩🏽‍💻{marker}\rlast\n")
+        );
+        let formatted = e.source().to_owned();
+        assert!(e.selection().anchor > e.selection().focus);
+        assert!(e.format(FormatSurface::Source, command).unwrap());
+        assert_eq!(e.source(), base);
+        assert!(e.undo());
+        assert_eq!(e.source(), formatted);
+        assert!(e.undo());
+        assert_eq!(e.source(), base);
+        assert_eq!(e.selection(), selection);
+    }
+}
+
+#[test]
+fn source_block_commands_preserve_mixed_line_endings_blank_rows_and_last_unselected_line() {
+    let raw = "\u{feff}  甲😀  \r\n\r\n乙\n尾巴";
+    for (command, expected) in [
+        (
+            MarkdownCommand::Heading(2),
+            "\u{feff}  ## 甲😀  \r\n\r\n## 乙\n尾巴",
+        ),
+        (
+            MarkdownCommand::UnorderedList,
+            "\u{feff}  - 甲😀  \r\n\r\n- 乙\n尾巴",
+        ),
+        (
+            MarkdownCommand::OrderedList,
+            "\u{feff}  1. 甲😀  \r\n\r\n2. 乙\n尾巴",
+        ),
+        (
+            MarkdownCommand::Quote,
+            "\u{feff}  > 甲😀  \r\n\r\n> 乙\n尾巴",
+        ),
+    ] {
+        let mut e = Editor::new(raw.into());
+        let selection = Selection {
+            anchor: raw.find("尾巴").unwrap(),
+            focus: e.editable_start(),
+        };
+        e.set_selection(selection).unwrap();
+        assert!(e.can_format(FormatSurface::Source, command), "{command:?}");
+        assert!(e.format(FormatSurface::Source, command).unwrap());
+        assert_eq!(e.source(), expected, "{command:?}");
+        assert!(e.selection().anchor > e.selection().focus);
+        assert!(e.format(FormatSurface::Source, command).unwrap());
+        assert_eq!(e.source(), raw, "toggle {command:?}");
+        assert!(e.undo());
+        assert_eq!(e.source(), expected);
+        assert!(e.undo());
+        assert_eq!(e.source(), raw);
+        assert_eq!(e.selection(), selection);
+    }
+    let mut e = Editor::new("#    原文".into());
+    assert!(e
+        .format(FormatSurface::Source, MarkdownCommand::Heading(2))
+        .unwrap());
+    assert_eq!(e.source(), "##    原文");
+    assert!(e
+        .format(FormatSurface::Source, MarkdownCommand::Quote)
+        .unwrap());
+    assert_eq!(e.source(), "> ##    原文");
+    let mut blank = Editor::new("一行\r\n".into());
+    blank
+        .set_selection(Selection::caret(blank.source().len()))
+        .unwrap();
+    assert!(blank
+        .format(FormatSurface::Source, MarkdownCommand::Heading(2))
+        .unwrap());
+    assert_eq!(blank.source(), "一行\r\n## ");
+}
+
+#[test]
+fn code_and_link_are_literals_with_a_safe_editable_destination() {
+    let raw = "\u{feff}a \x60引号\x60 😀\r\n";
+    let range = "\u{feff}".len()..raw.find('\r').unwrap();
+    let picked = Selection {
+        anchor: range.end,
+        focus: range.start,
+    };
+    let mut e = Editor::new(raw.into());
+    e.set_selection(picked).unwrap();
+    assert!(e
+        .format(FormatSurface::Source, MarkdownCommand::InlineCode)
+        .unwrap());
+    assert_eq!(e.source(), "\u{feff}\x60\x60a \x60引号\x60 😀\x60\x60\r\n");
+    assert!(e.undo());
+    assert_eq!(e.selection(), picked);
+    assert!(e
+        .format(FormatSurface::Source, MarkdownCommand::Link)
+        .unwrap());
+    assert_eq!(e.source(), "\u{feff}[a \x60引号\x60 😀](https://)\r\n");
+    assert_eq!(&e.source()[e.selection().range()], "https://");
+    e.insert_source("https://example.invalid/page").unwrap();
+    assert_eq!(
+        e.source(),
+        "\u{feff}[a \x60引号\x60 😀](https://example.invalid/page)\r\n"
+    );
+    assert!(e.undo());
+    assert!(e.undo());
+    assert_eq!(e.source(), raw);
+}
+
+#[test]
+fn visual_planner_formats_safe_headings_and_rejects_ambiguous_ranges() {
+    let mut e = Editor::new("甲😀 **乙**\n\n| a | b |\n|---|---|\n| c | d |\n".into());
+    let p = VisualDocument::new(&e, Default::default());
+    assert!(e.can_format(FormatSurface::Visual(&p), MarkdownCommand::Heading(2)));
+    assert!(e
+        .format(FormatSurface::Visual(&p), MarkdownCommand::Heading(2))
+        .unwrap());
+    assert!(e.source().starts_with("## 甲😀 **乙**"));
+    assert_eq!(
+        e.format(FormatSurface::Visual(&p), MarkdownCommand::Heading(2)),
+        Err(EditError::Stale)
+    );
+    let p = VisualDocument::new(&e, Default::default());
+    let table = e.source().find("| a").unwrap();
+    e.set_selection(Selection::caret(table + 2)).unwrap();
+    assert!(!e.can_format(FormatSurface::Visual(&p), MarkdownCommand::Heading(2)));
+    let phrase = e.source().find("甲😀").unwrap();
+    e.set_selection(Selection {
+        anchor: phrase,
+        focus: phrase + "甲😀".len(),
+    })
+    .unwrap();
+    assert!(!e.can_format(FormatSurface::Visual(&p), MarkdownCommand::Link));
+    assert!(e.can_format(FormatSurface::Visual(&p), MarkdownCommand::Bold));
+    let mut complex = Editor::new("## 标题 ###\n".into());
+    let p = VisualDocument::new(&complex, Default::default());
+    complex
+        .set_selection(Selection::caret("## ".len()))
+        .unwrap();
+    assert!(!complex.can_format(FormatSurface::Visual(&p), MarkdownCommand::Heading(2)));
+    let mut grapheme = Editor::new("a👩🏽‍💻b".into());
+    grapheme
+        .set_selection(Selection {
+            anchor: 1,
+            focus: "a👩".len(),
+        })
+        .unwrap();
+    assert_eq!(
+        grapheme.format(FormatSurface::Source, MarkdownCommand::Bold),
+        Err(EditError::InvalidBoundary)
+    );
+}

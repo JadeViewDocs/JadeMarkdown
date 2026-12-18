@@ -1,18 +1,18 @@
-//! Reuse the renderer's demand-driven Windows UIA projection for the focused pane.
+//! Bind committed editor views and the host's command bar to Windows UIA.
 use super::{
     positions,
     view::{self, Button, ToolbarState},
     App, Target, Viewport, Wake,
 };
-use accesskit::{Action, ActionData, HasPopup, Node, NodeId, Rect, Role, TreeId, TreeUpdate};
+use accesskit::{Action, HasPopup, Node, NodeId, Rect, Role, TreeId, TreeUpdate};
 use jade_markdown::{
     accessibility::windows::{
-        Effect, Mailbox, PresentedView, Projection, Provider, Request, State,
+        editor::{EditorAccessibility, EditorEffect, Pane, PaneView},
+        Effect, PresentedView, Projection, Provider, Request,
     },
     editor::{Selection, VisualPosition},
-    ReaderDocument, TextPosition,
 };
-use std::{num::NonZeroIsize, sync::Arc};
+use std::num::NonZeroIsize;
 use winit::event_loop::EventLoopProxy;
 
 const COMMANDS: NodeId = NodeId(u64::MAX - 32);
@@ -21,7 +21,22 @@ fn command_id(button: Button) -> NodeId {
     NodeId(COMMANDS.0 + button as u64)
 }
 
-fn attach_commands(update: &mut TreeUpdate, toolbar: ToolbarState, scale: f32) {
+fn popup_button(button: Button) -> bool {
+    if button == Button::View {
+        return true;
+    }
+    #[cfg(feature = "editor-toolbar")]
+    return button == Button::Formats;
+    #[cfg(not(feature = "editor-toolbar"))]
+    false
+}
+
+fn attach_commands(
+    update: &mut TreeUpdate,
+    toolbar: ToolbarState,
+    scale: f32,
+    popup: Option<Button>,
+) {
     let Some(root_id) = update.tree.as_ref().map(|tree| tree.root) else {
         return;
     };
@@ -32,7 +47,7 @@ fn attach_commands(update: &mut TreeUpdate, toolbar: ToolbarState, scale: f32) {
     root_children.insert(0, COMMANDS);
     root.set_children(root_children);
     let mut bar = Node::new(Role::Toolbar);
-    bar.set_label("工具栏");
+    bar.set_label("编辑器工具栏");
     let mut children = Vec::new();
     let px = |n: f32| f64::from(n * scale);
     for (button, bounds) in view::buttons(toolbar.blocked) {
@@ -40,12 +55,20 @@ fn attach_commands(update: &mut TreeUpdate, toolbar: ToolbarState, scale: f32) {
         let mut node = Node::new(Role::Button);
         if button == Button::View {
             node.set_label(format!("视图，当前{}", toolbar.mode.label()));
-            node.set_has_popup(HasPopup::Menu);
         } else {
             node.set_label(button.label());
         }
+        if popup_button(button) {
+            node.set_has_popup(HasPopup::Menu);
+            node.set_expanded(popup == Some(button));
+        }
         if toolbar.enabled(button) {
-            node.add_action(Action::Click);
+            node.add_action(Action::Focus);
+            if popup_button(button) {
+                node.add_action(Action::Expand);
+            } else {
+                node.add_action(Action::Click);
+            }
         } else {
             node.set_disabled();
         }
@@ -67,10 +90,8 @@ fn attach_commands(update: &mut TreeUpdate, toolbar: ToolbarState, scale: f32) {
 
 pub(super) struct Bridge {
     provider: Provider,
-    state: State,
-    mailbox: Arc<Mailbox>,
-    edit_node: Option<NodeId>,
-    generation: u64,
+    state: EditorAccessibility,
+    chrome: Option<(ToolbarState, f32, Option<Button>)>,
 }
 
 impl Bridge {
@@ -80,264 +101,295 @@ impl Bridge {
                 let _ = proxy.send_event(Wake::Accessibility(request));
             })
         };
-        let mailbox = Arc::new(Mailbox::default());
         Self {
             provider,
-            state: State::new(mailbox.clone()),
-            mailbox,
-            edit_node: None,
-            generation: 0,
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn source_input_id(&self) -> Option<NodeId> {
-        self.edit_node
-    }
-
-    fn present(
-        &mut self,
-        view: PresentedView<'_>,
-        document: &Arc<ReaderDocument>,
-        selection: Option<(TextPosition, TextPosition)>,
-        generation: u64,
-        name: &str,
-        editable_value: Option<&str>,
-        toolbar: ToolbarState,
-    ) {
-        if !self.state.needed() {
-            return;
-        }
-        self.generation = generation;
-        self.state
-            .bind_document_source(generation, document.clone(), view.theme);
-        let scale = view.projection.factor;
-        if let Some(mut update) = self
-            .state
-            .present(view, generation, generation, name, selection)
-        {
-            self.edit_node = None;
-            if let Some(value) = editable_value {
-                if let Some((id, node)) = update
-                    .nodes
-                    .iter_mut()
-                    .find(|(_, n)| n.role() == Role::Document)
-                {
-                    self.edit_node = Some(*id);
-                    node.set_role(Role::MultilineTextInput);
-                    node.clear_read_only();
-                    node.set_value(value);
-                    node.add_action(Action::SetValue);
-                }
-            }
-            attach_commands(&mut update, toolbar, scale);
-            if self.state.send(update) {
-                if let Some(frame) = self.mailbox.take_frame() {
-                    self.provider.submit_frame(frame);
-                }
-            }
+            state: EditorAccessibility::default(),
+            chrome: None,
         }
     }
 }
 
 impl App {
+    fn active_uia_pane(&self) -> Pane {
+        match self.active {
+            Target::Source => Pane::Source,
+            Target::Rich if self.mode.rich_read_only() => Pane::Preview,
+            Target::Rich => Pane::Visual,
+        }
+    }
+
+    pub(super) fn focus_accessible_document(&mut self) {
+        let pane = self.active_uia_pane();
+        if let Some(bridge) = &mut self.accessibility {
+            bridge.state.focus_document(pane);
+        }
+    }
+
     pub(super) fn present_accessibility(&mut self, viewport: Viewport) {
-        let raw = self.editing_source();
-        let toolbar = self.toolbar_state();
-        let Some(bridge) = self.accessibility.as_mut().filter(|b| b.state.needed()) else {
+        // No toolbar planning, text copying or tree generation on the reader-off path.
+        if self
+            .accessibility
+            .as_ref()
+            .is_none_or(|b| !b.state.needed())
+        {
             return;
+        }
+        let active = self.active_uia_pane();
+        let toolbar = ToolbarState {
+            hovered: None,
+            pressed: None,
+            ..self.toolbar_state()
         };
-        let relevant = if raw {
-            self.source_page.as_ref().and_then(|p| {
-                Some((
-                    p.layout()?,
-                    p.projection.reader(),
-                    &p.theme,
-                    p.generation,
-                    viewport.source?,
-                    self.source_scroll,
-                    positions(self.editor.selection(), |at| p.projection.position_at(at)),
-                ))
-            })
-        } else {
-            self.page.as_ref().and_then(|p| {
-                Some((
-                    p.layout()?,
-                    p.projection.reader(),
-                    &p.theme,
-                    p.generation,
-                    viewport.area,
-                    self.rich_scroll,
-                    if self.mode.rich_read_only() {
-                        self.preview_selection
-                    } else {
-                        positions(self.editor.selection(), |at| p.projection.position_at(at))
-                    },
-                ))
-            })
-        };
-        let Some((layout, document, theme, generation, area, scroll, selection)) = relevant else {
-            return;
-        };
-        let view = PresentedView {
-            layout,
-            document,
-            theme,
-            first_block: 0,
-            copy_font: None,
-            projection: Projection {
+        let focused_button = self
+            .toolbar_focus
+            .filter(|&b| toolbar.enabled(b))
+            .map(command_id);
+        let is_editable = self.editable();
+        let bridge = self.accessibility.as_mut().unwrap();
+        let project =
+            |area: jade_markdown::skia::Rect, scroll: f32, content_bottom: f32| Projection {
                 offset: [0., scroll],
                 origin: [area.left * viewport.scale, area.top * viewport.scale],
                 extent: [area.width(), area.height()],
                 factor: viewport.scale,
-                scroll_max: (layout.content_bottom() + 32. - area.height()).max(0.),
-            },
-        };
-        let name = if raw {
-            "Markdown 源码"
-        } else if self.mode.rich_read_only() {
-            "只读预览"
+                scroll_max: (content_bottom + 32. - area.height()).max(0.),
+            };
+        let revision = self.editor.revision();
+        let source = self.source_page.as_ref().and_then(|page| {
+            let area = viewport.source?;
+            let layout = page.layout()?;
+            let document = page.projection.reader();
+            (page.projection.revision() == revision).then(|| PaneView {
+                view: PresentedView {
+                    layout,
+                    document,
+                    theme: &page.theme,
+                    first_block: 0,
+                    copy_font: None,
+                    projection: project(area, self.source_scroll, layout.content_bottom()),
+                },
+                document,
+                label: "Markdown 源码",
+                selection: positions(self.editor.selection(), |at| {
+                    page.projection.position_at(at)
+                }),
+                generation: page.generation,
+                writable: active == Pane::Source && is_editable,
+                source_value: Some(&self.editor.source()[self.editor.editable_start()..]),
+            })
+        });
+        let rich_read_only = self.mode.rich_read_only();
+        let rich = self.page.as_ref().and_then(|page| {
+            let layout = page.layout()?;
+            let document = page.projection.reader();
+            (page.projection.revision() == revision).then(|| PaneView {
+                view: PresentedView {
+                    layout,
+                    document,
+                    theme: &page.theme,
+                    first_block: 0,
+                    copy_font: None,
+                    projection: project(viewport.area, self.rich_scroll, layout.content_bottom()),
+                },
+                document,
+                label: if rich_read_only {
+                    "只读预览"
+                } else {
+                    "可视化编辑"
+                },
+                selection: if rich_read_only {
+                    self.preview_selection
+                } else {
+                    positions(self.editor.selection(), |at| {
+                        page.projection.position_at(at)
+                    })
+                },
+                generation: page.generation,
+                writable: !rich_read_only && is_editable,
+                source_value: None,
+            })
+        });
+        let (preview, visual) = if rich_read_only {
+            (rich, None)
         } else {
-            "可视化文档"
+            (None, rich)
         };
-        bridge.present(
-            view,
-            document,
-            selection,
-            generation,
-            name,
-            raw.then(|| &self.editor.source()[self.editor.editable_start()..]),
-            toolbar,
-        );
+        let chrome = (toolbar, viewport.scale, self.open_menu);
+        let changed = bridge.chrome != Some(chrome);
+        if let Some(frame) = bridge.state.present(
+            [source, preview, visual],
+            active,
+            focused_button,
+            changed,
+            |tree| attach_commands(tree, toolbar, viewport.scale, self.open_menu),
+        ) {
+            bridge.chrome = Some(chrome);
+            bridge.provider.submit_frame(frame);
+        }
     }
 
     pub(super) fn accessibility_event(&mut self, request: Request) {
-        let editing_source = self.editing_source();
+        let Some(bridge) = &mut self.accessibility else {
+            return;
+        };
         if let Request::Action(action) = &request {
-            if action.target_tree == TreeId::ROOT
-                && action.action == Action::Click
-                && self
-                    .accessibility
-                    .as_ref()
-                    .is_some_and(|b| b.state.needed())
-            {
+            if action.target_tree == TreeId::ROOT && bridge.state.needed() {
                 if let Some((button, _)) = view::buttons(self.blocked.is_some())
                     .into_iter()
                     .find(|(button, _)| action.target_node == command_id(*button))
                 {
-                    self.button(button);
+                    match action.action {
+                        Action::Click if !popup_button(button) => self.button(button),
+                        Action::Expand if popup_button(button) => self.button(button),
+                        Action::Focus if self.toolbar_state().enabled(button) => {
+                            self.set_toolbar_focus(Some(button));
+                            self.focus_window_for_accessibility();
+                        }
+                        _ => {}
+                    }
                     return;
                 }
             }
         }
-        let Some(bridge) = self.accessibility.as_mut() else {
-            return;
-        };
-        // UIA Value applies to the actual editable source and is a single undoable change.
-        if let Request::Action(action) = &request {
-            if editing_source
-                && self.preedit.is_none()
-                && self.source_page.as_ref().is_some_and(|p| {
-                    p.generation == bridge.generation
-                        && p.projection.revision() == self.editor.revision()
-                })
-                && action.action == Action::SetValue
-                && Some(action.target_node) == bridge.edit_node
-                && action.target_tree == TreeId::ROOT
-            {
-                if let Some(ActionData::Value(value)) = &action.data {
-                    if !value.contains('\0') {
-                        let start = self.editor.editable_start();
-                        let end = self.editor.source().len();
-                        let result = self.editor.replace(
-                            self.editor.revision(),
-                            start..end,
-                            value,
-                            Selection::caret(start + value.len()),
-                        );
-                        self.result(result);
-                    }
+        let effect = bridge.state.receive(request);
+        match effect {
+            EditorEffect::SetSourceValue(value) => {
+                if self.editing_source()
+                    && self.preedit.is_none()
+                    && !value.contains('\0')
+                    && self
+                        .source_page
+                        .as_ref()
+                        .is_some_and(|p| p.projection.revision() == self.editor.revision())
+                {
+                    let start = self.editor.editable_start();
+                    let result = self.editor.replace(
+                        self.editor.revision(),
+                        start..self.editor.source().len(),
+                        &value,
+                        Selection::caret(start + value.len()),
+                    );
+                    self.result(result);
                 }
-                return;
             }
+            EditorEffect::Pane(pane, effect) => self.accessibility_pane_event(pane, effect),
         }
-        match bridge.state.receive(request, bridge.generation) {
-            Effect::None => self.redraw(), // includes the first UIA discovery
+    }
+
+    fn focus_window_for_accessibility(&self) {
+        if let Some(window) = self
+            .window
+            .as_ref()
+            .filter(|w| w.is_visible() == Some(true))
+        {
+            window.focus_window();
+        }
+    }
+
+    fn accessibility_pane_event(&mut self, pane: Pane, effect: Effect) {
+        let target = if pane == Pane::Source {
+            Target::Source
+        } else {
+            Target::Rich
+        };
+        let scroll = if target == Target::Source {
+            self.source_scroll
+        } else {
+            self.rich_scroll
+        };
+        let area = self.viewport().and_then(|v| match target {
+            Target::Source => v.source,
+            Target::Rich => Some(v.area),
+        });
+        match effect {
+            Effect::None => self.redraw(), // also starts the first UIA snapshot
             Effect::FocusWindow => {
-                if let Some(window) = &self.window {
-                    window.focus_window();
-                }
+                self.set_toolbar_focus(None);
+                self.set_active(target);
+                self.focus_window_for_accessibility();
+                self.redraw();
             }
-            Effect::Page(by) => {
-                let height = self.viewport().map_or(300., |v| v.area.height());
-                self.scroll_by(self.active, height * by);
-            }
-            Effect::ScrollTo(y) => {
-                let now = if self.active == Target::Source {
-                    self.source_scroll
-                } else {
-                    self.rich_scroll
-                };
-                self.scroll_by(self.active, y - now);
-            }
+            Effect::Page(by) => self.scroll_by(target, area.map_or(300., |a| a.height()) * by),
+            Effect::ScrollTo(y) => self.scroll_by(target, y - scroll),
             Effect::RevealSource(anchor, top) => {
-                let layout = if self.active == Target::Source {
-                    self.source_page.as_ref().and_then(|p| p.layout())
-                } else {
-                    self.page.as_ref().and_then(|p| p.layout())
+                let layout = match target {
+                    Target::Source => self.source_page.as_ref().and_then(|p| p.layout()),
+                    Target::Rich => self.page.as_ref().and_then(|p| p.layout()),
                 };
                 if let Some(y) = layout.and_then(|l| l.measured_viewport_offset(anchor)) {
                     let inset = if top {
                         0.
                     } else {
-                        self.viewport()
-                            .map_or(0., |v| (v.area.height() - 28.).max(0.))
+                        area.map_or(0., |a| (a.height() - 28.).max(0.))
                     };
-                    let now = if self.active == Target::Source {
-                        self.source_scroll
-                    } else {
-                        self.rich_scroll
-                    };
-                    self.scroll_by(self.active, y - inset - now);
+                    self.scroll_by(target, y - inset - scroll);
                 }
             }
             Effect::SelectText(from, to) => {
-                if self.active == Target::Source {
-                    if let Some(p) = &self.source_page {
-                        let map = |owner: jade_markdown::AccessibilityId, utf16, trailing| {
+                if self.preedit.is_some() {
+                    return;
+                }
+                if pane == Pane::Source {
+                    if let Some(p) = self
+                        .source_page
+                        .as_ref()
+                        .filter(|p| p.projection.revision() == self.editor.revision())
+                    {
+                        let map = |point: jade_markdown::accessibility::windows::SourcePoint,
+                                   trailing| {
                             p.projection.source_at(
                                 VisualPosition {
-                                    block: owner.block,
-                                    utf16,
+                                    block: point.owner.block,
+                                    utf16: point.utf16,
                                 },
                                 trailing,
                             )
                         };
-                        if let Some((anchor, focus)) =
-                            map(from.owner, from.utf16, false).zip(map(to.owner, to.utf16, true))
-                        {
-                            let _ = self.editor.set_selection(Selection { anchor, focus });
+                        if let Some((anchor, focus)) = map(from, false).zip(map(to, true)) {
+                            if self
+                                .editor
+                                .set_selection(Selection { anchor, focus })
+                                .is_ok()
+                            {
+                                self.set_toolbar_focus(None);
+                                self.set_active(Target::Source);
+                                self.reveal = Some(focus);
+                            }
                         }
                     }
-                } else if let Some(p) = &self.page {
-                    let doc = p.projection.reader();
-                    if let Some((a, b)) = doc
+                } else if let Some(p) = self
+                    .page
+                    .as_ref()
+                    .filter(|p| p.projection.revision() == self.editor.revision())
+                {
+                    let reader = p.projection.reader();
+                    if let Some((a, b)) = reader
                         .accessibility_text_position(from.owner, from.utf16)
-                        .zip(doc.accessibility_text_position(to.owner, to.utf16))
+                        .zip(reader.accessibility_text_position(to.owner, to.utf16))
                     {
                         if self.mode.rich_read_only() {
                             self.preview_selection = Some((a, b));
+                            self.set_toolbar_focus(None);
+                            self.set_active(Target::Rich);
                         } else if let Some((anchor, focus)) = self
                             .text_at(Target::Rich, a, false)
                             .zip(self.text_at(Target::Rich, b, true))
                         {
-                            let _ = self.editor.set_selection(Selection { anchor, focus });
+                            if self
+                                .editor
+                                .set_selection(Selection { anchor, focus })
+                                .is_ok()
+                            {
+                                self.blocked = None;
+                                self.set_toolbar_focus(None);
+                                self.reveal = Some(focus);
+                            }
                         }
                     }
                 }
                 self.redraw();
             }
-            Effect::Execute(_, _) => {} // no imaginary host click or copy control
+            Effect::Execute(_, _) => {} // no link open or Copy event without a real host control
         }
     }
 }

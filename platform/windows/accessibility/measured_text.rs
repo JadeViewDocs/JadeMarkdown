@@ -69,6 +69,7 @@ impl Reading {
         text: WindowsText<'_>,
         geometry: Projection,
         counter: &mut u64,
+        document_id: NodeId,
         document_focused: bool,
     ) -> Measured {
         let old_ids = std::mem::take(&mut self.ids);
@@ -92,7 +93,7 @@ impl Reading {
             };
             let id = old_ids.get(&key).copied().unwrap_or_else(|| {
                 *counter += 1;
-                NodeId(*counter + super::DOCUMENT.0)
+                NodeId(*counter + document_id.0)
             });
             let visual_line = (run.start.block(), run.start.region(), run.line);
             let same_line = |next: &AccessibilityTextRun<'_>| {

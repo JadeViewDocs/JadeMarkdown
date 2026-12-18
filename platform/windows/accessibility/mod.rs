@@ -1,5 +1,7 @@
 //! Native Windows UI Automation, independent of the drawing backend and windowing crate.
 //! Install a [Provider] on the HWND and pass only successfully presented views to [State].
+#[cfg(feature = "editor")]
+pub mod editor;
 mod frame;
 mod measured_text;
 mod provider;
@@ -78,6 +80,7 @@ pub struct State {
     active: bool,
     revision: u64,
     counter: u64,
+    node_base: u64,
     visible: HashMap<AccessibilityId, Slot>,
     focus: Option<NodeId>,
     pending_picture: Option<(u64, usize)>,
@@ -94,7 +97,11 @@ pub struct State {
 impl State {
     fn next_native_id(&mut self) -> NodeId {
         self.counter += 1;
-        NodeId(self.counter + DOCUMENT.0)
+        NodeId(self.counter + self.document_id().0)
+    }
+
+    fn document_id(&self) -> NodeId {
+        NodeId(self.node_base + DOCUMENT.0)
     }
 
     pub fn new(pending: Arc<Mailbox>) -> Self {
@@ -107,10 +114,14 @@ impl State {
 
     /// Return true when the HWND thread needs to be woken.
     pub fn send(&self, update: TreeUpdate) -> bool {
+        self.pending.put(self.make_frame(update))
+    }
+
+    fn make_frame(&self, tree: TreeUpdate) -> AccessibilityFrame {
         let source = self.text_source.as_ref()
             .filter(|(revision, _)| *revision == self.revision)
             .map(|(revision, source)| (*revision, source.clone(), self.reading.logical_runs()));
-        self.pending.put(AccessibilityFrame { tree: update, source })
+        AccessibilityFrame { tree, source }
     }
 
     /// Supply the immutable source owned by this committed frame. No text is
@@ -247,19 +258,20 @@ impl State {
         if request.action == Action::ScrollIntoView {
             return self.scroll_text_into_view(request.target_node, request.data);
         }
-        if matches!(request.target_node, ROOT | DOCUMENT) {
+        let document_id = self.document_id();
+        if request.target_node == ROOT || request.target_node == document_id {
             return match request.action {
                 Action::Focus => {
                     self.pending_picture = None;
                     self.focus = None;
-                    if request.target_node == DOCUMENT {
+                    if request.target_node == document_id {
                         self.chrome_focused = false;
                         self.reading.enter(None);
                     }
                     self.stamp = None;
                     Effect::FocusWindow
                 }
-                Action::SetTextSelection if request.target_node == DOCUMENT => match request.data {
+                Action::SetTextSelection if request.target_node == document_id => match request.data {
                     Some(ActionData::SetTextSelection(selection)) => self.reading.map_selection(selection)
                         .map_or(Effect::None, |(from, to)| Effect::SelectText(from, to)),
                     _ => Effect::None,

@@ -17,7 +17,7 @@ pub enum Format {
 }
 
 impl Format {
-    fn delimiter(self) -> &'static str {
+    pub(super) fn delimiter(self) -> &'static str {
         match self {
             Self::Bold => "**",
             Self::Italic => "*",
@@ -337,6 +337,14 @@ impl VisualDocument {
     }
 
     pub fn toggle(&self, editor: &mut Editor, kind: Format) -> Result<bool, EditError> {
+        self.plan_toggle(editor, kind)?.apply(editor)
+    }
+
+    pub(super) fn plan_toggle(
+        &self,
+        editor: &Editor,
+        kind: Format,
+    ) -> Result<super::commands::CommandPatch, EditError> {
         self.check(editor)?;
         let range = editor.selection().range();
         let (block, map) = self.safe_span(&range).ok_or(EditError::Unsupported)?;
@@ -396,7 +404,37 @@ impl VisualDocument {
                 focus: selection.end,
             }
         };
-        editor.replace(self.revision, affected, &insert, next)
+        Ok(super::commands::CommandPatch {
+            range: affected,
+            replacement: insert,
+            selection: next,
+        })
+    }
+
+    pub(super) fn plan_heading(
+        &self,
+        editor: &Editor,
+        level: u8,
+    ) -> Result<super::commands::CommandPatch, EditError> {
+        self.check(editor)?;
+        let (block, map) = self
+            .safe_span(&editor.selection().range())
+            .ok_or(EditError::Unsupported)?;
+        let source = editor.source();
+        let unstyled_block = source[block.origin.clone()].trim_end_matches(['\r', '\n']);
+        if unstyled_block.contains(['\r', '\n']) {
+            return Err(EditError::Unsupported);
+        }
+        let patch = super::commands::source_block(editor, super::MarkdownCommand::Heading(level))?;
+        if patch.range.start < block.origin.start || patch.range.end > block.origin.end {
+            return Err(EditError::Unsupported);
+        }
+        let mut trial = source[block.origin.clone()].to_owned();
+        let range = patch.range.start - block.origin.start..patch.range.end - block.origin.start;
+        trial.replace_range(range, &patch.replacement);
+        // In particular, do not show raw ATX closing markers after removing a heading.
+        Map::new(&trial, 0..trial.len(), Arc::clone(&map.text)).ok_or(EditError::Unsupported)?;
+        Ok(patch)
     }
 
     fn check(&self, editor: &Editor) -> Result<(), EditError> {

@@ -278,7 +278,7 @@ impl App {
         };
         let caret = self.native_caret.as_mut().unwrap();
         let placement = geometry
-            .filter(|_| selection.range().is_empty())
+            .filter(|_| self.toolbar_focus.is_none() && selection.range().is_empty())
             .and_then(|(area, line)| caret.placement(line, area, v.scale));
         let surface = self.surface.as_mut().unwrap();
         caret.present(placement, || {

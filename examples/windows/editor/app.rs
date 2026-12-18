@@ -6,6 +6,7 @@ use super::{
 use jade_markdown::{
     accessibility::windows::Request,
     editor::{Editor, Selection, SourceDocument, VisualDocument},
+    platform::windows::caret::NativeCaret,
     skia::{Font, FontMgr, FontStyle},
     Renderer, TextPosition,
 };
@@ -29,8 +30,6 @@ mod accessibility;
 mod frame;
 #[path = "input.rs"]
 mod input;
-#[path = "native_caret.rs"]
-mod native_caret;
 #[path = "view_menu.rs"]
 mod view_menu;
 use frame::positions;
@@ -72,6 +71,8 @@ impl Mode {
 
 pub enum Wake {
     Accessibility(Request),
+    #[cfg(test)]
+    Probe(native_uia_test::Probe),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -96,7 +97,7 @@ struct Presented {
 struct App {
     // Drop the UIA subclass and window resources before destroying the HWND.
     accessibility: Option<accessibility::Bridge>,
-    native_caret: Option<native_caret::NativeCaret>,
+    native_caret: Option<NativeCaret>,
     surface: Option<Surface>,
     window: Option<Arc<Window>>,
     proxy: EventLoopProxy<Wake>,
@@ -120,6 +121,10 @@ struct App {
     drag: Option<Drag>,
     pressed_button: Option<view::Button>,
     toolbar_hover: Option<view::Button>,
+    toolbar_focus: Option<view::Button>,
+    open_menu: Option<view::Button>,
+    #[cfg(feature = "editor-toolbar")]
+    format_buttons: std::cell::Cell<Option<(input::FormatStamp, input::FormatButtons)>>,
     drag_after_scroll: bool,
     split_ratio: f32,
     divider_drag: Option<f32>,
@@ -198,6 +203,10 @@ impl App {
             drag: None,
             pressed_button: None,
             toolbar_hover: None,
+            toolbar_focus: None,
+            open_menu: None,
+            #[cfg(feature = "editor-toolbar")]
+            format_buttons: std::cell::Cell::new(None),
             drag_after_scroll: false,
             split_ratio: 0.49,
             divider_drag: None,
@@ -224,7 +233,8 @@ impl App {
             return Err("A Win32 window is required".into());
         };
         self.hwnd = handle.hwnd.get();
-        self.native_caret = Some(native_caret::NativeCaret::new(self.hwnd as _));
+        // The app owns this HWND and drops the adapter before the window.
+        self.native_caret = Some(unsafe { NativeCaret::new(handle.hwnd) });
         self.accessibility = Some(accessibility::Bridge::new(handle.hwnd, self.proxy.clone()));
         self.surface = Some(Surface::new(window.clone(), self.hwnd)?);
         self.window = Some(window.clone());
@@ -315,6 +325,7 @@ impl App {
             return;
         }
         self.clear_caret();
+        self.toolbar_focus = None;
         let previous = self.mode;
         let jump = self.blocked.take();
         self.mode = mode;
@@ -410,6 +421,8 @@ impl App {
             Ok(editor) if !editor.source().contains('\0') => {
                 self.file = Some(path);
                 self.editor = editor;
+                #[cfg(feature = "editor-toolbar")]
+                self.format_buttons.set(None);
                 self.mode_anchor = None;
                 self.page = None;
                 self.source_page = None;
@@ -465,6 +478,8 @@ impl ApplicationHandler<Wake> for App {
     fn user_event(&mut self, _: &ActiveEventLoop, event: Wake) {
         match event {
             Wake::Accessibility(request) => self.accessibility_event(request),
+            #[cfg(test)]
+            Wake::Probe(_) => unreachable!("probe events are owned by the native test harness"),
         }
     }
 
@@ -526,3 +541,6 @@ impl ApplicationHandler<Wake> for App {
 #[cfg(test)]
 #[path = "native_entry_test.rs"]
 mod native_entry_test;
+#[cfg(test)]
+#[path = "native_uia_test.rs"]
+mod native_uia_test;
