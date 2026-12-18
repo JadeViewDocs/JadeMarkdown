@@ -16,6 +16,7 @@ pub enum ClipboardSurface<'a> {
 pub struct PreparedCut {
     editor: Arc<()>,
     revision: u64,
+    edit_lock_generation: u64,
     selection: Selection,
     range: Range<usize>,
     before: String,
@@ -155,6 +156,20 @@ impl Editor {
     /// Prepare both payload and deletion before the host touches its clipboard.
     /// Complex visual selections may be copied but not cut; use Source to edit them.
     /// Oversized cuts are rejected rather than create an undo entry that cannot be retained.
+    ///
+    /// ```
+    /// use jade_markdown::editor::{ClipboardSurface, Editor};
+    /// let mut editor = Editor::new("Selected text".into());
+    /// editor.select_all()?;
+    /// if let Some(cut) = editor.prepare_cut(ClipboardSurface::Source)? {
+    ///     // This sink stands in for a successful platform clipboard write.
+    ///     let copied = cut.text().to_owned();
+    ///     editor.commit_cut(cut)?;
+    ///     assert_eq!(copied, "Selected text");
+    ///     assert_eq!(editor.source(), "");
+    /// }
+    /// # Ok::<(), jade_markdown::editor::EditError>(())
+    /// ```
     pub fn prepare_cut(
         &self,
         surface: ClipboardSurface<'_>,
@@ -189,6 +204,7 @@ impl Editor {
         Ok(Some(PreparedCut {
             editor: self.id.clone(),
             revision: self.revision(),
+            edit_lock_generation: self.edit_lock_generation,
             selection,
             range,
             before: before.to_owned(),
@@ -197,7 +213,7 @@ impl Editor {
     }
 
     /// Commit a prepared deletion only after the host reports a successful
-    /// clipboard write. A stale selection, document, or revision is not deleted;
+    /// clipboard write. A stale selection, document, revision, or edit lock is not deleted;
     /// an already-written clipboard payload cannot be rolled back by the editor.
     /// Hosts must discard pending cuts when switching views or documents.
     pub fn commit_cut(&mut self, cut: PreparedCut) -> Result<bool, EditError> {
@@ -206,6 +222,7 @@ impl Editor {
         }
         if !Arc::ptr_eq(&self.id, &cut.editor)
             || self.revision() != cut.revision
+            || self.edit_lock_generation != cut.edit_lock_generation
             || self.selection() != cut.selection
             || self.source().get(cut.range.clone()) != Some(cut.before.as_str())
         {
@@ -321,6 +338,12 @@ mod tests {
         assert!(!editor.is_dirty());
 
         editor.set_read_only(false);
+        let before_lock = editor.prepare_cut(surface).unwrap().unwrap();
+        editor.set_read_only(true);
+        editor.set_read_only(false);
+        assert_eq!(editor.commit_cut(before_lock), Err(EditError::Stale));
+        assert!(!editor.is_dirty());
+
         let changed = editor.prepare_cut(surface).unwrap().unwrap();
         // A source revision can change while the original selection stays identical.
         assert!(editor

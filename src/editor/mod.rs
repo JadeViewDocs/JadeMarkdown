@@ -102,6 +102,7 @@ pub struct Editor {
     saved_version: u64,
     selection: Selection,
     read_only: bool,
+    edit_lock_generation: u64,
     visual_typing: VisualTyping,
     undo: Vec<History>,
     redo: Vec<History>,
@@ -120,6 +121,7 @@ impl Editor {
             saved_version: 0,
             selection: Selection::caret(start),
             read_only: false,
+            edit_lock_generation: 0,
             visual_typing: VisualTyping::default(),
             undo: Vec::new(),
             redo: Vec::new(),
@@ -155,6 +157,9 @@ impl Editor {
     /// Preserve the document, revision, selection and history. Report the
     /// mode/lock change through the host's view observer, not a document edit.
     pub fn set_read_only(&mut self, read_only: bool) {
+        if self.read_only != read_only {
+            self.edit_lock_generation = self.edit_lock_generation.wrapping_add(1);
+        }
         self.read_only = read_only;
         if read_only {
             self.clear_visual_typing();
