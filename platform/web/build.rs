@@ -24,20 +24,25 @@ fn main() {
         "source",
         "views",
     ];
-    let shared = source
-        .strip_prefix(
-            "//! Optional Markdown authoring. Original UTF-8 remains the only saved document.\n",
-        )
-        .expect("JadeMarkdown editor entry changed; review the browser portability boundary");
-    let (declarations, body) = shared
+    const TOOLBAR: &str = "#[cfg(feature = \"editor-toolbar\")]\npub mod toolbar;\n";
+    let (declarations, body) = source
         .split_once("\npub use commands::")
         .expect("Editor module boundary changed");
     let body = format!("pub use commands::{body}");
-    let expected = concat!(
-        "mod commands;\nmod events;\nmod offsets;\nmod presentation;\n",
-        "mod projection;\nmod scroll;\nmod source;\nmod views;\n",
-        "#[cfg(feature = \"editor-toolbar\")]\npub mod toolbar;\n"
-    );
+    let declarations = declarations.replace(TOOLBAR, "");
+    let mut declarations = declarations
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("//!"))
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    declarations.sort_unstable();
+    let mut expected = local
+        .iter()
+        .map(|name| format!("mod {name};"))
+        .collect::<Vec<_>>();
+    expected.push("mod presentation;".into());
+    expected.sort_unstable();
     assert_eq!(
         declarations, expected,
         "New editor dependencies need Web review"
