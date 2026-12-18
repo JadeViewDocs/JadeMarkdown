@@ -17,43 +17,12 @@ rustup target add aarch64-unknown-linux-ohos
 cargo fetch --locked --manifest-path platform/harmony/native/Cargo.toml --target aarch64-unknown-linux-ohos
 ```
 
-## 2. 准备项目里的 Skia
+## 2. 使用项目里的 Skia
 
-使用项目里的精简版 Skia。
+在当前 PowerShell 会话运行[项目准备脚本](../tools/prepare-harmony-skia.ps1)，使用 JadeMarkdown 的精简版 Skia 构建配置。
 
 ```powershell
-$cache = 'D:\jm-ohos'
-$env:SKIA_SOURCE_DIR = Join-Path $cache 'skia'
-$rev = 'be6e1e7c0e0aa59be3cc8fd280ea479ce2c3f000'
-if (Test-Path $env:SKIA_SOURCE_DIR) { throw '请使用新的 Skia 目录，或直接预检现有缓存。' }
-New-Item -ItemType Directory -Path $env:SKIA_SOURCE_DIR -Force | Out-Null
-git -C $env:SKIA_SOURCE_DIR init -q
-git -C $env:SKIA_SOURCE_DIR -c core.longpaths=true fetch --depth 1 https://github.com/rust-skia/skia.git $rev
-git -C $env:SKIA_SOURCE_DIR -c core.longpaths=true checkout --detach FETCH_HEAD
-if ((git -C $env:SKIA_SOURCE_DIR rev-parse HEAD) -ne $rev) { throw 'Skia revision mismatch' }
-
-$deps = Get-Content (Join-Path $env:SKIA_SOURCE_DIR 'DEPS') -Raw
-$cpu = 'harfbuzz','icu','freetype','libjpeg-turbo','libpng','zlib','wuffs','brotli','expat'
-foreach ($name in $cpu) {
-    $pattern = '"third_party/externals/' + [regex]::Escape($name) + '"\s*:\s*"(https://[^"@]+)@([0-9a-f]{40})"'
-    $match = [regex]::Match($deps, $pattern)
-    if (!$match.Success) { throw "Missing DEPS entry: $name" }
-    $uri = $match.Groups[1].Value.TrimEnd('/') + '/+archive/' + $match.Groups[2].Value + '.tar.gz'
-    $tar = Join-Path $cache "$name.tar.gz"
-    $dst = Join-Path $env:SKIA_SOURCE_DIR "third_party/externals/$name"
-    New-Item -ItemType Directory -Path $dst -Force | Out-Null
-    curl.exe --fail --location --proto '=https' --output $tar $uri
-    tar.exe -xzf $tar -C $dst
-}
-
-$gnZip = Join-Path $cache 'gn.zip'
-$gnDir = Join-Path $cache 'gn'
-curl.exe --fail --location --proto '=https' --output $gnZip 'https://chrome-infra-packages.appspot.com/dl/gn/gn/windows-amd64/+/git_revision:b2afae122eeb6ce09c52d63f67dc53fc517dbdc8'
-if ((Get-FileHash $gnZip -Algorithm SHA256).Hash -ne '7249f55d6f22b55affa68aaf19d2f597c39946299216e12d78eac6cc1469f8a1') {
-    throw 'GN SHA-256 mismatch'
-}
-Expand-Archive -LiteralPath $gnZip -DestinationPath $gnDir
-$env:SKIA_GN_COMMAND = Join-Path $gnDir 'gn.exe'
+./tools/prepare-harmony-skia.ps1 -CacheDirectory 'D:\jm-ohos'
 ```
 
 ## 3. 预检并编译
