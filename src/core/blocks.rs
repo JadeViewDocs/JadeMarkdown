@@ -5,6 +5,7 @@ use crate::Document;
 use pulldown_cmark::{Alignment, Event, Options, Parser, Tag, TagEnd};
 use std::{
     borrow::Cow,
+    ops::Range,
     path::{Path, PathBuf},
 };
 
@@ -120,10 +121,14 @@ pub(crate) fn parse(markdown: &str, options: ParseOptions) -> Vec<ReaderBlock> {
     let mut out = Vec::new();
     let mut cells = CellSources::default();
     let mut nesting = 0usize;
+    let mut heading = None::<Range<usize>>;
+    // Rich images may split a heading into fragments. The outline still
+    // describes rendered blocks, but a fragment is not a source heading range.
+    let mut source_trust_start = 0;
     while let Some((event, range)) = events.next() {
         match event {
             Event::Start(Tag::Table(align)) => {
-                append_basic(&mut out, &markdown[cursor..range.start], options);
+                append_basic(&mut out, markdown, cursor..range.start, source_trust_start..range.start, options);
                 out.push(ReaderBlock::Table(table::parse(
                     align,
                     markdown,
@@ -133,7 +138,9 @@ pub(crate) fn parse(markdown: &str, options: ParseOptions) -> Vec<ReaderBlock> {
                 cursor = range.end;
             }
             Event::Start(Tag::Image { dest_url, .. }) => {
-                append_basic(&mut out, &markdown[cursor..range.start], options);
+                let trusted_end = heading.as_ref().map_or(range.start, |r| r.start);
+                append_basic(&mut out, markdown, cursor..range.start, source_trust_start..trusted_end, options);
+                source_trust_start = heading.as_ref().map_or(range.end, |r| r.end);
                 let mut alt = String::new();
                 for (event, _) in events.by_ref() {
                     match event {
@@ -155,7 +162,7 @@ pub(crate) fn parse(markdown: &str, options: ParseOptions) -> Vec<ReaderBlock> {
             }
             Event::Start(Tag::HtmlBlock) if options.html && nesting == 0 => {
                 if let Some(table) = standalone_table(&markdown[range.clone()]) {
-                    append_basic(&mut out, &markdown[cursor..range.start], options);
+                    append_basic(&mut out, markdown, cursor..range.start, source_trust_start..range.start, options);
                     out.push(ReaderBlock::Table(table));
                     cursor = range.end;
                     for (event, _) in events.by_ref() {
@@ -167,21 +174,44 @@ pub(crate) fn parse(markdown: &str, options: ParseOptions) -> Vec<ReaderBlock> {
                     nesting += 1;
                 }
             }
+            Event::Start(Tag::Heading { .. }) => {
+                heading = Some(range);
+                nesting += 1;
+            }
+            Event::End(TagEnd::Heading(_)) => {
+                heading = None;
+                nesting = nesting.saturating_sub(1);
+            }
             Event::Start(_) => nesting += 1,
             Event::End(_) => nesting = nesting.saturating_sub(1),
             _ => {}
         }
     }
-    append_basic(&mut out, &markdown[cursor..], options);
+    append_basic(&mut out, markdown, cursor..markdown.len(), source_trust_start..markdown.len(), options);
     out
 }
 
-fn append_basic(out: &mut Vec<ReaderBlock>, markdown: &str, options: ParseOptions) {
+fn append_basic(
+    out: &mut Vec<ReaderBlock>,
+    markdown: &str,
+    origin: Range<usize>,
+    trusted: Range<usize>,
+    options: ParseOptions,
+) {
     out.extend(
-        Document::parse_with_options(markdown, options)
+        Document::parse_with_options(&markdown[origin.clone()], options)
             .blocks
             .into_iter()
-            .map(|block| ReaderBlock::Basic(block.into())),
+            .map(|mut block| {
+                if let crate::core::Kind::Heading(heading) = &mut block.kind {
+                    heading.source_range = heading.source_range.take().and_then(|local| {
+                        let global = origin.start + local.start..origin.start + local.end;
+                        (global.start >= trusted.start && global.end <= trusted.end)
+                            .then_some(global)
+                    });
+                }
+                ReaderBlock::Basic(block.into())
+            }),
     );
 }
 

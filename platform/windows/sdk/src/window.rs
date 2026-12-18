@@ -134,6 +134,13 @@ impl Window {
         self.dispatch_depth.get() != 0
     }
 
+    /// Keep the handle alive across a foreign callback, without preventing
+    /// ordinary reentrant calls or holding a borrow of view state.
+    pub(crate) fn guard_dispatch(&self) -> impl Drop + '_ {
+        self.dispatch_depth.set(self.dispatch_depth.get() + 1);
+        Dispatch(&self.dispatch_depth)
+    }
+
     pub(crate) fn close(&self) -> bool {
         let hwnd = self.hwnd();
         hwnd.is_null() || unsafe { DestroyWindow(hwnd) } != 0

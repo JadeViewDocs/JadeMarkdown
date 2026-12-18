@@ -1,5 +1,6 @@
 //! Versioned C boundary. Rust ownership never crosses the DLL interface.
 use crate::window::{Handler, Window};
+use jade_markdown::HeadingId;
 use std::{
     ffi::{c_char, c_void, OsString},
     mem,
@@ -17,6 +18,7 @@ type Status = i32;
 const OK: Status = 0;
 const NO_SELECTION: Status = 1;
 const BUFFER_TOO_SMALL: Status = 2;
+const QUEUED: Status = 3;
 const INVALID_ARGUMENT: Status = -1;
 const WIN32_ERROR: Status = -2;
 const WRONG_THREAD: Status = -3;
@@ -24,6 +26,18 @@ const WINDOW_DESTROYED: Status = -4;
 const BUSY: Status = -5;
 const INVALID_UTF8: Status = -6;
 const INTERNAL_ERROR: Status = -7;
+const STALE_DOCUMENT: Status = -8;
+
+#[repr(C)]
+pub struct HeadingInfo {
+    block: usize,
+    level: u32,
+    has_source_range: u32,
+    source_start: usize,
+    source_end: usize,
+}
+
+type OutlineVisitor = unsafe extern "C" fn(*mut c_void, u64, *const HeadingInfo, *const c_char, usize);
 
 fn status(action: impl FnOnce() -> Result<Status, Status>) -> Status {
     match catch_unwind(AssertUnwindSafe(action)) {
@@ -64,7 +78,7 @@ unsafe fn input<'a, T>(data: *const T, length: usize) -> Result<&'a [T], Status>
 
 #[no_mangle]
 pub extern "C" fn jade_markdown_abi_version() -> u32 {
-    0x0001_0000
+    0x0001_0001
 }
 
 #[no_mangle]
@@ -141,6 +155,60 @@ pub unsafe extern "C" fn jade_markdown_set_document(
             .document(markdown, root);
         wnd.redraw();
         Ok(OK)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn jade_markdown_visit_outline(
+    view: *mut Window,
+    visitor: Option<OutlineVisitor>,
+    context: *mut c_void,
+    out_revision: *mut u64,
+) -> Status {
+    status(|| {
+        let wnd = alive(view)?;
+        if out_revision.is_null() {
+            return Err(INVALID_ARGUMENT);
+        }
+        let (revision, document) = wnd.view.try_borrow().map_err(|_| BUSY)?.outline_snapshot();
+        out_revision.write(revision);
+        if let Some(visitor) = visitor {
+            let _dispatch = wnd.guard_dispatch();
+            // Traverse a retained document, not a borrow of the live View.
+            // A reentrant document change does not change this snapshot.
+            for entry in document.outline() {
+                let (has_source_range, source_start, source_end) = entry.source_range
+                    .map_or((0, 0, 0), |range| (1, range.start, range.end));
+                let info = HeadingInfo {
+                    block: entry.id.block(),
+                    level: u32::from(entry.level),
+                    has_source_range,
+                    source_start,
+                    source_end,
+                };
+                visitor(context, revision, &info, entry.text.as_ptr().cast(), entry.text.len());
+            }
+        }
+        Ok(OK)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn jade_markdown_scroll_to_heading(
+    view: *mut Window,
+    revision: u64,
+    block: usize,
+) -> Status {
+    status(|| {
+        let wnd = alive(view)?;
+        let mut current = wnd.view.try_borrow_mut().map_err(|_| BUSY)?;
+        if !current.accepts_outline_revision(revision) {
+            return Err(STALE_DOCUMENT);
+        }
+        let applied = current.reveal_heading(HeadingId::from_block(block)).ok_or(INVALID_ARGUMENT)?;
+        drop(current);
+        wnd.redraw();
+        Ok(if applied { OK } else { QUEUED })
     })
 }
 

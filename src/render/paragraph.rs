@@ -307,8 +307,8 @@ fn shape_with(
     highlight: Highlight<'_>,
 ) -> Content {
     let fenced = matches!(block.kind, Kind::Code);
-    let heading = if let Kind::Heading(level) = block.kind {
-        Some(level)
+    let heading = if let Kind::Heading(ref heading) = block.kind {
+        Some(heading.level)
     } else {
         None
     };
@@ -634,19 +634,24 @@ pub fn text_style(theme: &Theme, size: Type, face: Face) -> TextStyle {
     } else {
         &theme.fonts.body
     };
+    use skia_safe::font_style::Weight;
     let weight = if face.bold {
-        skia_safe::font_style::Weight::BOLD
+        Weight::BOLD
+    } else if face.code {
+        Weight::NORMAL
     } else {
-        skia_safe::font_style::Weight::NORMAL
+        Weight::from(i32::from(theme.body_weight.clamp(1, 1000)))
     };
     let slant = if face.italic {
         skia_safe::font_style::Slant::Italic
     } else {
         skia_safe::font_style::Slant::Upright
     };
+    if !families.is_empty() {
+        style.set_font_families(families);
+    }
     style
         .set_color(theme.ink)
-        .set_font_families(families)
         .set_font_style(FontStyle::new(
             weight,
             skia_safe::font_style::Width::NORMAL,
@@ -666,6 +671,34 @@ fn builder(fonts: &FontSet, text: &TextStyle, align: Alignment) -> ParagraphBuil
         Alignment::Right => TextAlign::Right,
     });
     ParagraphBuilder::new(&settings, fonts.collection.clone())
+}
+
+#[cfg(test)]
+mod body_weight_tests {
+    use super::*;
+    use skia_safe::font_style::Slant;
+
+    #[test]
+    fn body_weight_is_native_and_does_not_change_heading_bold_or_code() {
+        let mut theme = Theme::light();
+        let expected = if cfg!(target_os = "windows") { 500 } else { 400 };
+        assert_eq!(theme.body_weight, expected);
+        assert_eq!(Theme::dark().body_weight, expected);
+        let default = Face::default();
+        assert_eq!(*text_style(&theme, theme.body, default).font_style().weight(), i32::from(expected));
+        theme.body_weight = 575;
+        let normal = text_style(&theme, theme.body, default);
+        let italic = text_style(&theme, theme.body, Face { italic: true, ..default });
+        assert_eq!(*normal.font_style().weight(), 575);
+        assert_eq!(*italic.font_style().weight(), 575);
+        assert_eq!(italic.font_style().slant(), Slant::Italic);
+        assert_eq!(normal.font_size(), theme.body.size);
+        let bold = Face { bold: true, ..default };
+        assert_eq!(*text_style(&theme, theme.body, bold).font_style().weight(), 700);
+        assert_eq!(*text_style(&theme, theme.heading[0], bold).font_style().weight(), 700);
+        assert_eq!(*text_style(&theme, theme.code, Face { code: true, ..default }).font_style().weight(), 400);
+        assert_eq!(*code_title_style(&theme).font_style().weight(), 400);
+    }
 }
 
 #[cfg(test)]

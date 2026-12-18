@@ -23,4 +23,10 @@ The child includes system DPI, a vertical scrollbar, Markdown painting, keyboard
 
 This first C ABI is a native read-only view, not the complete Rust API: custom fonts or extensive style settings, search API, editing, GPU selection and a windowless target are not exposed. Source parsing and the first viewport are synchronous on the UI thread; remaining layout advances in short slices. Use the Rust crate directly for other renderer controls.
 
+### Document outline (ABI 1.1)
+
+After `jade_markdown_set_document` returns `OK`, call `jade_markdown_visit_outline` on the owning UI thread. It enumerates the source document before the first paint if needed. Keep the revision and block for each outline item and copy any UTF-8 label you need to display. Calling it with a null visitor only retrieves the revision. Call `jade_markdown_scroll_to_heading` when the host's user chooses a heading. `OK` means applied; `QUEUED` means the native view will apply it as the normal message pump measures the target. `STALE_DOCUMENT` means the view has been given a different document; rebuild the outline. This is native view behavior: the Rust renderer does not scroll or own a TOC widget. See the [C outline example and scroll test](../../../examples/windows/c-sdk/outline.c).
+
+The outline functions are additive in ABI 1.1 and require a DLL providing those exports; all existing ABI 1.0 signatures are unchanged.
+
 Run the [Win32 C consumer](../../../examples/windows/c-sdk/smoke.c) with the DLL beside it. Windows PowerShell `tests/uia.ps1 -Smoke <path-to-smoke.exe>` additionally exercises the OS provider in a separate process without showing a foreground window.

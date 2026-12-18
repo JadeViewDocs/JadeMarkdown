@@ -1,7 +1,8 @@
 //! Translate pulldown-cmark events into owned nodes once per document.
 
-use super::{html, model::ListState, Block, Document, Face, ImageSpec, Kind, Marker, ParseOptions, Run, Script};
+use super::{html, model::ListState, Block, Document, Face, Heading, ImageSpec, Kind, Marker, ParseOptions, Run, Script};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use std::ops::Range;
 
 struct Item {
     marker: Option<Marker>,
@@ -44,6 +45,7 @@ struct Builder {
     html_block: Option<String>,
     html: Vec<HtmlFrame>,
     options: ParseOptions,
+    event_range: Option<Range<usize>>,
 }
 
 impl Document {
@@ -58,11 +60,11 @@ impl Document {
             options,
             ..Builder::default()
         };
-        for event in Parser::new_ext(
+        for (event, range) in Parser::new_ext(
             markdown,
             Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_FOOTNOTES,
-        ) {
-            builder.event(event);
+        ).into_offset_iter() {
+            builder.event_range = Some(range);            builder.event(event);
         }
         builder.flush();
         builder.document
@@ -296,14 +298,14 @@ impl Builder {
             Event::Start(Tag::Paragraph) => self.open(Kind::Paragraph),
             Event::Start(Tag::Heading { level, .. }) => {
                 self.flush();
-                self.open(Kind::Heading(match level {
+                self.open(Kind::Heading(Heading { level: match level {
                     HeadingLevel::H1 => 1,
                     HeadingLevel::H2 => 2,
                     HeadingLevel::H3 => 3,
                     HeadingLevel::H4 => 4,
                     HeadingLevel::H5 => 5,
                     HeadingLevel::H6 => 6,
-                }));
+                }, source_range: self.event_range.clone() }));
             }
             Event::Start(Tag::CodeBlock(kind)) => {
                 self.flush();

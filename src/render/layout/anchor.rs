@@ -10,6 +10,10 @@ pub struct ViewportAnchor {
 }
 
 impl ViewportAnchor {
+    pub(crate) fn for_block(block: usize) -> Self {
+        Self { block, block_offset: 0.0, line: None }
+    }
+
     pub(crate) fn for_accessibility(
         block: usize,
         region: Option<crate::search::SearchRegion>,

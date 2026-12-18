@@ -303,5 +303,11 @@ mod tests {
             original,
             environment_key(1.0, 1.0, "font-set-v1", options, &bigger)
         );
+        let mut heavier = theme.clone();
+        heavier.body_weight += 100;
+        assert_ne!(
+            original,
+            environment_key(1.0, 1.0, "font-set-v1", options, &heavier)
+        );
     }
 }

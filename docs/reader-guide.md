@@ -79,6 +79,24 @@ let scroll_width = layout.content_width();
 
 模块负责排版、测量、绘制、选区和链接命中。宿主决定窗口、滚动条、DPI 和怎么处理链接。宽度或布局配置改变时重新排版；滚动时复用布局。
 
+## 文档大纲与跳转
+
+`ReaderDocument::parse` 返回后即可通过 `outline()` 枚举标题，无须等首屏、后台排版或开启无障碍。每项包含原始 1–6 级标题、用于展示的文字和文档内的 `HeadingId`。重复标题不会合并，HTML 标题遵守 `ParseOptions::html`；只有能确认来源时才提供 UTF-8 半开字节范围。基本 `Document` 提供相同查询。
+
+```rust
+use jade_markdown::{ReaderDocument, Renderer, Theme};
+
+let document = ReaderDocument::parse("# 开始\n\n### 配置");
+let headings: Vec<_> = document.outline().collect();
+// 点击「配置」后：宿主取得目标，排版引擎不操作窗口或滚动条。
+let target = document.heading_anchor(headings[1].id).unwrap();
+let layout = Renderer::default().layout_reader(&document, None, 480., &Theme::light());
+let target_y = layout.viewport_offset(target, 0).unwrap();
+// 宿主把自身的 scroll_y 滚到 target_y，并裁到可滚动范围。
+```
+
+同一份已解析文档的 ID 可在宽度变化后继续用；重新加载或编辑解析后，宿主应带上文档代数并丢弃旧目录。渐进排版用 `measured_viewport_offset` 判断当前是否已有目标几何，没有时保留跳转意图，让普通布局任务继续推进。使用后台解析时，在解析任务完成后发布新目录，不把 `Rendered` 当作解析完成事件。
+
 ## 事件与通知
 
 用 `Renderer::with_event_handler` 注册回调后，`Layout` 的点击命中、布局通知和宿主主动通知都会走同一个回调：

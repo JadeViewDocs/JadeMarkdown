@@ -81,6 +81,10 @@ pub struct Theme {
     pub search_highlight: Color,
     pub active_search_highlight: Color,
     pub body: Type,
+    /// Requested OpenType weight for non-bold prose (1–1000). Windows defaults
+    /// to 500, other systems to 400. The selected font can use a nearby weight.
+    /// Headings, Markdown bold, and code keep their own typography.
+    pub body_weight: u16,
     pub heading: [Type; 6],
     pub code: Type,
     pub margin: f32,
@@ -166,6 +170,7 @@ impl Theme {
                 size: 15.0,
                 line: 24.0,
             },
+            body_weight: if cfg!(target_os = "windows") { 500 } else { 400 },
             heading: [
                 (28.0, 38.0),
                 (22.0, 31.0),
