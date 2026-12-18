@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { brotliCompressSync } from 'node:zlib';
+import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 import { staticServer } from '../serve.mjs';
 
-const dir = fileURLToPath(new URL('./dist/', import.meta.url)).replace(/[\\/]$/, '');
+const dir = resolve(process.argv[2] ?? fileURLToPath(new URL('./dist/', import.meta.url)));
 const server = staticServer(dir);
 await new Promise((done) => server.listen(0, '127.0.0.1', done));
 const browser = await chromium.launch(process.env.CHROMIUM_EXECUTABLE
@@ -39,7 +40,7 @@ try {
     const source = page.getByRole('textbox', {name:'Markdown 源码'});
     const before = await page.evaluate(raster);
     assert.ok(before.dark > 120);
-    assert.ok(Math.abs(before.w - dpr * await page.locator('canvas').evaluate(e => e.clientWidth)) <= 2);
+    assert.ok(Math.abs(before.w - dpr * await page.locator('canvas').evaluate(e => e.getBoundingClientRect().width)) < .05);
     const extra = Array.from({length:30}, (_,i) => `## 窗口测试 ${i}\n\n中文 English 视口切片。\n`).join('\n');
     await source.fill('# 改变后甲乙丙 🚀\n\n表格与中文 English。\n\n' + extra);
     await page.getByRole('status').filter({hasText:'31 个标题'}).waitFor();
@@ -66,7 +67,7 @@ try {
       if (!module._jade_set_document(bytes.length, 1)) throw new Error('Unable to set reference Markdown');
       const v = document.getElementById('viewport'), c = document.querySelector('canvas');
       module._jade_layout(v.clientWidth);
-      const ptr = module._jade_paint(c.width, c.height, v.scrollTop, devicePixelRatio);
+      const ptr = module._jade_paint(c.width, c.height, Math.round(v.scrollTop * devicePixelRatio) / devicePixelRatio, devicePixelRatio);
       if (!ptr) throw new Error('Reference raster returned no frame');
       const data = module.HEAPU8.subarray(ptr, ptr + c.width * c.height * 4);
       let hash = 2166136261;
@@ -99,7 +100,7 @@ try {
   console.log('PASS renderer Wasm failure stops preview entirely and reports the error');
   for (const name of ['renderer/pkg/jade_skia_web.wasm', 'renderer/pkg/jade_skia_web.mjs', 'sdk/pkg/jade_markdown_web_bg.wasm',
     'fonts/DejaVuSans.ttf', 'fonts/DroidSansFallbackFull.ttf', 'fonts/NotoEmojiDemoSubset.ttf']) {
-    const bytes = await readFile(new URL(`./dist/${name}`, import.meta.url));
+    const bytes = await readFile(resolve(dir, name));
     console.log(`${name}: ${bytes.length} B raw / ${brotliCompressSync(bytes).length} B Brotli`);
   }
 } finally {

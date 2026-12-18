@@ -19,6 +19,8 @@ try {
     });
     try {
     const page = await browser.newPage({ viewport:{ width:1263, height:829 }, deviceScaleFactor:dpr });
+    let emojiRequests = 0;
+    page.on('request', request => { if (request.url().endsWith('/NotoEmojiDemoSubset.ttf')) emojiRequests++; });
     await page.goto(`http://127.0.0.1:${server.address().port}/play/`);
     await page.waitForFunction(() => document.querySelector('#preview').width > 400);
     for (const cssWidth of [1263, 972]) {
@@ -62,6 +64,34 @@ try {
       assert.deepEqual(metrics.actual, [[metrics.width, metrics.height]], 'Canvas backing store matches the physical box');
       assert.ok(metrics.ink > 120);
       assert.equal(metrics.diff, 0, 'Browser-composited ink must not be resampled');
+    }
+    if (dpr === 1 && !process.env.MEASURE_BASELINE) {
+      // Inspect the physical Chromium font choice, rather than its CSS list.
+      // The source gets the same bytes as Skia without a second HTTP request.
+      await page.evaluate(() => {
+        for (const [id, text] of Object.entries({plain:'😀', variation:'👍️', joined:'🧑‍💻', latin:'Hello', missing:'🤖'})) {
+          const span = document.createElement('span');
+          span.id = id;
+          span.style.fontFamily = getComputedStyle(document.querySelector('#source')).fontFamily;
+          span.textContent = text;
+          document.body.append(span);
+        }
+      });
+      const session = await page.context().newCDPSession(page);
+      await session.send('DOM.enable'); await session.send('CSS.enable');
+      const {root: {nodeId}} = await session.send('DOM.getDocument');
+      const result = {};
+      for (const id of ['plain','variation','joined','latin','missing']) {
+        const {nodeId: item} = await session.send('DOM.querySelector', {nodeId, selector:`#${id}`});
+        result[id] = (await session.send('CSS.getPlatformFontsForNode', {nodeId:item})).fonts;
+      }
+      for (const id of ['plain','variation','joined']) {
+        assert.ok(result[id].some(font => font.isCustomFont && /Noto Color Emoji/.test(font.familyName)), id);
+        assert.equal(result[id].reduce((n,font) => n + font.glyphCount, 0), 1, `${id} should be one glyph`);
+      }
+      for (const id of ['latin','missing']) assert.ok(result[id].every(font => !font.isCustomFont), id);
+      assert.equal(emojiRequests, 1);
+      console.log('PASS same subset for browser plain emoji / VS16 / ZWJ; regular and unsupported characters use native fallback');
     }
     await page.close();
     } finally {
