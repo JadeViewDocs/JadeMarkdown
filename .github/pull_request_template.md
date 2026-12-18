@@ -1,17 +1,42 @@
-## Summary / 改动说明
+<!-- Thanks for contributing to JadeMarkdown! Start from main. English or Chinese is welcome.
+感谢参与 JadeMarkdown！请基于 main 创建分支，正文可用中文或英文。 -->
 
-<!-- What changed and why? Either English or Chinese is fine. / 改了什么，为什么？任选中英文。 -->
-<!-- Link a related issue if applicable, e.g. Fixes #123. / 如有关联 Issue，可写 Fixes #123。 -->
+### 🤔 Type of change / 改动类型
 
-## Verification / 验证结果
+- [ ] 🆕 Feature or API / 功能或 API
+- [ ] 🐞 Bug fix / 缺陷修复
+- [ ] ⚡ Performance or binary size / 性能或产物体积
+- [ ] ♿ Accessibility / 无障碍
+- [ ] 📝 Docs or examples / 文档或示例
+- [ ] 🧪 Tests / 测试
+- [ ] 🛠 Refactoring / 重构
+- [ ] 📦 SDK, build, or CI / SDK、构建或工作流
+- [ ] Other / 其他
 
-<!-- List affected platforms, what you tested, and the outcome. Distinguish build checks, simulator tests, and real-device tests. Say what you couldn't test. -->
-<!-- 写明受影响的平台、验证步骤和结果。区分编译、模拟器和真机验证，并注明未验证项。 -->
+### 🔗 Related issues / 关联 Issue
 
-## Checklist / 自检
+<!-- Link a discussion or add Fixes #123 if this PR resolves an issue. / 关联讨论；修复 Issue 可填 Fixes #123。 -->
 
-<!-- Mark non-applicable items N/A. / 不适用的项目注明 N/A。 -->
+### 💡 Background and approach / 背景与方案
 
-- [ ] For a bug fix, I included reproduction steps and a regression test or manual verification. / 修复问题时，已附复现步骤，以及回归测试或手动验证结果。
-- [ ] For rendering, interaction, or accessibility changes, I checked the affected behavior in the example app. / 涉及渲染、交互或无障碍时，已用示例验证实际行为。
-- [ ] For public API, feature, or SDK changes, I updated the relevant docs or examples. / 涉及公开 API、编译开关或 SDK 时，已更新相关文档或示例。
+<!-- What problem does this solve? How does it change behavior? Include an API example or before/after screenshots when useful. -->
+<!-- 解决什么问题？行为有什么变化？必要时附 API 用法或前后对比截图。 -->
+
+### 🧪 Verification / 验证
+
+<!-- List at least one row per affected platform. Report not tested explicitly. Build, simulator, and device results are not interchangeable. -->
+<!-- 每个受影响的平台至少一行。明确标注未验证项，区分编译、模拟器和真机。 -->
+
+| Platform / 平台 | Test or evidence / 验证方式或证据 | Result / 结果 |
+| --- | --- | --- |
+| | | |
+
+### 📝 Changelog / 更新日志
+
+<!-- Describe what users or integrators will notice, not how it was implemented. Use N/A if there is no user-facing change; one language is enough. -->
+<!-- 写用户或开发者能感知的变化，不写实现细节。无对外变化填 N/A，填一种语言即可。 -->
+
+| Language / 语言 | Entry / 条目 |
+| --- | --- |
+| English | |
+| 中文 | |
