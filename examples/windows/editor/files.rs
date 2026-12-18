@@ -1,4 +1,5 @@
 //! The demo host owns file dialogs and atomic publication of edited UTF-8 bytes.
+use jade_markdown::editor::Editor;
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
@@ -11,13 +12,38 @@ use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_SHA256_ALG_HANDLE,
 };
 
-pub fn open_dialog() -> Option<PathBuf> {
-    rfd::FileDialog::new()
+pub(super) enum UnsavedChoice {
+    Save,
+    Discard,
+    Cancel,
+}
+
+impl UnsavedChoice {
+    pub(super) fn may_leave(self, save: impl FnOnce() -> bool) -> bool {
+        match self {
+            Self::Save => save(),
+            Self::Discard => true,
+            Self::Cancel => false,
+        }
+    }
+}
+
+fn file_dialog(owner: Option<&winit::window::Window>) -> rfd::FileDialog {
+    let dialog = rfd::FileDialog::new();
+    match owner {
+        Some(owner) => dialog.set_parent(owner),
+        None => dialog,
+    }
+}
+
+pub fn open_dialog(owner: Option<&winit::window::Window>) -> Option<PathBuf> {
+    file_dialog(owner)
         .add_filter("Markdown", &["md", "markdown", "txt"])
         .pick_file()
 }
-pub fn save_dialog(path: Option<&Path>) -> Option<PathBuf> {
-    rfd::FileDialog::new()
+
+pub fn save_dialog(owner: Option<&winit::window::Window>, path: Option<&Path>) -> Option<PathBuf> {
+    file_dialog(owner)
         .add_filter("Markdown", &["md", "markdown"])
         .set_file_name(
             path.and_then(Path::file_name)
@@ -127,6 +153,16 @@ pub fn save(path: &Path, text: &str) -> io::Result<()> {
     save_checked(path, text, None).map(|_| ())
 }
 
+pub(super) fn save_document(
+    editor: &mut Editor,
+    path: &Path,
+    expected: Option<FileVersion>,
+) -> io::Result<FileVersion> {
+    let version = save_checked(path, editor.source(), expected)?;
+    editor.mark_saved();
+    Ok(version)
+}
+
 /// An ordinary save is pinned to the last observed file contents. Save As is
 /// selected through the Windows save dialog (with its own overwrite prompt).
 pub(super) fn save_checked(
@@ -205,6 +241,81 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_file(&self.0);
         }
+    }
+
+    fn draft(original: &str) -> Editor {
+        let mut editor = Editor::new(original.into());
+        let at = editor.source().len();
+        editor
+            .set_selection(jade_markdown::editor::Selection::caret(at))
+            .unwrap();
+        assert!(editor.insert_source("未保存 🍎  ").unwrap());
+        assert!(editor.is_dirty());
+        editor
+    }
+
+    #[test]
+    fn discard_and_cancel_never_call_the_writer_or_clear_edits() {
+        let editor = draft("original\r\n");
+        assert!(UnsavedChoice::Discard.may_leave(|| panic!("discard must not save")));
+        assert!(!UnsavedChoice::Cancel.may_leave(|| panic!("cancel must not save")));
+        assert!(!UnsavedChoice::Save.may_leave(|| false)); // Save As picker cancelled.
+        assert!(editor.is_dirty());
+        assert_eq!(editor.source(), "original\r\n未保存 🍎  ");
+    }
+
+    #[test]
+    fn save_decision_continues_only_after_the_guarded_bytes_are_persisted() {
+        let original = "\u{feff}# Title\r\n";
+        let file = TestFile::new(original);
+        let version = FileVersion::from_bytes(original.as_bytes()).unwrap();
+        let mut editor = draft(original);
+        assert!(UnsavedChoice::Save.may_leave(|| save_document(
+            &mut editor,
+            &file.0,
+            Some(version)
+        )
+        .is_ok()));
+        assert!(!editor.is_dirty());
+        assert_eq!(fs::read(&file.0).unwrap(), editor.source().as_bytes());
+
+        let picked = TestFile::new("");
+        let mut untitled = draft("# Untitled\r\n");
+        assert!(
+            UnsavedChoice::Save.may_leave(|| save_document(&mut untitled, &picked.0, None).is_ok())
+        );
+        assert!(!untitled.is_dirty());
+        assert_eq!(fs::read(&picked.0).unwrap(), untitled.source().as_bytes());
+    }
+
+    #[test]
+    fn conflict_or_io_error_blocks_leaving_and_preserves_the_buffer() {
+        let original = "first\r\n";
+        let file = TestFile::new(original);
+        let version = FileVersion::from_bytes(original.as_bytes()).unwrap();
+        let mut editor = draft(original);
+        let selection = editor.selection();
+        let revision = editor.revision();
+        fs::write(&file.0, "other\r\n").unwrap();
+        assert!(!UnsavedChoice::Save.may_leave(|| save_document(
+            &mut editor,
+            &file.0,
+            Some(version)
+        )
+        .is_ok()));
+        assert_eq!(fs::read(&file.0).unwrap(), b"other\r\n");
+
+        let invalid_destination = file.0.join("cannot-write-through-a-file.md");
+        assert!(!UnsavedChoice::Save.may_leave(|| save_document(
+            &mut editor,
+            &invalid_destination,
+            None
+        )
+        .is_ok()));
+        assert!(editor.is_dirty());
+        assert_eq!(editor.selection(), selection);
+        assert_eq!(editor.revision(), revision);
+        assert_eq!(editor.source(), "first\r\n未保存 🍎  ");
     }
 
     #[test]

@@ -15,7 +15,7 @@ use jade_markdown::{
 };
 use std::{error::Error, fs, path::PathBuf, sync::Arc};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    IDYES, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_YESNO, MessageBoxW,
+    IDNO, IDYES, MB_DEFBUTTON3, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_YESNOCANCEL, MessageBoxW,
 };
 use winit::{
     application::ApplicationHandler,
@@ -539,30 +539,40 @@ impl App {
         self.redraw();
     }
 
-    fn confirm_discard(&self) -> bool {
+    fn confirm_leaving_document(&mut self) -> bool {
         if self.preedit.is_some() {
             return false;
         }
         if !self.editor.is_dirty() {
             return true;
         }
-        unsafe {
+        let button = unsafe {
             MessageBoxW(
                 self.hwnd as _,
-                wide("Discard unsaved changes?").as_ptr(),
+                wide("文档有未保存的更改。\n\n是：保存后继续\n否：不保存并继续\n取消：留在当前文档").as_ptr(),
                 wide("JadeMarkdown Editor").as_ptr(),
-                MB_YESNO | MB_ICONQUESTION,
-            ) == IDYES
-        }
+                MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON3,
+            )
+        };
+        let decision = match button {
+            IDYES => files::UnsavedChoice::Save,
+            IDNO => files::UnsavedChoice::Discard,
+            _ => files::UnsavedChoice::Cancel,
+        };
+        // This is an explicit request to persist edits made before locking.
+        decision.may_leave(|| self.persist_document(false))
     }
 
     fn open(&mut self) {
-        if !self.confirm_discard() {
+        if self.preedit.is_some() {
             return;
         }
-        let Some(path) = files::open_dialog() else {
+        let Some(path) = files::open_dialog(self.window.as_deref()) else {
             return;
         };
+        if !self.confirm_leaving_document() {
+            return;
+        }
         let loaded = fs::read(&path)
             .map_err(|e| e.to_string())
             .and_then(|bytes| {
@@ -596,45 +606,56 @@ impl App {
     }
 
     fn save(&mut self, choose: bool) {
-        if self.editor.is_read_only() || self.preedit.is_some() {
-            return;
+        if !self.editor.is_read_only() {
+            self.persist_document(choose);
+        }
+    }
+
+    fn persist_document(&mut self, choose: bool) -> bool {
+        if self.preedit.is_some() {
+            return false;
         }
         if !choose && self.file.is_some() && !self.editor.is_dirty() {
-            return;
+            return false;
         }
         let selected = if choose || self.file.is_none() {
-            files::save_dialog(self.file.as_deref())
+            files::save_dialog(self.window.as_deref(), self.file.as_deref())
         } else {
             self.file.clone()
         };
-        if let Some(path) = selected {
-            let same_file = self.file.as_deref() == Some(path.as_path());
-            let expected = if same_file {
-                let Some(version) = self.file_snapshot else {
-                    self.notice = "无法确认原文件版本。请另存为其他文件。".into();
-                    self.redraw();
-                    return;
-                };
-                Some(version)
-            } else {
-                None
+        let Some(path) = selected else {
+            return false;
+        };
+        let same_file = self.file.as_deref() == Some(path.as_path());
+        let expected = if same_file {
+            let Some(version) = self.file_snapshot else {
+                self.notice = "无法确认原文件版本。请另存为其他文件。".into();
+                self.redraw();
+                return false;
             };
-            match files::save_checked(&path, self.editor.source(), expected) {
-                Ok(version) => {
-                    if !same_file {
-                        self.page = None;
-                        self.displayed = None;
-                        self.file = Some(path);
-                    }
-                    self.file_snapshot = Some(version);
-                    self.editor.mark_saved();
-                    self.notice = "Saved.".into();
-                    self.update_title();
+            Some(version)
+        } else {
+            None
+        };
+        let saved = match files::save_document(&mut self.editor, &path, expected) {
+            Ok(version) => {
+                if !same_file {
+                    self.page = None;
+                    self.displayed = None;
+                    self.file = Some(path);
                 }
-                Err(error) => self.notice = error.to_string(),
+                self.file_snapshot = Some(version);
+                self.notice = "Saved.".into();
+                self.update_title();
+                true
             }
-        }
+            Err(error) => {
+                self.notice = error.to_string();
+                false
+            }
+        };
         self.redraw();
+        saved
     }
 }
 
@@ -661,7 +682,11 @@ impl ApplicationHandler<Wake> for App {
             return;
         }
         match event {
-            WindowEvent::CloseRequested if self.confirm_discard() => el.exit(),
+            WindowEvent::CloseRequested => {
+                if self.confirm_leaving_document() {
+                    el.exit();
+                }
+            }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 self.prepare_scroll_reflow();
                 self.scroll_drag = None;
