@@ -1,0 +1,73 @@
+name: Publish verified v0.1.0
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-verified-v0.1.0.yml']
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    if: github.repository == 'JadeViewDocs/JadeMarkdown' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50231419123
+          pattern: JadeMarkdown-*-v0.1.0
+          path: verified
+      - name: Verify exact artifacts and publish the existing draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          tag=v0.1.0
+          release_id=487428474
+          original_run=50231419123
+          test_run=50235913659
+          tag_commit=9f4496a3fdcf7865dbc2d7e6c959c44ce6331c29
+          test_commit=d9c998d1961906951a6b29b6abcca5e4e7f98463
+          workflow_id="$(gh api "repos/$repo/actions/workflows/sdk.yml" --jq .id)"
+          original="$(gh api "repos/$repo/actions/runs/$original_run")"
+          verified="$(gh api "repos/$repo/actions/runs/$test_run")"
+          jq -e --arg sha "$tag_commit" --argjson wf "$workflow_id" \
+            '.workflow_id == $wf and .event == "push" and .conclusion == "success" and .head_sha == $sha' <<< "$original" >/dev/null
+          jq -e --arg sha "$test_commit" --argjson wf "$workflow_id" \
+            '.workflow_id == $wf and .event == "pull_request" and .conclusion == "success" and .head_sha == $sha' <<< "$verified" >/dev/null
+          echo "Original build: $original_run; exact-artifact document tests: $test_run" >> "$GITHUB_STEP_SUMMARY"
+          ref="$(gh api "repos/$repo/git/ref/tags/$tag")"
+          object="$(jq -r .object.sha <<< "$ref")"
+          if [[ "$(jq -r .object.type <<< "$ref")" == tag ]]; then
+            object="$(gh api "repos/$repo/git/tags/$object" --jq .object.sha)"
+          fi
+          test "$object" = "$tag_commit"
+          existing="$(gh api "repos/$repo/releases/$release_id")"
+          jq -e --arg tag "$tag" '.tag_name == $tag and .prerelease == false and
+            (.body | contains("docs/harmony-build.md")) and (.assets | length) == 6' <<< "$existing" >/dev/null
+
+          compare() {
+            local asset="$1" path="$2" expected actual
+            test -s "$path"
+            expected="$(jq -er --arg name "$asset" \
+              '.assets[] | select(.name == $name and .state == "uploaded" and .size > 0) | .digest' <<< "$existing")"
+            actual="sha256:$(sha256sum "$path" | cut -d ' ' -f 1)"
+            test "$expected" = "$actual"
+            printf '%s  %s\n' "$actual" "$asset"
+          }
+          for platform in Windows-x86 Windows-x64 Windows-arm64 Apple; do
+            name="JadeMarkdown-$platform-$tag"
+            compare "$name.zip" "verified/$name/$name.zip"
+          done
+          compare "JadeMarkdown-Rust-$tag.zip" "verified/JadeMarkdown-source-and-notes-$tag/JadeMarkdown-Rust-$tag.zip"
+          compare "JadeMarkdown-Android-$tag.aar" "verified/JadeMarkdown-Android-$tag/library-release.aar"
+
+          if jq -e '.draft == true' <<< "$existing" >/dev/null; then
+            gh release edit "$tag" --repo "$repo" --draft=false --latest
+          fi
+          gh release view "$tag" --repo "$repo" --json isDraft,url | jq -er 'select(.isDraft == false) | .url' >> "$GITHUB_STEP_SUMMARY"
