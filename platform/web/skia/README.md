@@ -56,7 +56,7 @@ node serve.mjs
 The demo is at <http://127.0.0.1:41740/play/>. Run `node smoke.mjs` with
 Chromium/Edge installed; optionally set `CHROMIUM_EXECUTABLE` and `SCREENSHOT`.
 Run `node pixel-smoke.mjs` to verify browser-composited pixels and actual emoji
-font use, at two widths and display scales 100%, 125%, 150% and 200%. To keep
+font use, at three widths and display scales 100%, 125%, 150% and 200%. To keep
 an existing demo unchanged, pass an alternate output directory to
 `assemble.mjs` after the font directory, and then give that output directory
 to the serve and smoke scripts. Set `PORT` to serve it separately.
