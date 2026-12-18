@@ -13,6 +13,13 @@ The Rust layout is reused when scrolling, and recalculated on edits or width
 changes. The example's outline buttons turn renderer anchor offsets into host
 scrolls.
 
+The canvas display box and raster are aligned to whole physical pixels.
+This avoids browser resampling, including when a pane starts at a fractional
+CSS position. The example registers the same fetched emoji subset in
+the source textarea through `FontFace`; it does not override normal text
+fonts or ship a second emoji copy. Glyphs not in the demo subset can still
+use the browser's fallback in the textarea, not in the Skia canvas.
+
 ## Build (Linux or WSL)
 
 - Rust stable with `wasm32-unknown-emscripten`.
@@ -48,6 +55,11 @@ node serve.mjs
 
 The demo is at <http://127.0.0.1:41740/play/>. Run `node smoke.mjs` with
 Chromium/Edge installed; optionally set `CHROMIUM_EXECUTABLE` and `SCREENSHOT`.
+Run `node pixel-smoke.mjs` to verify browser-composited pixels and actual emoji
+font use, at two widths and display scales 100%, 125%, 150% and 200%. To keep
+an existing demo unchanged, pass an alternate output directory to
+`assemble.mjs` after the font directory, and then give that output directory
+to the serve and smoke scripts. Set `PORT` to serve it separately.
 
 The crate uses [the pinned 0.159.0 CPU prebuilt](https://github.com/rust-skia/skia-binaries/releases/tag/0.159.0).
 Cargo downloads it automatically; for an offline build, set `SKIA_BINARIES_URL`
