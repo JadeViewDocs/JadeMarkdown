@@ -1,12 +1,12 @@
 name: PR test summary
 on:
   workflow_run:
-    workflows: [Rust crates]
+    workflows: [Rust crates, Developer SDKs]
     types: [completed]
   workflow_dispatch:
     inputs:
       run_id:
-        description: Completed Rust pull request run ID
+        description: Completed Rust or SDK pull request run ID
         type: number
         required: true
 
@@ -31,10 +31,14 @@ jobs:
             if (!Number.isSafeInteger(run_id) || run_id < 1) throw new Error('Invalid run ID');
 
             const { data: run } = await github.rest.actions.getWorkflowRun({ ...repository, run_id });
-            const { data: workflow } = await github.rest.actions.getWorkflow({
-              ...repository, workflow_id: 'crates-io.yml',
+            const workflowFiles = ['crates-io.yml', 'sdk.yml'];
+            const { data: workflows } = await github.rest.actions.listRepoWorkflows({
+              ...repository, per_page: 100,
             });
-            if (run.workflow_id !== workflow.id || run.event !== 'pull_request' ||
+            const knownIds = new Set(workflows.workflows
+              .filter(item => workflowFiles.some(file => item.path === '.github/workflows/' + file))
+              .map(item => item.id));
+            if (!knownIds.has(run.workflow_id) || run.event !== 'pull_request' ||
                 run.status !== 'completed' || !run.head_repository || !run.head_branch) return;
 
             const candidates = await github.paginate(github.rest.pulls.list, {
@@ -47,10 +51,32 @@ jobs:
             );
             if (prs.length !== 1) return;
 
-            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRunAttempt, {
-              ...repository, run_id, attempt_number: run.run_attempt, per_page: 100,
-            });
-            const names = [['Windows', 'verify (windows-2022,'], ['Ubuntu', 'verify (ubuntu-24.04,']];
+            async function loadRun(file) {
+              const { data } = await github.rest.actions.listWorkflowRuns({
+                ...repository, workflow_id: file, event: 'pull_request',
+                head_sha: run.head_sha, per_page: 20,
+              });
+              const match = data.workflow_runs.find(candidate =>
+                candidate.head_repository?.id === run.head_repository.id &&
+                candidate.head_branch === run.head_branch
+              );
+              if (!match) return { run: null, jobs: [] };
+              const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRunAttempt, {
+                ...repository, run_id: match.id, attempt_number: match.run_attempt, per_page: 100,
+              });
+              return { run: match, jobs };
+            }
+
+            const [rust, sdk] = await Promise.all(workflowFiles.map(loadRun));
+            const checks = [
+              ['Windows', 'Rust tests / Rust 测试', rust, 'verify (windows-2022,'],
+              ['Ubuntu', 'Rust tests / Rust 测试', rust, 'verify (ubuntu-24.04,'],
+              ['Windows x86', 'C SDK', sdk, 'windows (x86,'],
+              ['Windows x64', 'C SDK', sdk, 'windows (x64,'],
+              ['Windows ARM64', 'C SDK', sdk, 'windows (arm64,'],
+              ['Android', 'AAR', sdk, 'android / native'],
+              ['macOS / iOS', 'Swift XCFramework', sdk, 'apple'],
+            ];
             const labels = {
               success: '✅ Passed / 通过', failure: '❌ Failed / 失败',
               cancelled: '⚪ Cancelled / 已取消', skipped: '⚪ Skipped / 跳过',
@@ -58,15 +84,21 @@ jobs:
             };
             const marker = '<!-- jademarkdown-rust-pr-checks -->';
             const issue_number = prs[0].number;
-            const runLink = 'https://github.com/' + owner + '/' + repo + '/actions/runs/' + run_id;
-            const rows = names.map(([platform, prefix]) => {
-              const job = jobs.find(job => job.name.startsWith(prefix));
-              return '| ' + platform + ' | ' + (labels[job?.conclusion] || '⚪ No result / 无结果') + ' |';
+            const rows = checks.map(([platform, scope, source, prefix]) => {
+              const job = source.jobs.find(job => job.name.startsWith(prefix));
+              const result = labels[job?.conclusion]
+                || (source.run && source.run.status !== 'completed' ? '⏳ Pending / 待完成' : '⚪ Not run / 未运行');
+              return '| ' + platform + ' | ' + scope + ' | ' + result + ' |';
             });
+            rows.push('| HarmonyOS | Native SDK / 原生 SDK | ⚪ Not run in public PR CI / 公开 PR 不运行 |');
+            const logs = [[rust, 'Rust'], [sdk, 'SDK']].filter(([source]) => source.run)
+              .map(([source, label]) => '[' + label + '](https://github.com/' + owner + '/' + repo +
+                '/actions/runs/' + source.run.id + ')').join(' · ');
             const body = [
-              marker, '### Rust CI / Rust 测试结果', '', '| Platform / 平台 | Result / 结果 |',
-              '| --- | --- |', ...rows, '', '[GitHub Actions logs / 构建日志](' + runLink + ')',
-              '', 'Cargo packaging and Rust tests only; not native SDK or device verification. / 仅验证 Cargo 打包与 Rust 测试，不代表原生 SDK 或真机验证。',
+              marker, '### CI results / 自动验证结果', '',
+              '| Platform / 平台 | Scope / 范围 | Result / 结果 |',
+              '| --- | --- | --- |', ...rows, '', 'Logs / 日志: ' + logs, '',
+              'SDK builds do not verify runtime or accessibility. / SDK 构建不等于运行或无障碍验证。',
             ].join('\n');
             const comments = await github.paginate(github.rest.issues.listComments, {
               ...repository, issue_number, per_page: 100,

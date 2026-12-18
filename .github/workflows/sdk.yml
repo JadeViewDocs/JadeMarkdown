@@ -1,5 +1,16 @@
 name: Developer SDKs
 on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/sdk.yml'
+      - '.github/workflows/android.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'src/**'
+      - 'platform/**'
+      - 'examples/**'
+      - 'tools/release/**'
   workflow_dispatch:
   push:
     tags: ['v*']
@@ -179,7 +190,7 @@ jobs:
   harmony:
     needs: version
     # The protected tag and runner group are maintained in the upstream repository.
-    if: github.repository == 'JadeViewDocs/JadeMarkdown' && needs.version.outputs.tag != '' && vars.JADE_HARMONY_RELEASE_RUNNER == 'true'
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'JadeViewDocs/JadeMarkdown' && needs.version.outputs.tag != '' && vars.JADE_HARMONY_RELEASE_RUNNER == 'true'
     runs-on: [self-hosted, Windows, X64, jade-harmony-sdk]
     timeout-minutes: 60
     steps:
