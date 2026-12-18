@@ -1,4 +1,5 @@
 //! Optional Markdown authoring. Original UTF-8 remains the only saved document.
+mod clipboard;
 mod commands;
 mod events;
 mod find;
@@ -12,6 +13,7 @@ mod source;
 pub mod toolbar;
 mod views;
 
+pub use clipboard::{ClipboardSurface, PreparedCut};
 pub use commands::{FormatSurface, MarkdownCommand, VisualTyping};
 pub use events::{EditorEdit, EditorEditKind, EditorEvent, EditorObserver, EditorState};
 pub use find::{
