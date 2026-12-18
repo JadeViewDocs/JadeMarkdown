@@ -1,9 +1,12 @@
 //! Thin Web-only bridge. All Markdown layout and drawing uses JadeMarkdown.
 use jade_markdown::{
+    editor::{Editor, VisualDocument},
     skia::{surfaces, AlphaType, ColorType, ImageInfo},
-    FontConfig, FontRule, FontSource, Layout, ParseOptions, ReaderDocument, Renderer, Theme,
+    FontConfig, FontRule, FontSource, Layout, ParseOptions, Renderer, Theme,
 };
 use std::cell::RefCell;
+
+mod scroll;
 
 const MAX_INPUT: usize = 24 * 1024 * 1024;
 const MAX_FRAME_PIXELS: usize = 8 * 1024 * 1024;
@@ -15,10 +18,11 @@ struct State {
     emoji: Option<FontSource>,
     renderer: Renderer,
     theme: Theme,
-    document: Option<ReaderDocument>,
+    document: Option<(Editor, VisualDocument)>,
     layout: Option<Layout>,
     pixels: Vec<u8>,
     outline: Vec<u8>,
+    source_anchor: scroll::SourceAnchor,
 }
 impl State {
     fn new() -> Self {
@@ -33,6 +37,7 @@ impl State {
             layout: None,
             pixels: Vec::new(),
             outline: Vec::new(),
+            source_anchor: scroll::SourceAnchor::default(),
         }
     }
 
@@ -98,13 +103,14 @@ pub extern "C" fn jade_set_document(len: usize, allow_html: u32) -> u32 {
         else {
             return 0;
         };
-        let doc = ReaderDocument::parse_with_options(
-            text,
+        let source = Editor::new(text.to_owned());
+        let projection = VisualDocument::new(
+            &source,
             ParseOptions {
                 html: allow_html != 0,
             },
         );
-        state.document = Some(doc);
+        state.document = Some((source, projection));
         state.layout = None;
         1
     })
@@ -116,7 +122,8 @@ pub extern "C" fn jade_layout(width: u32) -> f32 {
         return 0.;
     }
     STATE.with_borrow_mut(|state| {
-        let Some(doc) = &state.document else { return 0.; };
+        let Some((_, projection)) = &state.document else { return 0.; };
+        let doc = projection.reader();
         let layout = state.renderer.layout_reader(doc, None, width as f32, &state.theme);
         let headings = doc.outline().map(|heading| {
             let y = doc.heading_anchor(heading.id).and_then(|target| layout.measured_viewport_offset(target));
@@ -136,7 +143,7 @@ pub extern "C" fn jade_paint(width: u32, height: u32, y: f32, scale: f32) -> *co
         || count > MAX_FRAME_PIXELS
         || !y.is_finite()
         || !scale.is_finite()
-        || !(1.0..=3.0).contains(&scale)
+        || !(0.25..=8.0).contains(&scale)
     {
         return std::ptr::null();
     }
@@ -163,6 +170,37 @@ pub extern "C" fn jade_paint(width: u32, height: u32, y: f32, scale: f32) -> *co
         layout.paint(canvas, y..y + height as f32 / scale, &state.theme);
         drop(surface);
         state.pixels.as_ptr()
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn jade_source_anchor(y: f32) -> *const u8 {
+    if !y.is_finite() || y < 0. {
+        return std::ptr::null();
+    }
+    STATE.with_borrow_mut(|state| {
+        let Some((source, projection)) = &state.document else { return std::ptr::null(); };
+        let Some(layout) = &state.layout else { return std::ptr::null(); };
+        let Some(anchor) = scroll::source_anchor(layout, projection, source.source(), y) else {
+            return std::ptr::null();
+        };
+        state.source_anchor = anchor;
+        std::ptr::from_ref(&state.source_anchor).cast()
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn jade_scroll_offset(byte: usize, inset: f32) -> f32 {
+    if !inset.is_finite() {
+        return -1.;
+    }
+    STATE.with_borrow(|state| {
+        let Some((source, projection)) = &state.document else { return -1.; };
+        let Some(layout) = &state.layout else { return -1.; };
+        if !source.source().is_char_boundary(byte) {
+            return -1.;
+        }
+        scroll::scroll_offset(layout, projection, byte, inset).unwrap_or(-1.)
     })
 }
 

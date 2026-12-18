@@ -1,6 +1,7 @@
 import { mountEditor } from './sdk/browser.mjs';
 import { createSkiaView, installDemoEmojiFont } from './renderer/browser.mjs';
 import { mountToolbar } from './renderer/toolbar.mjs';
+import { createSplitScrollSync } from './scroll-sync.mjs';
 
 const source = document.querySelector('#source');
 const viewport = document.querySelector('#viewport');
@@ -29,8 +30,10 @@ try {
     font('DejaVuSans.ttf'), font('DroidSansFallbackFull.ttf'), font('NotoEmojiDemoSubset.ttf'),
   ]);
   await installDemoEmojiFont(emoji);
+  let scrollSync;
   const renderer = await createSkiaView({ viewport, canvas, spacer: document.querySelector('#spacer'),
     fonts: { latin, chinese, emoji }, onError: report,
+    onLayout(info) { scrollSync?.onLayout(info); },
     onOutline({headings, serial}) {
       const list = document.createElement('ul');
       for (const item of headings) {
@@ -47,12 +50,13 @@ try {
       report(`Skia 预览就绪 · ${headings.length} 个标题`);
     },
   });
+  scrollSync = createSplitScrollSync({source, viewport, renderer});
   // No DOM preview is passed to this adapter: actual parsed layout happens
   // once, in the Skia module. The other Wasm module supplies only transactions.
   let toolbar;
   const editor = await mountEditor({source, markdown, onError:report,
     onUpdate({state}) {
-      renderer.setMarkdown(state.source);
+      scrollSync.setDocument(state.source, renderer.setMarkdown(state.source));
       toolbar?.setState({canUndo: state.canUndo, canRedo: state.canRedo});
     },
   });

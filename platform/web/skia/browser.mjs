@@ -29,7 +29,7 @@ export async function installDemoEmojiFont(bytes, document = globalThis.document
  * Host supplies byte-backed fonts: browser-installed fonts are inaccessible to
  * SkParagraph without browser permission, and this module never requests it.
  */
-export async function createSkiaView({ viewport, canvas, spacer, fonts, onOutline, onError }) {
+export async function createSkiaView({ viewport, canvas, spacer, fonts, onOutline, onLayout, onError }) {
   const module = await initializeSkia();
   for (const [role, source] of Object.entries(fonts)) {
     const bytes = source instanceof Uint8Array ? source : new Uint8Array(source);
@@ -47,7 +47,7 @@ export async function createSkiaView({ viewport, canvas, spacer, fonts, onOutlin
   canvas.replaceWith(slot);
   slot.append(canvas);
   Object.assign(canvas.style, { position:'absolute', display:'block' });
-  let fill, frame = 0, needLayout = true, width = 0, source = null;
+  let fill, frame = 0, needLayout = true, width = 0, height = 0, source = null;
   let outline = [], disposed = false, layoutHeight = 0, serial = 0;
   const queue = () => {
     if (!disposed && !frame) frame = win.requestAnimationFrame(() => {
@@ -68,6 +68,7 @@ export async function createSkiaView({ viewport, canvas, spacer, fonts, onOutlin
   const paint = () => {
     const w = viewport.clientWidth, h = viewport.clientHeight;
     if (!w || !h || source === null) return;
+    const layoutChanged = needLayout || w !== width || h !== height;
     if (needLayout || w !== width) {
       layoutHeight = module._jade_layout(w);
       if (!layoutHeight) throw new Error('Skia could not lay out the preview');
@@ -76,8 +77,9 @@ export async function createSkiaView({ viewport, canvas, spacer, fonts, onOutlin
       needLayout = false;
       onOutline?.({ headings: outline, serial });
     }
-    width = w;
+    width = w; height = h;
     spacer.style.height = `${Math.max(0, layoutHeight - h)}px`;
+    if (layoutChanged) onLayout?.({ serial, width, height });
     const scale = win.devicePixelRatio || 1;
     const { left, top, width: pw, height: ph } = pixelBounds(slot.getBoundingClientRect(), scale);
     if (pw <= 0 || ph <= 0) return;
@@ -106,6 +108,19 @@ export async function createSkiaView({ viewport, canvas, spacer, fonts, onOutlin
       source = text; serial += 1;
       needLayout = true;
       queue();
+      return serial;
+    },
+    getSourceAnchor(y) {
+      if (disposed || needLayout || !Number.isFinite(y)) return null;
+      const ptr = module._jade_source_anchor(y);
+      if (!ptr) return null;
+      const anchor = new DataView(module.HEAPU8.buffer, ptr, 8);
+      return { byte: anchor.getUint32(0, true), inset: anchor.getFloat32(4, true), serial };
+    },
+    getScrollOffset(anchor) {
+      if (disposed || needLayout || !anchor || anchor.serial !== serial) return null;
+      const y = module._jade_scroll_offset(anchor.byte, anchor.inset);
+      return y >= 0 ? y : null;
     },
     getHeadingOffset(block, revision) {
       if (revision !== serial || needLayout) return null;

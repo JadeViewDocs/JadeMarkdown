@@ -233,6 +233,7 @@ dependencies = [
  "regex-syntax",
  "skia-safe",
  "unicode-segmentation",
+ "windows-sys",
 ]
 
 [[package]]

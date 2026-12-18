@@ -13,7 +13,7 @@ const copy = async (from, to) => {
   await copyFile(from, target);
 };
 
-for (const name of ['index.html', 'main.mjs', 'canvas.css']) {
+for (const name of ['index.html', 'main.mjs', 'canvas.css', 'scroll-sync.mjs']) {
   await copy(join(own, '../../../examples/web/skia', name), name);
 }
 await copy(join(own, '../../../examples/web/style.css'), 'style.css');

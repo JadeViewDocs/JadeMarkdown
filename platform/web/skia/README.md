@@ -13,6 +13,11 @@ The Rust layout is reused when scrolling, and recalculated on edits or width
 changes. The example's outline buttons turn renderer anchor offsets into host
 scrolls.
 
+In split view, either pane can lead scrolling. The browser pairs measured
+textarea wraps with Skia text and table geometry through shared Markdown byte
+positions, not scrollbar percentages. Resizing restores the current source
+anchor without moving the selection or focus.
+
 The canvas display box and raster are aligned to whole physical pixels.
 This avoids browser resampling, including when a pane starts at a fractional
 CSS position. The example registers the same fetched emoji subset in
@@ -56,7 +61,9 @@ node serve.mjs
 The demo is at <http://127.0.0.1:41740/play/>. Run `node smoke.mjs` with
 Chromium/Edge installed; optionally set `CHROMIUM_EXECUTABLE` and `SCREENSHOT`.
 Run `node pixel-smoke.mjs` to verify browser-composited pixels and actual emoji
-font use, at three widths and display scales 100%, 125%, 150% and 200%. To keep
+font use, at three widths and display scales 100%, 125%, 150% and 200%.
+`node scroll-smoke.mjs` exercises a native wheel and scrollbar in split view,
+including text wraps, tall table rows and resizing at 100% and 150%. To keep
 an existing demo unchanged, pass an alternate output directory to
 `assemble.mjs` after the font directory, and then give that output directory
 to the serve and smoke scripts. Set `PORT` to serve it separately.

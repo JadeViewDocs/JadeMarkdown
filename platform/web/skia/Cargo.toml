@@ -7,7 +7,7 @@ publish = false
 [workspace]
 
 [dependencies]
-jade-markdown = { path = "../../..", default-features = false, features = ["upstream-cache", "prebuilt-only"] }
+jade-markdown = { path = "../../..", default-features = false, features = ["editor", "upstream-cache", "prebuilt-only"] }
 serde_json = "1"
 
 [profile.release]
