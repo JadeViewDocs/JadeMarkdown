@@ -17,9 +17,9 @@ rustup target add aarch64-unknown-linux-ohos
 cargo fetch --locked --manifest-path platform/harmony/native/Cargo.toml --target aarch64-unknown-linux-ohos
 ```
 
-## 2. 准备锁定版本的 Skia
+## 2. 准备项目里的 Skia
 
-在一个新的短路径目录准备 [rust-skia/skia](https://github.com/rust-skia/skia) 的固定提交。以下只下载当前 CPU 后端用到的九个依赖，不同步 GPU 工具链。指定的 Skia 目录如已准备好，可直接用下一步预检，不需要重复下载。
+使用项目里的精简版 Skia。
 
 ```powershell
 $cache = 'D:\jm-ohos'
