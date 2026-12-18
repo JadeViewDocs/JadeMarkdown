@@ -1,0 +1,20 @@
+plugins { id 'com.android.application' version '8.10.1' }
+
+def archive = file(providers.gradleProperty('jadeSdkAar').get())
+def fixture = file(providers.gradleProperty('jadeSdkFixture').get())
+if (!archive.isFile() || !new File(fixture, 'document.md').isFile() || !new File(fixture, 'pixel.png').isFile()) {
+    throw new GradleException('Expected a packaged AAR and the shared Markdown/PNG fixture')
+}
+android {
+    namespace 'run.jade.markdown.sdkconsumer'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'run.jade.markdown.sdkconsumer'
+        minSdk 26
+        targetSdk 35
+        testInstrumentationRunner 'run.jade.markdown.sdkconsumer.SdkSmoke'
+    }
+    sourceSets.main.assets.srcDir fixture
+    packaging.jniLibs.keepDebugSymbols += ['**/libjade_markdown_android.so']
+}
+dependencies { implementation files(archive) }

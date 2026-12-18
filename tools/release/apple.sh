@@ -41,31 +41,9 @@ cp LICENSE LICENSE.marknative "$out/"
   cd "$work"
   ditto -c -k --keepParent JadeMarkdown "$root/dist/JadeMarkdown-Apple-$label.zip"
 )
-mkdir -p "$work/smoke/Sources/Smoke"
+mkdir -p "$work/smoke"
 ditto -x -k "$root/dist/JadeMarkdown-Apple-$label.zip" "$work/smoke"
-cat > "$work/smoke/Package.swift" <<'EOF'
-// swift-tools-version: 5.9
-import PackageDescription
-let package = Package(
-    name: "SDKSmoke", platforms: [.macOS(.v13), .iOS(.v16)],
-    dependencies: [.package(path: "JadeMarkdown")],
-    targets: [.executableTarget(name: "Smoke",
-        dependencies: [.product(name: "JadeAppleReader", package: "JadeMarkdown")])]
-)
-EOF
-cat > "$work/smoke/Sources/Smoke/SDKSmoke.swift" <<'EOF'
-import AppKit
-import JadeAppleReader
-
-@main
-enum SDKSmoke {
-    @MainActor static func main() {
-        let view = JadeReaderView(frame: NSRect(x: 0, y: 0, width: 320, height: 240))
-        precondition(view.open("# JadeMarkdown\n\nPublished SDK smoke test"))
-    }
-}
-EOF
-swift run --package-path "$work/smoke" -j 2 Smoke
+bash tools/release/apple-smoke.sh "$root/dist/JadeMarkdown-Apple-$label.zip" "$root/dist/sdk-evidence/apple"
 # Link a minimal iOS C consumer for every packaged UIKit architecture.
 cat > "$work/smoke.c" <<'EOF'
 #include "JadeApple.h"

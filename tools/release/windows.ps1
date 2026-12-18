@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory)][ValidateSet('x86','x64','arm64')][string]$Architecture,
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9][A-Za-z0-9.-]*$')][string]$Label,
-    [Parameter()][string]$LibraryDirectory
+    [Parameter()][string]$LibraryDirectory,
+    [Parameter()][switch]$VerifyOnly
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -17,7 +18,9 @@ $manifest = Join-Path $project 'Cargo.toml'
 $header = Join-Path $project 'include/jade_markdown.h'
 $readme = Join-Path $project 'README.md'
 $smoke = Join-Path $root 'examples/windows/c-sdk/smoke.c'
-foreach ($file in @($manifest, $header, $readme, $smoke)) {
+$fixture = Join-Path $root 'tests/fixtures/sdk-load'
+if ($VerifyOnly -and -not $LibraryDirectory) { throw 'Specify the extracted Windows SDK using -LibraryDirectory.' }
+foreach ($file in @($manifest, $header, $readme, $smoke, (Join-Path $fixture 'document.md'), (Join-Path $fixture 'pixel.png'))) {
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing SDK input: $file" }
 }
 
@@ -89,6 +92,10 @@ $staging = Join-Path $root "dist/windows/$Architecture"
 New-Item -ItemType Directory -Path $staging -Force | Out-Null
 $dll = Join-Path $release 'jade_markdown.dll'
 $lib = Join-Path $release 'jade_markdown.dll.lib'
+if ($VerifyOnly) {
+    $lib = Join-Path $release 'jade_markdown.lib'
+    $header = Join-Path $release 'jade_markdown.h'
+}
 $machine = @{x86=0x14c;x64=0x8664;arm64=0xaa64}[$Architecture]
 $pe = [IO.File]::ReadAllBytes($dll)
 $offset = [BitConverter]::ToInt32($pe, 60)
@@ -106,12 +113,22 @@ $check = Join-Path $target "verify-$Architecture"
 New-Item -ItemType Directory -Path $check -Force | Out-Null
 $exe = Join-Path $check 'smoke.exe'
 Copy-Item -LiteralPath $dllOut -Destination $check
-Invoke-Required 'cl.exe' -Arguments @('/nologo','/W4','/WX',"/I$staging",$smoke,$libOut,'user32.lib','gdi32.lib',"/Fo$check/smoke.obj","/Fe$exe")
+Invoke-Required 'cl.exe' -Arguments @('/nologo','/W4','/WX',"/I$staging",$smoke,$libOut,'user32.lib','gdi32.lib','ole32.lib','windowscodecs.lib','uuid.lib',"/Fo$check/smoke.obj","/Fe$exe")
 if ($Architecture -ne 'arm64' -or $nativeArm) {
     Invoke-Required $exe -Arguments @()
+    $evidence = Join-Path $root "dist/sdk-evidence/windows-$Architecture"
+    New-Item -ItemType Directory -Path $evidence -Force | Out-Null
+    $png = Join-Path $evidence 'document.png'
+    if (Test-Path -LiteralPath $png) { Remove-Item -LiteralPath $png }
+    Invoke-Required $exe -Arguments @('--document',$fixture,$png)
+    if (!(Test-Path -LiteralPath $png -PathType Leaf) -or (Get-Item -LiteralPath $png).Length -le 100) {
+        throw 'Missing Windows SDK screenshot'
+    }
 } else {
+    if ($VerifyOnly) { throw 'ARM64 SDK runtime verification needs Windows on ARM.' }
     Write-Output 'ARM64 C consumer linked successfully; runtime needs an ARM64 Windows host.'
 }
 Invoke-Required 'dumpbin.exe' -Arguments @('/dependents',$dllOut)
+if ($VerifyOnly) { return }
 $zip = Join-Path $root "dist/JadeMarkdown-Windows-$Architecture-$Label.zip"
 Compress-Archive -LiteralPath $dllOut,$libOut,(Join-Path $staging 'jade_markdown.h'),(Join-Path $staging 'README.md'),(Join-Path $staging 'LICENSE'),(Join-Path $staging 'LICENSE.marknative'),(Join-Path $staging 'developer-sdk.md') -DestinationPath $zip -Force

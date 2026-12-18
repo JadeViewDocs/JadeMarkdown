@@ -1,9 +1,12 @@
 /* ABI/rendering smoke for the actual Windows DLL, no visible window or screen reader required. */
 #define WIN32_LEAN_AND_MEAN
+#define COBJMACROS
 #include <jade_markdown.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wincodec.h>
+#include <wchar.h>
 
 #define REQUIRE(expr) do { if (!(expr)) { \
     fprintf(stderr, "line %d: %s (Win32 %lu)\n", __LINE__, #expr, (unsigned long)GetLastError()); \
@@ -70,7 +73,131 @@ done:
     return result;
 }
 
-int main(int argc, char **argv) {
+static BOOL write_png(const WCHAR *path, UINT width, UINT height, const BYTE *pixels) {
+    IWICImagingFactory *factory = NULL;
+    IWICStream *stream = NULL;
+    IWICBitmapEncoder *encoder = NULL;
+    IWICBitmapFrameEncode *frame = NULL;
+    WICPixelFormatGUID format = GUID_WICPixelFormat24bppBGR;
+    const UINT stride = width * 3u;
+    BYTE *packed = NULL;
+    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    UINT i;
+    if (FAILED(hr)) return FALSE;
+    packed = (BYTE *)malloc((size_t)stride * height);
+    if (!packed) { hr = E_OUTOFMEMORY; goto done; }
+    for (i = 0; i < width * height; ++i) memcpy(packed + i * 3u, pixels + i * 4u, 3u);
+    hr = CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
+                          &IID_IWICImagingFactory, (void **)&factory);
+    if (SUCCEEDED(hr)) hr = IWICImagingFactory_CreateStream(factory, &stream);
+    if (SUCCEEDED(hr)) hr = IWICStream_InitializeFromFilename(stream, path, GENERIC_WRITE);
+    if (SUCCEEDED(hr)) hr = IWICImagingFactory_CreateEncoder(factory, &GUID_ContainerFormatPng, NULL, &encoder);
+    if (SUCCEEDED(hr)) hr = IWICBitmapEncoder_Initialize(encoder, (IStream *)stream, WICBitmapEncoderNoCache);
+    if (SUCCEEDED(hr)) hr = IWICBitmapEncoder_CreateNewFrame(encoder, &frame, NULL);
+    if (SUCCEEDED(hr)) hr = IWICBitmapFrameEncode_Initialize(frame, NULL);
+    if (SUCCEEDED(hr)) hr = IWICBitmapFrameEncode_SetSize(frame, width, height);
+    if (SUCCEEDED(hr)) hr = IWICBitmapFrameEncode_SetPixelFormat(frame, &format);
+    if (SUCCEEDED(hr) && !IsEqualGUID(&format, &GUID_WICPixelFormat24bppBGR)) hr = E_FAIL;
+    if (SUCCEEDED(hr)) hr = IWICBitmapFrameEncode_WritePixels(frame, height, stride, stride * height, packed);
+    if (SUCCEEDED(hr)) hr = IWICBitmapFrameEncode_Commit(frame);
+    if (SUCCEEDED(hr)) hr = IWICBitmapEncoder_Commit(encoder);
+done:
+    if (frame) IWICBitmapFrameEncode_Release(frame);
+    if (encoder) IWICBitmapEncoder_Release(encoder);
+    if (stream) IWICStream_Release(stream);
+    if (factory) IWICImagingFactory_Release(factory);
+    CoUninitialize();
+    free(packed);
+    if (FAILED(hr)) fprintf(stderr, "WIC PNG encoding failed: 0x%08lx\n", (unsigned long)hr);
+    return SUCCEEDED(hr);
+}
+
+static int verify_document(const WCHAR *fixture, const WCHAR *screenshot) {
+    static const char * const markers[] = {
+        "SDK-LOAD-HEADING", "\xe6\xb5\x8b\xe8\xaf\x95\xe6\xad\xa3\xe6\x96\x87",
+        "SDK-LIST-ITEM", "SDK-TASK-OPEN", "SDK-TASK-DONE",
+        "SDK-QUOTE", "SDK-TABLE-BODY", "SDK-LINK-LABEL", "SDK_CODE_VALUE",
+        "SDK-HTML-INLINE", "SDK-HTML-BLOCK",
+    };
+    enum { WIDTH = 820, HEIGHT = 720 };
+    HWND parent = NULL, child = NULL;
+    JadeMarkdownView *view = NULL;
+    HDC dc = NULL;
+    HBITMAP bitmap = NULL;
+    HGDIOBJ prior = NULL;
+    void *bits = NULL;
+    WCHAR filename[32768];
+    FILE *input = NULL;
+    char *markdown = NULL, *selected = NULL;
+    long length = 0;
+    size_t needed = 0, i, blue = 0, orange = 0;
+    RECT client;
+    BITMAPINFO info = { 0 };
+    int result = 1;
+
+    REQUIRE(swprintf_s(filename, _countof(filename), L"%ls\\document.md", fixture) > 0);
+    REQUIRE(_wfopen_s(&input, filename, L"rb") == 0 && input != NULL);
+    REQUIRE(fseek(input, 0, SEEK_END) == 0);
+    length = ftell(input);
+    REQUIRE(length > 0 && length <= 65536 && fseek(input, 0, SEEK_SET) == 0);
+    markdown = (char *)malloc((size_t)length);
+    REQUIRE(markdown != NULL && fread(markdown, 1, (size_t)length, input) == (size_t)length);
+    parent = CreateWindowExW(0, L"STATIC", L"Windows SDK fixture consumer", WS_OVERLAPPEDWINDOW,
+                             0, 0, WIDTH, HEIGHT, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    REQUIRE(parent && !IsWindowVisible(parent));
+    REQUIRE(jade_markdown_create(parent, &view) == JADE_MARKDOWN_OK && view);
+    child = jade_markdown_hwnd(view);
+    REQUIRE(child && MoveWindow(child, 0, 0, WIDTH, HEIGHT, FALSE));
+    REQUIRE(jade_markdown_set_document(view, markdown, (size_t)length, fixture, wcslen(fixture)) == JADE_MARKDOWN_OK);
+    REQUIRE(GetClientRect(child, &client) && client.right > 0 && client.bottom > 0);
+    REQUIRE(client.right <= WIDTH && client.bottom <= HEIGHT);
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = client.right;
+    info.bmiHeader.biHeight = -client.bottom;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    dc = CreateCompatibleDC(NULL);
+    REQUIRE(dc != NULL);
+    bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, NULL, 0);
+    REQUIRE(bitmap && bits);
+    prior = SelectObject(dc, bitmap);
+    REQUIRE(prior && prior != HGDI_ERROR);
+    memset(bits, 0, (size_t)client.right * (size_t)client.bottom * sizeof(DWORD));
+    SendMessageW(child, WM_PRINTCLIENT, (WPARAM)dc, PRF_CLIENT);
+    REQUIRE(GdiFlush());
+    for (i = 0; i < (size_t)client.right * (size_t)client.bottom; ++i) {
+        DWORD rgb = ((const DWORD *)bits)[i] & 0x00ffffffu;
+        if (rgb == 0x00265bafu) ++blue;
+        if (rgb == 0x00ee8e76u) ++orange;
+    }
+    REQUIRE(blue >= 64 && orange >= 64);
+    REQUIRE(jade_markdown_select_all(view) == JADE_MARKDOWN_OK);
+    REQUIRE(jade_markdown_selected_text_utf8(view, NULL, 0, &needed) == JADE_MARKDOWN_OK && needed > 1);
+    selected = (char *)malloc(needed);
+    REQUIRE(selected && jade_markdown_selected_text_utf8(view, selected, needed, &needed) == JADE_MARKDOWN_OK);
+    for (i = 0; i < _countof(markers); ++i) {
+        if (!strstr(selected, markers[i])) fprintf(stderr, "Missing parsed fixture marker: %s\n", markers[i]);
+        REQUIRE(strstr(selected, markers[i]) != NULL);
+    }
+    REQUIRE(!strstr(selected, "<mark>") && !strstr(selected, "<strong>") && !strstr(selected, "[x]"));
+    REQUIRE(write_png(screenshot, (UINT)client.right, (UINT)client.bottom, (const BYTE *)bits));
+    printf("Windows SDK fixture: %zu text markers; %zu/%zu image pixels; %ldx%ld PNG\n",
+        _countof(markers), blue, orange, (long)client.right, (long)client.bottom);
+    result = 0;
+done:
+    if (dc && prior && prior != HGDI_ERROR) SelectObject(dc, prior);
+    if (bitmap) DeleteObject(bitmap);
+    if (dc) DeleteDC(dc);
+    if (input) fclose(input);
+    if (view) jade_markdown_destroy(view);
+    if (parent) DestroyWindow(parent);
+    free(markdown);
+    free(selected);
+    return result;
+}
+
+int wmain(int argc, WCHAR **argv) {
     static const char document[] = "# SDK Native\n\nBody: " "\xE4\xBD\xA0\xE5\xA5\xBD" "\n\n- [x] Finished\n";
     static const char link[] = "[Open this link](https://example.invalid/link)";
     static const char invalid_utf8[] = "\xff";
@@ -95,7 +222,9 @@ int main(int argc, char **argv) {
     int result = 1;
     EventProbe probe = { 0 };
 
-    if (argc == 2 && strcmp(argv[1], "--uia") == 0) return serve_uia();
+    if (argc == 2 && wcscmp(argv[1], L"--uia") == 0) return serve_uia();
+    if (argc == 4 && wcscmp(argv[1], L"--document") == 0) return verify_document(argv[2], argv[3]);
+    if (argc != 1) return 2;
     REQUIRE(jade_markdown_abi_version() == JADE_MARKDOWN_ABI_VERSION);
     REQUIRE(jade_markdown_create(NULL, &view) == JADE_MARKDOWN_INVALID_ARGUMENT && view == NULL);
     parent = CreateWindowExW(0, L"STATIC", L"ABI consumer", WS_OVERLAPPEDWINDOW,
