@@ -24,6 +24,9 @@
 
 ### 🧪 Verification / 验证
 
+<!-- The Rust crates check runs on Windows and Ubuntu; report any other platform or runtime testing separately.
+Rust crates 检查覆盖 Windows 和 Ubuntu；其他平台和运行验证请单独填写。 -->
+
 <!-- Fill in the relevant rows. Use N/A for unaffected platforms or Not tested for affected platforms you could not verify. Specify build, simulator, or real device. -->
 <!-- 填写对应的平台。未涉及填「不适用」，受影响但未验证填「未测试」。请注明是编译、模拟器还是真机验证。 -->
 
