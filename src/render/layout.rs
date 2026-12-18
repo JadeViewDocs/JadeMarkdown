@@ -233,7 +233,7 @@ impl Renderer {
         }
         let fenced = matches!(block.kind, Kind::Code);
         let heading = match block.kind {
-            Kind::Heading(level) => Some(level),
+            Kind::Heading(ref heading) => Some(heading.level),
             _ => None,
         };
         out.is_code = fenced;

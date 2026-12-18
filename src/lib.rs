@@ -17,7 +17,7 @@ pub mod platform;
 pub use platform::windows;
 
 pub use accessibility::{AccessibilityAction, AccessibilityContext, AccessibilityId, AccessibilityNode, AccessibilityRole, AccessibilityTextScript, AccessibilityTextStyle, ACCESSIBILITY_MAX_NODES};
-pub use core::{Document, ParseOptions, ReaderDocument, ReaderSelection, TextPosition, TextSelection};
+pub use core::{Document, HeadingId, OutlineHeading, ParseOptions, ReaderDocument, ReaderSelection, TextPosition, TextSelection};
 pub use fonts::{FontConfig, FontConfigError, FontRule, FontSelector, FontSource};
 #[cfg(feature = "syntax")]
 pub use render::HighlightPrefetch;

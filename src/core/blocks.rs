@@ -145,17 +145,32 @@ impl Blocks {
         self.nodes.push(node);
     }
 
-    fn append_basic(&mut self, source: &str, origin: Range<usize>, options: ParseOptions) {
+    fn append_basic(
+        &mut self,
+        source: &str,
+        origin: Range<usize>,
+        trusted: Range<usize>,
+        options: ParseOptions,
+    ) {
         let markdown = &source[origin.clone()];
+        let freeze = |mut block: crate::core::Block| {
+            if let crate::core::Kind::Heading(heading) = &mut block.kind {
+                heading.source_range = heading.source_range.take().and_then(|local| {
+                    let global = origin.start + local.start..origin.start + local.end;
+                    (global.start >= trusted.start && global.end <= trusted.end).then_some(global)
+                });
+            }
+            ReaderBlock::Basic(block.into())
+        };
         #[cfg(feature = "editor")]
         if let Some(origins) = &mut self.origins {
             let (document, ranges) = Document::parse_with_origins(markdown, options);
             origins.extend(ranges.into_iter().map(|r| origin.start + r.start..origin.start + r.end));
-            self.nodes.extend(document.blocks.into_iter().map(|block| ReaderBlock::Basic(block.into())));
+            self.nodes.extend(document.blocks.into_iter().map(freeze));
             return;
         }
         self.nodes.extend(Document::parse_with_options(markdown, options).blocks.into_iter()
-            .map(|block| ReaderBlock::Basic(block.into())));
+            .map(freeze));
     }
 }
 
@@ -165,10 +180,14 @@ fn collect(markdown: &str, options: ParseOptions, out: &mut Blocks) {
     let mut cursor = 0;
     let mut cells = CellSources::default();
     let mut nesting = 0usize;
+    let mut heading = None::<Range<usize>>;
+    // Rich images may split a heading into fragments. The outline still
+    // describes rendered blocks, but a fragment is not a source heading range.
+    let mut source_trust_start = 0;
     while let Some((event, range)) = events.next() {
         match event {
             Event::Start(Tag::Table(align)) => {
-                out.append_basic(markdown, cursor..range.start, options);
+                out.append_basic(markdown, cursor..range.start, source_trust_start..range.start, options);
                 out.push(ReaderBlock::Table(table::parse(
                     align,
                     markdown,
@@ -178,7 +197,9 @@ fn collect(markdown: &str, options: ParseOptions, out: &mut Blocks) {
                 cursor = range.end;
             }
             Event::Start(Tag::Image { dest_url, .. }) => {
-                out.append_basic(markdown, cursor..range.start, options);
+                let trusted_end = heading.as_ref().map_or(range.start, |r| r.start);
+                out.append_basic(markdown, cursor..range.start, source_trust_start..trusted_end, options);
+                source_trust_start = heading.as_ref().map_or(range.end, |r| r.end);
                 let mut alt = String::new();
                 for (event, _) in events.by_ref() {
                     match event {
@@ -200,7 +221,7 @@ fn collect(markdown: &str, options: ParseOptions, out: &mut Blocks) {
             }
             Event::Start(Tag::HtmlBlock) if options.html && nesting == 0 => {
                 if let Some(table) = standalone_table(&markdown[range.clone()]) {
-                    out.append_basic(markdown, cursor..range.start, options);
+                    out.append_basic(markdown, cursor..range.start, source_trust_start..range.start, options);
                     out.push(ReaderBlock::Table(table), range.clone());
                     cursor = range.end;
                     for (event, _) in events.by_ref() {
@@ -212,12 +233,20 @@ fn collect(markdown: &str, options: ParseOptions, out: &mut Blocks) {
                     nesting += 1;
                 }
             }
+            Event::Start(Tag::Heading { .. }) => {
+                heading = Some(range);
+                nesting += 1;
+            }
+            Event::End(TagEnd::Heading(_)) => {
+                heading = None;
+                nesting = nesting.saturating_sub(1);
+            }
             Event::Start(_) => nesting += 1,
             Event::End(_) => nesting = nesting.saturating_sub(1),
             _ => {}
         }
     }
-    out.append_basic(markdown, cursor..markdown.len(), options);
+    out.append_basic(markdown, cursor..markdown.len(), source_trust_start..markdown.len(), options);
 }
 
 /// Read only images located under the document's directory, even through symlinks.

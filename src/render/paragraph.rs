@@ -307,8 +307,8 @@ fn shape_with(
     highlight: Highlight<'_>,
 ) -> Content {
     let fenced = matches!(block.kind, Kind::Code);
-    let heading = if let Kind::Heading(level) = block.kind {
-        Some(level)
+    let heading = if let Kind::Heading(ref heading) = block.kind {
+        Some(heading.level)
     } else {
         None
     };

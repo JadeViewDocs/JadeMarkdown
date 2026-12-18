@@ -2,7 +2,7 @@
 //!
 //! 这里不执行脚本、不解析 CSS，也不构建完整 DOM：只把白名单标签转译成现有文档模型。
 
-use super::{model::ListState, Block, Face, ImageSpec, Kind, Marker, Run, Script};
+use super::{model::ListState, Block, Face, Heading, ImageSpec, Kind, Marker, Run, Script};
 use pulldown_cmark::Alignment;
 
 mod table;
@@ -730,7 +730,7 @@ impl HtmlRenderer {
                     .map_or(1, |digit| digit.saturating_sub(b'0'));
                 let marker = self.marker.take();
                 self.current = Some(Block {
-                    kind: Kind::Heading(level),
+                    kind: Kind::Heading(Heading { level, source_range: None }),
                     align: self.align,
                     quotes: self.quotes,
                     depth: self.depth,
@@ -1131,7 +1131,7 @@ mod tests {
     fn block_start_closes_open_paragraph_and_heading() {
         let out = blocks("<h2>标题<p>正文</p><ul><li>一<li>二</ul>", 0);
         assert_eq!(out.len(), 4);
-        assert!(matches!(out[0].kind, Kind::Heading(2)));
+        assert!(matches!(out[0].kind, Kind::Heading(Heading { level: 2, .. })));
         assert_eq!(plain(&out[0]), "标题");
         assert_eq!(plain(&out[1]), "正文");
         assert_eq!(plain(&out[2]), "一");

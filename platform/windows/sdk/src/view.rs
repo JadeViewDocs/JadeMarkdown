@@ -5,7 +5,7 @@ use jade_markdown::{
     },
     skia::{surfaces, AlphaType, ColorType, Font, FontMgr, FontStyle, ImageInfo, Surface},
     windows::clipboard,
-    AccessibilityAction, Event, Layout, LayoutJob, ReaderDocument, ReaderSelection, Renderer,
+    AccessibilityAction, Event, HeadingId, Layout, LayoutJob, ReaderDocument, ReaderSelection, Renderer,
     TextPosition, TextSelection, Theme, ViewportAnchor,
 };
 use std::{mem, path::PathBuf, sync::Arc, time::Duration};
@@ -115,12 +115,29 @@ impl View {
         self.reset_layout();
     }
 
+    pub(crate) fn outline_snapshot(&self) -> (u64, Arc<ReaderDocument>) {
+        (self.revision, Arc::clone(&self.document))
+    }
+
+    pub(crate) fn accepts_outline_revision(&self, revision: u64) -> bool {
+        self.revision == revision
+    }
+
+    /// Schedule a host-owned scroll. A far target is accepted before geometry
+    /// exists and applied by the normal progressive layout timer.
+    pub(crate) fn reveal_heading(&mut self, id: HeadingId) -> Option<bool> {
+        self.reveal = Some(Reveal::Source(self.document.heading_anchor(id)?, true));
+        Some(self.apply_reveal())
+    }
+
     pub(crate) fn set_dark(&mut self, dark: bool) {
         if self.dark != dark {
-            self.reveal = self
-                .layout()
-                .and_then(|layout| layout.viewport_anchor(self.scroll))
-                .map(|anchor| Reveal::Source(anchor, true));
+            if self.reveal.is_none() {
+                self.reveal = self
+                    .layout()
+                    .and_then(|layout| layout.viewport_anchor(self.scroll))
+                    .map(|anchor| Reveal::Source(anchor, true));
+            }
             self.dark = dark;
             self.theme = if dark { Theme::dark() } else { Theme::light() };
             self.reset_layout();

@@ -13,7 +13,7 @@ extern "C" {
 #define JADE_MARKDOWN_API __declspec(dllimport)
 #endif
 #define JADE_MARKDOWN_CALL __cdecl
-#define JADE_MARKDOWN_ABI_VERSION UINT32_C(0x00010000)
+#define JADE_MARKDOWN_ABI_VERSION UINT32_C(0x00010001)
 
 typedef struct JadeMarkdownView JadeMarkdownView;
 typedef int32_t JadeMarkdownStatus;
@@ -22,13 +22,15 @@ enum {
     JADE_MARKDOWN_OK = 0,
     JADE_MARKDOWN_NO_SELECTION = 1,
     JADE_MARKDOWN_BUFFER_TOO_SMALL = 2,
+    JADE_MARKDOWN_QUEUED = 3,
     JADE_MARKDOWN_INVALID_ARGUMENT = -1,
     JADE_MARKDOWN_WIN32_ERROR = -2,
     JADE_MARKDOWN_WRONG_THREAD = -3,
     JADE_MARKDOWN_WINDOW_DESTROYED = -4,
     JADE_MARKDOWN_BUSY = -5,
     JADE_MARKDOWN_INVALID_UTF8 = -6,
-    JADE_MARKDOWN_INTERNAL_ERROR = -7
+    JADE_MARKDOWN_INTERNAL_ERROR = -7,
+    JADE_MARKDOWN_STALE_DOCUMENT = -8
 };
 
 enum {
@@ -42,6 +44,22 @@ enum {
 typedef void (JADE_MARKDOWN_CALL *JadeMarkdownEventHandler)(
     void *context, uint32_t event, const char *target, size_t target_length,
     const char *alt_text, size_t alt_length);
+
+typedef struct JadeMarkdownHeadingInfo {
+    size_t block;
+    uint32_t level;
+    uint32_t has_source_range;
+    size_t source_start;
+    size_t source_end;
+} JadeMarkdownHeadingInfo;
+
+/* info and title are borrowed for one synchronous call. title is UTF-8, with
+   no required trailing NUL. Copy needed values before returning. Revision and
+   block address the same document on the same view, never another view. Do not
+   destroy the view or unwind out of this callback. */
+typedef void (JADE_MARKDOWN_CALL *JadeMarkdownOutlineVisitor)(
+    void *context, uint64_t revision, const JadeMarkdownHeadingInfo *info,
+    const char *title, size_t title_length);
 
 JADE_MARKDOWN_API uint32_t JADE_MARKDOWN_CALL jade_markdown_abi_version(void);
 
@@ -66,6 +84,20 @@ jade_markdown_destroy(JadeMarkdownView *view);
 JADE_MARKDOWN_API JadeMarkdownStatus JADE_MARKDOWN_CALL
 jade_markdown_set_document(JadeMarkdownView *view, const char *markdown, size_t markdown_length,
                            const WCHAR *image_root, size_t image_root_length);
+/* The document is parsed when set_document returns OK. Visit its headings in
+   document order without layout; NULL visitor only reads the revision. The
+   revision is written before callbacks. Source ranges, when present, are
+   half-open UTF-8 offsets in the supplied Markdown bytes. */
+JADE_MARKDOWN_API JadeMarkdownStatus JADE_MARKDOWN_CALL
+jade_markdown_visit_outline(JadeMarkdownView *view, JadeMarkdownOutlineVisitor visitor,
+                            void *context, uint64_t *out_revision);
+
+/* Scroll in the host view with a revision and block from an outline snapshot.
+   QUEUED means accepted; the normal message pump completes it when measured.
+   STALE_DOCUMENT means set_document has replaced that snapshot. */
+JADE_MARKDOWN_API JadeMarkdownStatus JADE_MARKDOWN_CALL
+jade_markdown_scroll_to_heading(JadeMarkdownView *view, uint64_t revision, size_t block);
+
 JADE_MARKDOWN_API JadeMarkdownStatus JADE_MARKDOWN_CALL
 jade_markdown_set_dark_mode(JadeMarkdownView *view, int32_t enabled);
 JADE_MARKDOWN_API JadeMarkdownStatus JADE_MARKDOWN_CALL

@@ -1,6 +1,6 @@
 //! Renderer-independent Markdown document model.
 use pulldown_cmark::Alignment;
-use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
+use std::{ops::Range, sync::{atomic::{AtomicUsize, Ordering}, Arc}};
 
 /// Owned Markdown document. Parse again only when the source changes.
 #[derive(Clone, Debug, Default)]
@@ -60,10 +60,16 @@ pub(crate) struct ImageSpec {
 pub(crate) enum Kind {
     #[default]
     Paragraph,
-    Heading(u8),
+    Heading(Heading),
     Code,
     Rule,
     Image(ImageSpec),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Heading {
+    pub level: u8,
+    pub source_range: Option<Range<usize>>,
 }
 
 #[derive(Clone, Debug)]

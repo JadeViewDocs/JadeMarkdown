@@ -173,7 +173,7 @@ pub(crate) fn links(body: &SharedBlock) -> impl Iterator<Item = Link<'_>> {
 
 fn basic_role(body: &SharedBlock) -> Role {
     match &body.kind {
-        Kind::Heading(level) => Role::Heading { level: *level },
+        Kind::Heading(heading) => Role::Heading { level: heading.level },
         Kind::Code => Role::CodeBlock,
         Kind::Rule => Role::Separator,
         Kind::Image(_) => Role::Image,
