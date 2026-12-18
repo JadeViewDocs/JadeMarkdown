@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self'; object-src 'none'; base-uri 'none'">
+<title>JadeMarkdown · 在线预览</title>
+<link rel="stylesheet" href="./style.css">
+<main class="workspace">
+  <header class="intro">
+    <p class="eyebrow">JADEMARKDOWN FOR WEB</p>
+    <h1>Markdown 在线预览</h1>
+    <p>在左侧编辑，右侧实时预览。内容只在当前浏览器里处理。</p>
+  </header>
+  <div class="controls">
+    <div class="format" aria-label="Markdown 格式">
+      <button type="button" data-format="heading" title="二级标题">H2</button>
+      <button type="button" data-format="bold" title="加粗" aria-label="加粗"><b>B</b></button>
+      <button type="button" data-format="italic" title="斜体" aria-label="斜体"><i>I</i></button>
+      <button type="button" data-format="bullet">列表</button>
+      <button type="button" data-format="code">行内代码</button>
+      <button type="button" id="undo">撤销</button>
+      <button type="button" id="redo">重做</button>
+    </div>
+    <div class="views" role="group" aria-label="视图">
+      <button type="button" data-view="source" aria-pressed="false">源码</button>
+      <button type="button" data-view="split" aria-pressed="true">双栏</button>
+      <button type="button" data-view="preview" aria-pressed="false">预览</button>
+    </div>
+  </div>
+  <div id="panes" class="panes" data-mode="split">
+    <section class="source-pane">
+      <label for="source">Markdown 源码</label>
+      <textarea id="source" aria-describedby="status" spellcheck="false" wrap="soft" disabled></textarea>
+    </section>
+    <section class="preview-pane" aria-label="预览">
+      <span class="pane-label">实时预览</span>
+      <article id="preview" tabindex="0" aria-label="解析后的 Markdown"></article>
+    </section>
+  </div>
+  <details class="outline">
+    <summary>文档大纲</summary>
+    <nav id="outline" aria-label="文档大纲"></nav>
+  </details>
+  <p id="status" role="status">正在载入 Markdown 引擎…</p>
+</main>
+<script type="module" src="./main.mjs"></script>
+</html>
