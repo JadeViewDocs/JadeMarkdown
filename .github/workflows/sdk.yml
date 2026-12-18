@@ -11,7 +11,12 @@ on:
       - 'platform/**'
       - 'examples/**'
       - 'tools/release/**'
+      - 'tests/fixtures/sdk-load/**'
   workflow_dispatch:
+    inputs:
+      verify_release_tag:
+        description: Optional existing tag; use its archived SDKs without rebuilding
+        type: string
   push:
     tags: ['v*']
 
@@ -28,6 +33,11 @@ jobs:
     outputs:
       label: ${{ steps.version.outputs.label }}
       tag: ${{ steps.version.outputs.tag }}
+      source_run: ${{ steps.version.outputs.source_run }}
+      source_sha: ${{ steps.version.outputs.source_sha }}
+    permissions:
+      actions: read
+      contents: read
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -36,9 +46,35 @@ jobs:
       - name: Generate version notes and Rust source SDK
         id: version
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.verify_release_tag }}
+          PR_HEAD: ${{ github.head_ref }}
+          PR_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
           set -euo pipefail
           python3 tools/release/test_changelog.py
+          # A same-repository verification PR can replay exact tagged artifacts without dispatch access.
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$PR_REPO" == "$GITHUB_REPOSITORY" && "$PR_HEAD" == verify/sdk-artifacts-v* ]]; then
+            REQUESTED_TAG="${PR_HEAD#verify/sdk-artifacts-}"
+          fi
+          if [[ -n "$REQUESTED_TAG" ]]; then
+            [[ "$REQUESTED_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[[:alnum:].-]+)?$ ]]
+            source_sha="$(git rev-parse "refs/tags/$REQUESTED_TAG^{commit}")"
+            git merge-base --is-ancestor "$source_sha" refs/remotes/origin/main
+            run_json="$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/sdk.yml/runs" \
+              -f branch="$REQUESTED_TAG" -f event=push -f status=success -f per_page=30)"
+            source_run="$(jq -r --arg tag "$REQUESTED_TAG" --arg sha "$source_sha" \
+              '[.workflow_runs[] | select(.head_branch == $tag and .head_sha == $sha and .conclusion == "success")][0].id // empty' <<<"$run_json")"
+            [[ "$source_run" =~ ^[0-9]+$ ]]
+            {
+              echo "label=$REQUESTED_TAG"
+              echo "source_run=$source_run"
+              echo "source_sha=$source_sha"
+            } >> "$GITHUB_OUTPUT"
+            echo "Verifying $REQUESTED_TAG at $source_sha using original artifacts from Actions run $source_run." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           version=preview
           label="preview-${GITHUB_SHA:0:12}"
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
@@ -56,6 +92,7 @@ jobs:
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then echo "tag=$version" >> "$GITHUB_OUTPUT"; fi
           echo "label=$label" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: steps.version.outputs.source_run == ''
         with:
           name: JadeMarkdown-source-and-notes-${{ steps.version.outputs.label }}
           path: dist/
@@ -70,19 +107,26 @@ jobs:
     runs-on: ${{ matrix.os }}
     permissions:
       actions: read
+      contents: read
     steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: JadeMarkdown-source-and-notes-${{ needs.version.outputs.label }}
           path: jade-sdk-download
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.version.outputs.source_run || github.run_id }}
       - name: Install Ubuntu Skia system libraries
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libfontconfig1-dev libfreetype-dev
-      - name: Verify a downstream Cargo consumer against the actual source archive
+      - name: Open and render shared Markdown from the archived Rust SDK
         shell: bash
         run: |
+          set -euo pipefail
           work="$(mktemp -d)"
           python -m zipfile -e jade-sdk-download/JadeMarkdown-Rust-*.zip "$work"
           manifest_dir="$work/jade-consumer"
@@ -96,34 +140,26 @@ jobs:
           edition = "2021"
           [dependencies]
           jade-markdown = { path = "../JadeMarkdown", features = [$features] }
+          skia-safe = { version = "=0.159.0", default-features = false }
           EOF
-          cat > "$manifest_dir/src/main.rs" <<'EOF'
-          fn main() {
-              let _ = jade_markdown::Renderer::default();
-              #[cfg(target_os = "windows")]
-              {
-                  use jade_markdown::{accessibility, platform, windows};
-                  let _: accessibility::windows::Mailbox = platform::windows::accessibility::Mailbox::default();
-                  let _: fn(isize, &str) -> std::io::Result<()> = platform::windows::clipboard::copy_text;
-                  assert!(std::ptr::fn_addr_eq(
-                      windows::clipboard::copy_text as fn(isize, &str) -> std::io::Result<()>,
-                      platform::windows::clipboard::copy_text as fn(isize, &str) -> std::io::Result<()>,
-                  ));
-              }
-              #[cfg(target_os = "linux")]
-              {
-                  use jade_markdown::{accessibility, platform};
-                  let _: Option<accessibility::linux::Bridge> = None::<platform::linux::accessibility::Bridge>;
-              }
-          }
-          EOF
+          cp tools/release/sdk-load.rs "$manifest_dir/src/main.rs"
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-          cargo run --manifest-path "$manifest_dir/Cargo.toml"
+          mkdir -p dist/sdk-evidence
+          cargo run --manifest-path "$manifest_dir/Cargo.toml" -- \
+            "$PWD/tests/fixtures/sdk-load/document.md" "$PWD/dist/sdk-evidence/document.png"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sdk-load-rust-${{ matrix.os }}
+          path: dist/sdk-evidence/document.png
+          if-no-files-found: error
 
   windows:
     needs: version
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
+    permissions:
+      actions: read
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -138,7 +174,26 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - name: Compile and package the Windows C SDK
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: needs.version.outputs.source_run != ''
+        with:
+          name: JadeMarkdown-Windows-${{ matrix.arch }}-${{ needs.version.outputs.label }}
+          path: exact-windows-sdk
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.version.outputs.source_run }}
+      - name: Load Markdown from the original Windows release ZIP
+        if: needs.version.outputs.source_run != ''
+        env:
+          SDK_ARCH: ${{ matrix.arch }}
+          SDK_LABEL: ${{ needs.version.outputs.label }}
+        shell: pwsh
+        run: |
+          $package = "exact-windows-sdk/JadeMarkdown-Windows-$env:SDK_ARCH-$env:SDK_LABEL.zip"
+          $extracted = Join-Path $env:RUNNER_TEMP 'jade-exact-sdk'
+          Expand-Archive -LiteralPath $package -DestinationPath $extracted
+          ./tools/release/windows.ps1 -Architecture $env:SDK_ARCH -Label $env:SDK_LABEL -LibraryDirectory $extracted -VerifyOnly
+      - name: Compile, load Markdown, and package the Windows C SDK
+        if: needs.version.outputs.source_run == ''
         env:
           SDK_ARCH: ${{ matrix.arch }}
           SDK_LABEL: ${{ needs.version.outputs.label }}
@@ -151,9 +206,16 @@ jobs:
           }
           ./tools/release/windows.ps1 -Architecture $env:SDK_ARCH -Label $env:SDK_LABEL
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: needs.version.outputs.source_run == ''
         with:
           name: JadeMarkdown-Windows-${{ matrix.arch }}-${{ needs.version.outputs.label }}
           path: dist/JadeMarkdown-Windows-${{ matrix.arch }}-${{ needs.version.outputs.label }}.zip
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sdk-load-windows-${{ matrix.arch }}
+          path: dist/sdk-evidence/windows-${{ matrix.arch }}/document.png
           if-no-files-found: error
 
   android:
@@ -163,7 +225,9 @@ jobs:
       actions: read
     uses: ./.github/workflows/android.yml
     with:
-      mode: sdk
+      mode: ${{ needs.version.outputs.source_run != '' && 'sdk-existing' || 'sdk' }}
+      run_id: ${{ needs.version.outputs.source_run }}
+      source_sha: ${{ needs.version.outputs.source_sha }}
       artifact_name: JadeMarkdown-Android-${{ needs.version.outputs.label }}
 
   apple:
@@ -173,18 +237,43 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
       IPHONEOS_DEPLOYMENT_TARGET: "16.0"
     timeout-minutes: 60
+    permissions:
+      actions: read
+      contents: read
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - name: Build and check local Swift SDK
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: needs.version.outputs.source_run != ''
+        with:
+          name: JadeMarkdown-Apple-${{ needs.version.outputs.label }}
+          path: exact-apple-sdk
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.version.outputs.source_run }}
+      - name: Load Markdown from the original Apple release ZIP
+        if: needs.version.outputs.source_run != ''
+        env:
+          SDK_LABEL: ${{ needs.version.outputs.label }}
+        run: bash tools/release/apple-smoke.sh "exact-apple-sdk/JadeMarkdown-Apple-$SDK_LABEL.zip" dist/sdk-evidence/apple
+      - name: Build and load Markdown through the new Swift SDK
+        if: needs.version.outputs.source_run == ''
         env:
           SDK_LABEL: ${{ needs.version.outputs.label }}
         run: bash tools/release/apple.sh "$SDK_LABEL"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: needs.version.outputs.source_run == ''
         with:
           name: JadeMarkdown-Apple-${{ needs.version.outputs.label }}
           path: dist/JadeMarkdown-Apple-${{ needs.version.outputs.label }}.zip
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sdk-load-apple
+          path: |
+            dist/sdk-evidence/apple/macos.png
+            dist/sdk-evidence/apple/ios-simulator.png
           if-no-files-found: error
 
   release-draft:

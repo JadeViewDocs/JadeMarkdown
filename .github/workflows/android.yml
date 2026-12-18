@@ -3,21 +3,37 @@ on:
   workflow_call:
     inputs:
       mode:
-        description: 'SDK workflow: dual-ABI AAR only, no APKs or emulator'
+        description: 'sdk builds and tests a new AAR; sdk-existing tests a previously packaged AAR'
         type: string
         required: true
       artifact_name:
         type: string
         required: true
+      run_id:
+        description: Completed tag SDK run for sdk-existing
+        type: string
+        required: false
+      source_sha:
+        description: Expected immutable tag commit for sdk-existing
+        type: string
+        required: false
   workflow_dispatch:
     inputs:
       mode:
-        description: 'smoke: boot then x86_64 only; package: dual ABI without device; reuse: previously saved test APKs'
+        description: 'smoke: demo; package: dual ABI; reuse: saved test APKs; sdk-existing: test exact AAR'
         type: choice
-        options: [smoke, package, reuse]
+        options: [smoke, package, reuse, sdk-existing]
         default: smoke
       run_id:
-        description: 'For reuse only: trusted Android workflow run in this private repository'
+        description: 'Completed run ID for reuse or sdk-existing'
+        type: string
+        required: false
+      source_sha:
+        description: Expected immutable tag commit for sdk-existing
+        type: string
+        required: false
+      artifact_name:
+        description: Exact tag AAR artifact name for sdk-existing
         type: string
         required: false
   push:
@@ -30,9 +46,9 @@ permissions:
 jobs:
   native:
     # An ordinary code change must never start an expensive rebuild on this branch.
-    if: inputs.mode == 'sdk' || github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[android-smoke]')
+    if: inputs.mode == 'sdk' || inputs.mode == 'sdk-existing' || github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[android-smoke]')
     runs-on: ubuntu-24.04
-    timeout-minutes: 18
+    timeout-minutes: ${{ inputs.mode == 'sdk' && 30 || 18 }}
     env:
       MODE: ${{ inputs.mode || 'smoke' }}
       CARGO_TERM_COLOR: never
@@ -57,9 +73,30 @@ jobs:
           gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name android-test-apks --dir examples/android/build/outputs/apk
           cd examples/android/build/outputs/apk
           sha256sum -c SHA256SUMS
+      - name: Resolve the exact release AAR from the completed tag build
+        if: env.MODE == 'sdk-existing'
+        env:
+          RUN_ID: ${{ inputs.run_id }}
+          EXPECTED_SHA: ${{ inputs.source_sha }}
+          ARTIFACT_NAME: ${{ inputs.artifact_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]+$ && "$EXPECTED_SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$ARTIFACT_NAME" =~ ^JadeMarkdown-Android-v[0-9][0-9A-Za-z.+-]*$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" |
+            jq -e --arg sha "$EXPECTED_SHA" '
+              .head_sha == $sha and .status == "completed" and .conclusion == "success" and
+              .event == "push" and .name == "Developer SDKs" and
+              (.path | split("@")[0]) == ".github/workflows/sdk.yml"
+            '
+          output="$RUNNER_TEMP/jade-packaged-android"
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$ARTIFACT_NAME" --dir "$output"
+          test -s "$output/library-release.aar"
+          echo "JADE_EXISTING_AAR=$output/library-release.aar" >> "$GITHUB_ENV"
       - name: Boot API 35 and verify KVM, x86_64 and Package Manager before compiling
         id: boot
-        if: env.MODE != 'package' && env.MODE != 'sdk'
+        if: env.MODE == 'smoke' || env.MODE == 'reuse'
         timeout-minutes: 8
         env:
           JADE_HOSTED_CI: 'true'
@@ -70,10 +107,12 @@ jobs:
         run: |
           set -euo pipefail
           echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
-          targets=x86_64-linux-android
-          if [[ "$MODE" == package || "$MODE" == sdk ]]; then targets+=,aarch64-linux-android; fi
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$targets"
-          test -f "$ANDROID_HOME/ndk/27.3.13750724/source.properties" || "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'ndk;27.3.13750724'
+          if [[ "$MODE" != sdk-existing ]]; then
+            targets=x86_64-linux-android
+            if [[ "$MODE" == package || "$MODE" == sdk ]]; then targets+=,aarch64-linux-android; fi
+            rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$targets"
+            test -f "$ANDROID_HOME/ndk/27.3.13750724/source.properties" || "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'ndk;27.3.13750724'
+          fi
           test -f "$ANDROID_HOME/platforms/android-35/android.jar" || "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'platforms;android-35'
           test -x "$ANDROID_HOME/build-tools/35.0.0/zipalign" || "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'build-tools;35.0.0'
           cd "$RUNNER_TEMP"
@@ -82,7 +121,7 @@ jobs:
           unzip -q gradle.zip
           echo "$RUNNER_TEMP/gradle-8.13/bin" >> "$GITHUB_PATH"
       - name: Build only the requested ABIs
-        if: env.MODE != 'reuse'
+        if: env.MODE != 'reuse' && env.MODE != 'sdk-existing'
         run: |
           if [[ "$MODE" == sdk ]]; then
             gradle -p platform/android --no-daemon --max-workers=2 --console=plain :library:assembleRelease
@@ -97,7 +136,7 @@ jobs:
           cd examples/android/build/outputs/apk
           sha256sum debug/demo-debug.apk androidTest/debug/demo-debug-androidTest.apk > SHA256SUMS
       - name: Save the two APKs before any on-device test
-        if: env.MODE != 'reuse' && env.MODE != 'sdk'
+        if: env.MODE == 'smoke' || env.MODE == 'package'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: android-test-apks
@@ -108,7 +147,7 @@ jobs:
           if-no-files-found: error
           retention-days: 3
       - name: Verify ELF, JNI, CPU prebuilt and 16 KiB APK packaging
-        if: env.MODE != 'reuse'
+        if: env.MODE != 'reuse' && env.MODE != 'sdk-existing'
         shell: bash
         run: |
           set -euo pipefail
@@ -121,11 +160,22 @@ jobs:
           "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 examples/android/build/outputs/apk/debug/demo-debug.apk > platform/android/build/evidence/zipalign.txt
           tail -1 platform/android/build/evidence/zipalign.txt
       - name: Exercise the running Android device
-        if: env.MODE != 'package' && env.MODE != 'sdk'
+        if: env.MODE == 'smoke' || env.MODE == 'reuse'
         timeout-minutes: 4
         run: bash platform/android/ci/emulator.sh smoke
+      - name: Boot x86_64 emulator for the release AAR
+        id: sdk_boot
+        if: env.MODE == 'sdk' || env.MODE == 'sdk-existing'
+        timeout-minutes: 8
+        env:
+          JADE_HOSTED_CI: 'true'
+        run: bash platform/android/ci/emulator.sh boot
+      - name: Load and read back Markdown through the exact release AAR
+        if: env.MODE == 'sdk' || env.MODE == 'sdk-existing'
+        timeout-minutes: 8
+        run: bash platform/android/ci/sdk-consumer-smoke.sh "${JADE_EXISTING_AAR:-}"
       - name: Stop this job's emulator
-        if: always() && steps.boot.outcome == 'success'
+        if: always() && (steps.boot.outcome == 'success' || steps.sdk_boot.outcome == 'success')
         run: bash platform/android/ci/emulator.sh stop
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
@@ -133,6 +183,15 @@ jobs:
           name: android-evidence
           path: platform/android/build/evidence/
           if-no-files-found: ignore
+          retention-days: 3
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: success() && (env.MODE == 'sdk' || env.MODE == 'sdk-existing')
+        with:
+          name: sdk-load-android-x86_64
+          path: |
+            platform/android/build/evidence/sdk-load-android-x86_64.png
+            platform/android/build/evidence/sdk-release-aar.sha256
+          if-no-files-found: error
           retention-days: 3
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: success() && (env.MODE == 'package' || env.MODE == 'sdk')
