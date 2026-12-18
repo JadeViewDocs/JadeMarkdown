@@ -30,6 +30,8 @@ mod accessibility;
 mod frame;
 #[path = "input.rs"]
 mod input;
+#[path = "split_scroll.rs"]
+mod split_scroll;
 #[path = "view_menu.rs"]
 mod view_menu;
 use frame::positions;
@@ -127,6 +129,10 @@ struct App {
     #[cfg(feature = "editor-toolbar")]
     format_buttons: std::cell::Cell<Option<(input::FormatStamp, input::FormatButtons)>>,
     drag_after_scroll: bool,
+    scroll_drag: Option<split_scroll::ScrollDrag>,
+    scroll_sync: Option<split_scroll::ScrollSync>,
+    scroll_to_end: Option<Target>,
+    last_scroll_leader: Target,
     split_ratio: f32,
     divider_drag: Option<f32>,
     preview_selection: Option<(TextPosition, TextPosition)>,
@@ -215,6 +221,10 @@ impl App {
             #[cfg(feature = "editor-toolbar")]
             format_buttons: std::cell::Cell::new(None),
             drag_after_scroll: false,
+            scroll_drag: None,
+            scroll_sync: None,
+            scroll_to_end: None,
+            last_scroll_leader: Target::Source,
             split_ratio: 0.49,
             divider_drag: None,
             preview_selection: None,
@@ -392,6 +402,16 @@ impl App {
         self.drag = None;
         self.drag_after_scroll = false;
         self.divider_drag = None;
+        self.scroll_drag = None;
+        self.scroll_to_end = None;
+        self.scroll_sync = None;
+        if mode == Mode::Split {
+            self.request_scroll_sync(if previous.has_source() {
+                Target::Source
+            } else {
+                Target::Rich
+            });
+        }
         self.update_cursor();
         self.update_title();
         self.redraw();
@@ -421,11 +441,13 @@ impl App {
         let Some(path) = files::open_dialog() else {
             return;
         };
-        let loaded = fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| {
-            let version = files::FileVersion::from_bytes(&bytes).map_err(|e| e.to_string())?;
-            let editor = Editor::from_utf8(bytes).map_err(|e| e.to_string())?;
-            Ok((editor, version))
-        });
+        let loaded = fs::read(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| {
+                let version = files::FileVersion::from_bytes(&bytes).map_err(|e| e.to_string())?;
+                let editor = Editor::from_utf8(bytes).map_err(|e| e.to_string())?;
+                Ok((editor, version))
+            });
         match loaded {
             Ok((editor, version)) if !editor.source().contains('\0') => {
                 self.file = Some(path);
@@ -515,6 +537,8 @@ impl ApplicationHandler<Wake> for App {
         match event {
             WindowEvent::CloseRequested if self.confirm_discard() => el.exit(),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                self.prepare_scroll_reflow();
+                self.scroll_drag = None;
                 self.displayed = None;
                 self.redraw();
             }

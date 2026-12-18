@@ -16,6 +16,10 @@ use winit::{
 fn native_entry_uses_one_renderer_for_source_preview_and_visual() {
     let original = "\u{feff}# 本机验证\r\n\r\n普通😀 **粗体**。\n\n|a|b|\n|-|-|\n|1|2|  \n\n"
         .to_owned()
+        + &"前置内容，用来把同步夹具放到下一屏。\n\n".repeat(28)
+        + "## 滚动同步标题\n\n"
+        + &"长行在左右不同宽度时独立折行，仍用原始文本定位。".repeat(50)
+        + "\n\n| 标题 | 值 |\n|---|---|\n| 首行值 | a |\n| 目标行 | b |\n| 尾行值 | c |\n\n"
         + &"另外一段 Markdown。\n\n".repeat(90)
         + "\t缩进和尾空格  \r\n\r\n";
     let el = EventLoop::<Wake>::with_user_event()
@@ -103,6 +107,138 @@ fn glyph(root: &App, target: Target, bytes: Range<usize>) -> Rect {
         .next()
         .unwrap()
         .with_offset((area.left, area.top - scroll))
+}
+
+fn settle(root: &mut App) {
+    for _ in 0..96 {
+        root.draw().unwrap();
+        if root.page.as_ref().is_none_or(|p| p.ready())
+            && root.source_page.as_ref().is_none_or(|p| p.ready())
+            && root.scroll_sync.is_none()
+            && root.scroll_to_end.is_none()
+        {
+            return;
+        }
+    }
+    panic!("after 96 redraws the test fixture is not fully measured and synchronized");
+}
+
+fn wheel(root: &mut App, el: &ActiveEventLoop, pane: Target, wanted: f32) {
+    let v = root.viewport().unwrap();
+    let area = if pane == Target::Source {
+        v.source.unwrap()
+    } else {
+        v.area
+    };
+    point(root, el, area.center_x(), area.top + 90.);
+    let diff = (root.pane_scroll(pane) - wanted) * v.scale;
+    event(
+        root,
+        el,
+        WindowEvent::MouseWheel {
+            device_id: DeviceId::dummy(),
+            delta: MouseScrollDelta::PixelDelta(PhysicalPosition::new(0., diff.into())),
+            phase: winit::event::TouchPhase::Moved,
+        },
+    );
+    settle(root);
+}
+
+fn source_line(root: &App, raw: usize) -> Rect {
+    App::source_caret(root.source_page.as_ref().unwrap(), raw).unwrap()
+}
+
+fn synchronized_scroll(root: &mut App, el: &ActiveEventLoop) {
+    settle(root);
+    let initial = root.editor.selection();
+    let marker = root.editor.source().find("## 滚动同步标题").unwrap();
+    let rich_heading = |app: &App| {
+        let p = app.page.as_ref().unwrap();
+        p.layout()
+            .unwrap()
+            .block_top(p.projection.block_at_source(marker).unwrap())
+            .unwrap()
+    };
+    wheel(
+        root,
+        el,
+        Target::Source,
+        source_line(root, marker).top - 10.,
+    );
+    assert!((root.rich_scroll + 12. - rich_heading(root)).abs() < 26.);
+    wheel(root, el, Target::Rich, rich_heading(root) - 10.);
+    assert!((root.source_scroll + 12. - source_line(root, marker).top).abs() < 24.);
+
+    // Align within a wrapped paragraph, not its beginning or whole-document percent.
+    let raw = root.editor.source().find("长行在").unwrap()
+        + "长行在左右不同宽度时独立折行，仍用原始文本定位。".len() * 27;
+    let layout_pos = |app: &App, byte| {
+        let p = app.page.as_ref().unwrap();
+        let pos = p
+            .projection
+            .position_at(byte)
+            .unwrap()
+            .reader_position(0)
+            .unwrap();
+        p.layout()
+            .unwrap()
+            .selection_caret_line(pos, false)
+            .unwrap()
+    };
+    wheel(root, el, Target::Source, source_line(root, raw).top - 11.);
+    assert!((root.rich_scroll + 12. - layout_pos(root, raw).top).abs() < 57.);
+
+    // Measure a real table row and verify it aligns with its Markdown line,
+    // not the row delimiter or the block's approximate start.
+    let row = root.editor.source().find("| 目标行").unwrap();
+    let table_row = |app: &App| {
+        let p = app.page.as_ref().unwrap();
+        let block = p.projection.block_at_source(row).unwrap();
+        assert_eq!(p.projection.table_row_source(block, 2), Some(row));
+        p.layout()
+            .unwrap()
+            .editor_table_row_bounds(block, 2)
+            .unwrap()
+    };
+    wheel(root, el, Target::Source, source_line(root, row).top - 10.);
+    assert!((root.rich_scroll + 12. - table_row(root).start).abs() < 20.);
+    wheel(root, el, Target::Rich, table_row(root).start - 10.);
+    assert!((root.source_scroll + 12. - source_line(root, row).top).abs() < 23.);
+
+    // Width changes re-anchor both layouts from the same source row.
+    let v = root.viewport().unwrap();
+    point(root, el, v.area.left, v.area.top + 100.);
+    mouse(root, el, ElementState::Pressed);
+    point(root, el, v.area.left + 135., v.area.top + 100.);
+    mouse(root, el, ElementState::Released);
+    settle(root);
+    let after = root.viewport().unwrap();
+    assert!(after.area.left > v.area.left);
+    assert!((root.rich_scroll + 12. - table_row(root).start).abs() < 24.);
+    assert!((root.source_scroll + 12. - source_line(root, row).top).abs() < 24.);
+    // Send actual application mouse down/move/up handling to both painted thumbs.
+    for target in [Target::Source, Target::Rich] {
+        let old = (root.source_scroll, root.rich_scroll);
+        let bar = root
+            .pane_scrollbar(root.viewport().unwrap(), target)
+            .unwrap();
+        point(root, el, bar.thumb.center_x(), bar.thumb.center_y());
+        mouse(root, el, ElementState::Pressed);
+        assert!(root.scroll_drag.is_some() && root.drag.is_none());
+        point(root, el, bar.thumb.center_x(), bar.thumb.center_y() - 51.);
+        mouse(root, el, ElementState::Released);
+        settle(root);
+        assert!(root.source_scroll < old.0 && root.rich_scroll < old.1);
+        assert!(root.scroll_drag.is_none());
+        wheel(root, el, Target::Rich, table_row(root).start - 10.);
+    }
+    assert_eq!(root.editor.selection(), initial);
+    point(root, el, after.area.left, after.area.top + 100.);
+    mouse(root, el, ElementState::Pressed);
+    point(root, el, v.area.left, v.area.top + 100.);
+    mouse(root, el, ElementState::Released);
+    wheel(root, el, Target::Source, 0.);
+    assert_eq!((root.source_scroll, root.rich_scroll), (0., 0.));
 }
 
 fn colors(root: &mut App, rect: Rect) -> usize {
@@ -273,10 +409,9 @@ impl ApplicationHandler<Wake> for Test {
             },
         );
         root.draw().unwrap();
-        assert!(root.rich_scroll > 50.);
-        assert_eq!(root.source_scroll, 0.);
-        root.rich_scroll = 0.;
-        root.draw().unwrap();
+        assert!(root.rich_scroll > 50. && root.source_scroll > 50.);
+        assert!(root.scroll_sync.is_none());
+        synchronized_scroll(root, el);
 
         // Source and preview selection copy different projections, while the preview cannot mutate.
         let s = Selection {
@@ -337,6 +472,19 @@ impl ApplicationHandler<Wake> for Test {
             .unwrap();
         root.draw().unwrap();
         assert!(root.source_page.is_none());
+        root.select_everything();
+        assert!(root.copy_value().unwrap().contains("目标行"));
+        root.line_edge(false, true, false);
+        assert_eq!(
+            root.editor.selection().focus,
+            root.editor.source().find("本机验证").unwrap()
+        );
+        root.editor
+            .set_selection(Selection::caret(span.end))
+            .unwrap();
+        root.line_edge(false, false, false);
+        assert_eq!(root.editor.selection().focus, selected.focus);
+        root.draw().unwrap();
         let visual_emoji = glyph(root, Target::Rich, span.clone());
         assert!(colors(root, visual_emoji) > 5);
         let first = root.editor.source().find("粗体").unwrap();
@@ -416,6 +564,20 @@ impl ApplicationHandler<Wake> for Test {
         assert!(root.page.is_some());
         assert!(!root.editable());
         assert!(!root.toolbar_state().enabled(Button::Save));
+        assert!(root.read_navigation(winit::keyboard::NamedKey::PageDown));
+        settle(root);
+        assert!(root.rich_scroll > 100.);
+        assert!(root.read_navigation(winit::keyboard::NamedKey::End));
+        settle(root);
+        let viewport = root.viewport().unwrap();
+        let layout = root.page.as_ref().unwrap().layout().unwrap();
+        assert_eq!(
+            root.rich_scroll,
+            super::split_scroll::scroll_max(layout, viewport.area.height())
+        );
+        assert!(root.read_navigation(winit::keyboard::NamedKey::Home));
+        settle(root);
+        assert_eq!(root.rich_scroll, 0.);
         #[cfg(feature = "editor-toolbar")]
         assert!(!root.toolbar_state().enabled(Button::Formats));
         root.format(MarkdownCommand::Heading(1));

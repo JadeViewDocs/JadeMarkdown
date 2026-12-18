@@ -145,6 +145,7 @@ impl App {
             .filter(|&b| toolbar.enabled(b))
             .map(command_id);
         let is_editable = self.editable();
+        let rich_selection = self.rich_selection();
         let bridge = self.accessibility.as_mut().unwrap();
         let project =
             |area: jade_markdown::skia::Rect, scroll: f32, content_bottom: f32| Projection {
@@ -197,13 +198,7 @@ impl App {
                 } else {
                     "可视化编辑"
                 },
-                selection: if rich_read_only {
-                    self.preview_selection
-                } else {
-                    positions(self.editor.selection(), |at| {
-                        page.projection.position_at(at)
-                    })
-                },
+                selection: rich_selection,
                 generation: page.generation,
                 writable: !rich_read_only && is_editable,
                 source_value: None,

@@ -1,5 +1,4 @@
 use super::{
-    positions,
     view::{self, Button, ToolbarState, Viewport},
     App, Drag, Mode, Target,
 };
@@ -127,10 +126,13 @@ impl App {
         if let Some(grab) = self.divider_drag {
             let next = view.divider_ratio(self.pointer[0] - grab);
             if self.split_ratio != next {
+                self.prepare_scroll_reflow();
                 self.split_ratio = next;
                 self.displayed = None;
                 self.redraw();
             }
+        } else if self.scroll_drag.is_some() {
+            self.move_scroll_drag();
         } else {
             self.update_drag();
         }
@@ -143,6 +145,15 @@ impl App {
                 || self.viewport().is_some_and(|v| v.divider_hit(self.pointer))
             {
                 CursorIcon::EwResize
+            } else if self.scroll_drag.is_some()
+                || self.viewport().is_some_and(|v| {
+                    [Target::Source, Target::Rich].into_iter().any(|p| {
+                        self.pane_scrollbar(v, p)
+                            .is_some_and(|bar| bar.hit(self.pointer))
+                    })
+                })
+            {
+                CursorIcon::Default
             } else if self.viewport().and_then(|v| self.area_at(v)).is_some() {
                 CursorIcon::Text
             } else {
@@ -156,6 +167,7 @@ impl App {
         self.drag = None;
         self.drag_after_scroll = false;
         self.divider_drag = None;
+        self.scroll_drag = None;
         self.pressed_button = None;
         self.update_cursor();
     }
@@ -187,6 +199,10 @@ impl App {
         let Some(v) = self.viewport() else {
             return;
         };
+        if self.start_scroll_drag(v) {
+            self.update_cursor();
+            return;
+        }
         if v.divider_hit(self.pointer) {
             self.drag = None;
             self.divider_drag = Some(self.pointer[0] - v.area.left);
@@ -439,12 +455,7 @@ impl App {
             .page
             .as_ref()
             .filter(|p| p.projection.revision() == self.editor.revision())?;
-        let pair = if self.mode.rich_read_only() {
-            self.preview_selection
-        } else {
-            positions(s, |at| page.projection.position_at(at))
-        };
-        let (a, b) = pair.filter(|(a, b)| a != b)?;
+        let (a, b) = self.rich_selection().filter(|(a, b)| a != b)?;
         let text = page
             .projection
             .reader()
@@ -466,12 +477,13 @@ impl App {
     }
 
     pub(super) fn select_everything(&mut self) {
-        if self.editing_source() {
+        if self.editing_source() || self.mode == Mode::Visual {
             let s = Selection {
                 anchor: self.editor.editable_start(),
                 focus: self.editor.source().len(),
             };
             let _ = self.editor.set_selection(s);
+            self.blocked = None;
         } else if self.mode.rich_read_only() {
             self.preview_selection = self
                 .page
@@ -589,8 +601,28 @@ impl App {
         }
     }
 
-    fn line_edge(&mut self, end: bool, whole: bool, extend: bool) {
+    pub(super) fn line_edge(&mut self, end: bool, whole: bool, extend: bool) {
         if !self.editing_source() {
+            let next = self
+                .page
+                .as_ref()
+                .filter(|page| {
+                    self.mode == Mode::Visual
+                        && page.projection.revision() == self.editor.revision()
+                })
+                .and_then(|page| {
+                    if whole {
+                        return page.projection.document_edge(end);
+                    }
+                    let line = self.rich_caret(self.editor.selection().focus)?;
+                    let hit = page
+                        .layout()?
+                        .hit([if end { page.width } else { 0. }, line.center_y()])?;
+                    self.text_at(Target::Rich, hit, end)
+                });
+            if let Some(next) = next {
+                self.set_caret(next, extend);
+            }
             return;
         }
         let next = if whole {
@@ -617,13 +649,40 @@ impl App {
         }
     }
 
+    pub(super) fn read_navigation(&mut self, key: NamedKey) -> bool {
+        if self.active != Target::Rich || !self.mode.rich_read_only() {
+            return false;
+        }
+        let step = self.viewport().map_or(320., |v| v.area.height() * 0.9);
+        match key {
+            NamedKey::ArrowUp => self.scroll_by(Target::Rich, -32.),
+            NamedKey::ArrowDown => self.scroll_by(Target::Rich, 32.),
+            NamedKey::PageUp => self.scroll_by(Target::Rich, -step),
+            NamedKey::PageDown => self.scroll_by(Target::Rich, step),
+            NamedKey::Home => self.scroll_by(Target::Rich, -self.rich_scroll),
+            NamedKey::End => {
+                self.reveal = None;
+                self.scroll_to_end = Some(Target::Rich);
+                self.redraw();
+            }
+            _ => return false,
+        }
+        true
+    }
+
     pub(super) fn scroll_by(&mut self, target: Target, dy: f32) {
         self.reveal = None;
+        self.scroll_to_end = None;
         let wanted = match target {
             Target::Source => &mut self.source_scroll,
             Target::Rich => &mut self.rich_scroll,
         };
-        *wanted = (*wanted + dy).max(0.);
+        let next = (*wanted + dy).max(0.);
+        if !dy.is_finite() || (next - *wanted).abs() < 0.01 {
+            return;
+        }
+        *wanted = next;
+        self.request_scroll_sync(target);
         self.drag_after_scroll = matches!(self.drag, Some(Drag::Edit(p, _)) if p == target)
             || matches!(self.drag, Some(Drag::Preview(_)) if target == Target::Rich);
         self.redraw();
@@ -773,6 +832,9 @@ impl App {
             return;
         }
         if !self.editable() {
+            if let Key::Named(named) = key.logical_key {
+                self.read_navigation(named);
+            }
             return;
         }
         match key.logical_key {

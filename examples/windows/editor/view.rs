@@ -265,11 +265,60 @@ impl<P> Page<P> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct Scrollbar {
+    track: Rect,
+    pub thumb: Rect,
+    max: f32,
+}
+
+impl Scrollbar {
+    pub fn new(area: Rect, scroll: f32, max: f32) -> Option<Self> {
+        if max <= 0. || area.height() < 48. {
+            return None;
+        }
+        // Leave separation from the split divider's own resize hit band.
+        let track = Rect::from_ltrb(
+            area.right - 17.,
+            area.top + 5.,
+            area.right - 7.,
+            area.bottom - 5.,
+        );
+        let height = (track.height() * area.height() / (max + area.height()))
+            .clamp(24., track.height() - 2.);
+        let top = track.top + (track.height() - height) * scroll.clamp(0., max) / max;
+        Some(Self {
+            track,
+            thumb: Rect::from_xywh(track.left + 2., top, 6., height),
+            max,
+        })
+    }
+
+    pub fn hit(self, point: [f32; 2]) -> bool {
+        self.track.contains(Point::new(point[0], point[1]))
+    }
+
+    pub fn on_thumb(self, point: [f32; 2]) -> bool {
+        self.hit(point) && (self.thumb.top..self.thumb.bottom).contains(&point[1])
+    }
+
+    pub fn scroll_at(self, thumb_top: f32) -> f32 {
+        self.max
+            * ((thumb_top - self.track.top) / (self.track.height() - self.thumb.height()))
+                .clamp(0., 1.)
+    }
+
+    fn paint(self, canvas: &Canvas) {
+        canvas.draw_round_rect(self.thumb, 3., 3., &solid(Color::from_rgb(121, 143, 165)));
+    }
+}
+
 pub struct Pane<'a> {
     pub area: Rect,
     pub layout: Option<&'a Layout>,
     pub theme: &'a Theme,
     pub scroll: f32,
+    pub scrollbar: Option<Scrollbar>,
     pub selection: Option<(TextPosition, TextPosition)>,
     pub preedit: Option<([f32; 2], &'a Layout, f32)>,
 }
@@ -615,6 +664,9 @@ fn paint_pane(c: &Canvas, pane: &Pane<'_>, blue: Color) {
         );
     }
     c.restore();
+    if let Some(bar) = pane.scrollbar {
+        bar.paint(c);
+    }
 }
 
 #[cfg(test)]

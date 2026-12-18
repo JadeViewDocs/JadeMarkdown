@@ -29,6 +29,26 @@ impl ViewportAnchor {
         self.block
     }
 
+    /// Leading UTF-16 position and inset of the visible shaped line.
+    #[cfg(feature = "editor")]
+    pub fn editor_line(self) -> Option<(usize, f32)> {
+        if let Some(WithinBlock::Text { offset, inset }) = self.line {
+            Some((offset, inset))
+        } else {
+            None
+        }
+    }
+
+    /// Row and inset of the visible part of a measured table.
+    #[cfg(feature = "editor")]
+    pub fn editor_table_row(self) -> Option<(usize, f32)> {
+        if let Some(WithinBlock::Table { row, inset }) = self.line {
+            Some((row, inset))
+        } else {
+            None
+        }
+    }
+
     /// Rebase an anchor taken from a source block range into the whole document.
     pub fn with_block_base(self, first: usize) -> Option<Self> {
         Some(Self {
@@ -46,6 +66,17 @@ enum WithinBlock {
 }
 
 impl Layout {
+    /// Renderer-local measured geometry, not an estimate for unfinished rows.
+    #[cfg(feature = "editor")]
+    pub fn editor_table_row_bounds(&self, block: usize, row: usize) -> Option<std::ops::Range<f32>> {
+        let item = self.blocks.get(block)?;
+        let Some(Extra::Table(rows)) = &item.extra else {
+            return None;
+        };
+        let rect = rows.get(row)?.rect;
+        Some(item.origin[1] + rect.top..item.origin[1] + rect.bottom)
+    }
+
     pub fn viewport_anchor(&self, y: f32) -> Option<ViewportAnchor> {
         let block = self.block_at(y);
         let paint = self.blocks.get(block)?;

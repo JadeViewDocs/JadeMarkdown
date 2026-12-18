@@ -1,4 +1,5 @@
 use super::{
+    split_scroll::scroll_max,
     view::{self, Page, PaintFrame, Pane, Viewport},
     App, Mode, Presented, Target,
 };
@@ -22,8 +23,7 @@ fn advance<P>(page: &mut Page<P>, renderer: &Renderer, area: Rect, scroll: &mut 
     let desired = *scroll + area.height() + 28.;
     let early = short && page.layout().is_none_or(|l| l.content_bottom() < desired);
     page.advance(renderer, desired, early);
-    let content = page.layout().map_or(0., Layout::content_bottom);
-    *scroll = scroll.min((content + 32. - area.height()).max(0.));
+    *scroll = scroll.min(page.layout().map_or(0., |l| scroll_max(l, area.height())));
 }
 
 fn reveal_y(scroll: &mut f32, height: f32, y: f32) {
@@ -133,6 +133,25 @@ impl App {
             })
     }
 
+    pub(super) fn rich_selection(&self) -> Option<(TextPosition, TextPosition)> {
+        if self.mode.rich_read_only() {
+            return self.preview_selection;
+        }
+        let page = self
+            .page
+            .as_ref()
+            .filter(|p| p.projection.revision() == self.editor.revision())?;
+        let selection = self.editor.selection();
+        if selection.range() == (self.editor.editable_start()..self.editor.source().len()) {
+            return page
+                .projection
+                .reader()
+                .full_selection()
+                .map(|range| (range.anchor, range.focus));
+        }
+        positions(selection, |at| page.projection.position_at(at))
+    }
+
     pub(super) fn draw(&mut self) -> std::io::Result<()> {
         let Some(v) = self.viewport() else {
             return Ok(());
@@ -154,7 +173,11 @@ impl App {
                 Target::Source => {
                     if let Some((area, p)) = v.source.zip(self.source_page.as_ref()) {
                         if let Some(line) = Self::source_caret(p, at) {
+                            let previous = self.source_scroll;
                             reveal_y(&mut self.source_scroll, area.height(), line.bottom);
+                            if self.source_scroll != previous {
+                                self.request_scroll_sync(Target::Source);
+                            }
                             self.reveal = None;
                         } else if p.ready() {
                             self.reveal = None;
@@ -178,15 +201,14 @@ impl App {
             }
         }
 
+        self.apply_scroll_sync(v);
+        let rich_bar = self.pane_scrollbar(v, Target::Rich);
+        let source_bar = self.pane_scrollbar(v, Target::Source);
         let page = self.page.as_ref();
         let source = self.source_page.as_ref();
         let selection = self.editor.selection();
         let source_active = self.editing_source();
-        let selected_rich = if self.mode.rich_read_only() {
-            self.preview_selection
-        } else {
-            page.and_then(|p| positions(selection, |at| p.projection.position_at(at)))
-        };
+        let selected_rich = self.rich_selection();
         let caret_rich = (self.mode == Mode::Visual && self.editable())
             .then(|| self.rich_caret(selection.focus))
             .flatten();
@@ -243,6 +265,7 @@ impl App {
             layout: page.layout(),
             theme: &page.theme,
             scroll: self.rich_scroll,
+            scrollbar: rich_bar,
             selection: selected_rich,
             preedit: (!source_active)
                 .then_some(marked.as_ref())
@@ -254,6 +277,7 @@ impl App {
             layout: p.layout(),
             theme: &p.theme,
             scroll: self.source_scroll,
+            scrollbar: source_bar,
             selection: positions(selection, |at| p.projection.position_at(at)),
             preedit: source_active
                 .then_some(marked.as_ref())

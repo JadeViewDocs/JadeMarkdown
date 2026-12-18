@@ -73,6 +73,49 @@ pub struct VisualDocument {
     revision: u64,
     doc: Arc<ReaderDocument>,
     blocks: Vec<Block>,
+    disjoint_origins: bool,
+    table_rows: std::collections::HashMap<usize, Box<[usize]>>,
+}
+
+fn markdown_table_rows(source: &str, origin: Range<usize>, count: usize) -> Option<Box<[usize]>> {
+    // Match the source already validated by pulldown-cmark. Never guess a row
+    // mapping for standalone HTML tables or irregular origin spans.
+    let text = source.get(origin.clone())?;
+    if count == 0 {
+        return None;
+    }
+    let mut starts = vec![origin.start];
+    let mut next = 0;
+    for (at, ending) in text.match_indices(['\r', '\n']) {
+        if at < next {
+            continue;
+        }
+        next = at
+            + if ending == "\r" && text.as_bytes().get(at + 1) == Some(&b'\n') {
+                2
+            } else {
+                1
+            };
+        if next < text.len() {
+            starts.push(origin.start + next);
+        }
+        if starts.len() > count + 1 {
+            return None;
+        }
+    }
+    if starts.len() != count + 1 {
+        return None;
+    }
+    let delimiter = source.get(starts[1]..starts.get(2).copied().unwrap_or(origin.end))?;
+    if !delimiter.contains('-')
+        || !delimiter
+            .chars()
+            .all(|c| c.is_ascii_whitespace() || matches!(c, ':' | '|' | '-'))
+    {
+        return None;
+    }
+    starts.remove(1);
+    Some(starts.into_boxed_slice())
 }
 
 impl VisualDocument {
@@ -80,12 +123,21 @@ impl VisualDocument {
         let start = editor.editable_start();
         let source = editor.source();
         let (doc, origins) = ReaderDocument::parse_with_origins(&source[start..], options);
-        let blocks = doc
+        let mut table_rows = std::collections::HashMap::new();
+        let blocks: Vec<_> = doc
             .nodes
             .iter()
             .zip(origins)
-            .map(|(node, relative)| {
+            .enumerate()
+            .map(|(index, (node, relative))| {
                 let origin = start + relative.start..start + relative.end;
+                if let ReaderBlock::Table(table) = node {
+                    if let Some(rows) =
+                        markdown_table_rows(source, origin.clone(), table.rows.len())
+                    {
+                        table_rows.insert(index, rows);
+                    }
+                }
                 let map = match node {
                     ReaderBlock::Basic(block)
                         if matches!(block.kind, Kind::Paragraph | Kind::Heading(_))
@@ -100,11 +152,16 @@ impl VisualDocument {
                 Block { origin, map }
             })
             .collect();
+        let disjoint_origins = blocks
+            .windows(2)
+            .all(|pair| pair[0].origin.end <= pair[1].origin.start);
         Self {
             id: Arc::clone(&editor.id),
             revision: editor.revision(),
             doc: Arc::new(doc),
             blocks,
+            disjoint_origins,
+            table_rows,
         }
     }
 
@@ -121,6 +178,20 @@ impl VisualDocument {
         self.blocks.get(block).is_some_and(|b| b.map.is_some())
     }
     pub fn block_at_source(&self, source_byte: usize) -> Option<usize> {
+        if self.disjoint_origins {
+            let containing = self.blocks.partition_point(|b| b.origin.end <= source_byte);
+            if self
+                .blocks
+                .get(containing)
+                .is_some_and(|b| b.origin.contains(&source_byte))
+            {
+                return Some(containing);
+            }
+            let next = self
+                .blocks
+                .partition_point(|b| b.origin.start < source_byte);
+            return Some(next.min(self.blocks.len().checked_sub(1)?));
+        }
         // Equal or overlapping rich block ranges are permitted; prefer an actually containing one.
         self.blocks
             .iter()
@@ -131,6 +202,50 @@ impl VisualDocument {
                     .position(|b| b.origin.start >= source_byte)
             })
             .or_else(|| self.blocks.len().checked_sub(1))
+    }
+
+    /// Get the source position of a Markdown table row. The delimiter line has
+    /// no rendered row; HTML tables and unmatched source ranges have no map.
+    pub fn table_row_source(&self, block: usize, row: usize) -> Option<usize> {
+        self.table_rows.get(&block)?.get(row).copied()
+    }
+
+    pub fn source_table_row(&self, block: usize, source: usize) -> Option<usize> {
+        let rows = self.table_rows.get(&block)?;
+        Some(
+            rows.partition_point(|&start| start <= source)
+                .saturating_sub(1),
+        )
+    }
+
+    /// Resolve a scroll position inside a known block without scanning the
+    /// document or requiring the byte to be an editable caret.
+    pub fn position_in_block(&self, block: usize, source: usize) -> Option<VisualPosition> {
+        let map = self.blocks.get(block)?.map.as_ref()?;
+        let display = map.display_at(source).unwrap_or_else(|| {
+            let next = map.pieces.partition_point(|p| p.raw.start < source);
+            map.pieces
+                .get(next)
+                .map_or(map.text.len(), |piece| piece.displayed.start)
+        });
+        Some(VisualPosition {
+            block,
+            utf16: byte_to_utf16(&map.text, display)?,
+        })
+    }
+
+    /// First or last representable visual caret, skipping read-only blocks.
+    pub fn document_edge(&self, end: bool) -> Option<usize> {
+        if end {
+            self.blocks
+                .iter()
+                .rev()
+                .find_map(|b| b.map.as_ref()?.pieces.last().map(|p| p.raw.end))
+        } else {
+            self.blocks
+                .iter()
+                .find_map(|b| b.map.as_ref()?.pieces.first().map(|p| p.raw.start))
+        }
     }
 
     /// A display caret on a formatting edge can use either adjacent source boundary.
