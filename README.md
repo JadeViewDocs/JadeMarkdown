@@ -57,7 +57,7 @@ let layout = renderer.layout_reader(&document, None, 680.0, &theme);
 // 把 layout 绘制到宿主画布，并将输入交给渲染器处理。
 ```
 
-Windows C/C++、Android、HarmonyOS 和 Apple 的接入方法见[开发者 SDK 指南](docs/developer-sdk.md)。HarmonyOS 示例可在 DevEco Studio 中打开 [examples/harmony](examples/harmony/README.md)。
+Windows C/C++、Android 和 Apple 的接入方式见[开发者 SDK 指南](docs/developer-sdk.md)。鸿蒙不提供预编译包，请参考[鸿蒙源码编译教程](docs/harmony-build.md)。
 
 ## 平台验证
 

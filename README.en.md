@@ -56,7 +56,7 @@ let layout = renderer.layout_reader(&document, None, 680.0, &theme);
 // Draw the layout on the host canvas and pass input to the renderer.
 ```
 
-For Windows C/C++, Android, HarmonyOS, and Apple integration, see the [Developer SDK Guide](docs/developer-sdk.md). To try the HarmonyOS demo, open [examples/harmony](examples/harmony/README.md) in DevEco Studio.
+See the [Developer SDK Guide](docs/developer-sdk.md) for Windows C/C++, Android, and Apple. For HarmonyOS, follow the [source build guide](docs/harmony-build.md); no prebuilt package is distributed.
 
 ## Platform Verification
 

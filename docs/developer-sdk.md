@@ -7,14 +7,13 @@ JadeMarkdown 的产品是渲染库，示例 Reader 不属于 SDK。各平台共�
 | Rust（Windows、Linux 等） | 版本固定的源码 ZIP | 解压后以 Cargo `path` 依赖引用 `jade-markdown`。使用仓库时也可锁定 Git 提交。不要用交付目录里的私有 Rust 符号做跨语言 ABI。 |
 | Windows C/C++ 等 | x86、x64、ARM64 独立 ZIP | 每个 ZIP 包含同架构的 DLL、MSVC 导入库和 C 头文件。C++ 可直接包含头文件，其他语言可按 C ABI 绑定。 |
 | Android | `library-release.aar` | 作为 Gradle 本地 AAR 依赖；包含 Java API 和 x86_64 / arm64-v8a 的 JNI 库。最低 Android API 26。 |
-| HarmonyOS | 原生 Node-API ZIP（需要配置官方 SDK runner） | 将 `libs/<ABI>/libjademarkdown.so`、`types/libjademarkdown/` 整合到 DevEco 模块的同类目录。宿主的 Native XComponent 使用 `libraryname: 'jademarkdown'`，ArkTS 导入 `libjademarkdown.so`。使用 SDK 提供的同 ABI `libc++_shared.so`。不是 HAP，也还不是可直接依赖的 HAR。 |
+| HarmonyOS | 不提供预编译包 | 使用官方 DevEco SDK 按[鸿蒙源码编译教程](harmony-build.md)构建和接入。 |
 | macOS、iOS / iPadOS | Swift Package ZIP（内含 XCFramework） | 解压，在 Xcode 中添加本地 Package，引用 `JadeAppleReader`。分别包含 macOS Intel/Apple Silicon、iOS ARM64 和 Intel/ARM64 模拟器切片。 |
 
 最小 Cargo 接入：
 
-```toml
-[dependencies]
-jade-markdown = { path = "../JadeMarkdown" }
+```sh
+cargo add jade-markdown
 ```
 
 ### Rust 平台模块
@@ -39,16 +38,11 @@ Apple 的 `JadeReaderView` 接入见 [Swift 集成说明](../platform/apple/READ
 
 ## 工作流与更新日志
 
-GitHub Actions → **Developer SDKs** 可手动打预览包；推送 `vMAJOR.MINOR.PATCH`（可带预发布后缀）自动构建指定版本。产物和 `CHANGELOG.md` 可从该次运行的 Artifacts 下载；不会创建 GitHub Release，也不会推送或发布到任何软件包注册表。
+GitHub Actions → **Developer SDKs** 可手动打预览包；推送 `vMAJOR.MINOR.PATCH`（可带预发布后缀）自动构建指定版本。预览产物和 `CHANGELOG.md` 可从 Actions Artifacts 下载。版本标签构建通过后，SDK 会进入 GitHub Release 草稿；Rust crate 由独立的 Trusted Publishing 工作流发行。鸿蒙只提供源码编译教程。
 
 更新日志比较当前提交和第一父链上的上一个版本。稳定版以之前的稳定版为基线。公开变更使用 `feat:`、`fix:`、`perf:`、`docs:` 提交标题，或在提交正文写 `Changelog: 用户能感知的变化`；用 `Changelog: skip` 跳过某条。不要把 CI 日志、未测性能数字或内部调试信息写进公开说明。
 
-HarmonyOS 构建需要可信 Windows runner 标签 `jade-harmony-sdk`，只允许上游仓库受保护的发布标签使用。设置仓库变量 `JADE_HARMONY_RELEASE_RUNNER=true` 前，先在该 runner 准备好：
-- 官方 DevEco SDK，`JADE_DEVECO_SDK` 指向其 `sdk/default` 目录。
-- 已通过 Harmony 示例 preflight 的隔离 Skia 树（`SKIA_SOURCE_DIR`）、已验证的 `gn.exe`（`SKIA_GN_COMMAND`）、Python 3、Cargo 离线缓存和两套 OHOS Rust target。按现有 [HarmonyOS 构建说明](../examples/harmony/README.md) 准备，不在 CI 里下载未经审核的 SDK、库或工具。
-- 用 PowerShell 7 执行 `./tools/release/harmony.ps1 -Label preview` 可在本地生成同样格式的 ZIP。首次准备可用 `-ConfigureOnly` 检查 CMake 配置。
-
-当前没有 Linux C ABI SDK、已发布的 crates.io 版本或已验证的 Apple 读屏兼容性声明。Windows 三个作业均执行最小 C 消费者，ARM64 使用维护中的 Windows on ARM runner。使用旧版 MSVC 的 Windows x64 主机不能链接当前 Skia ARM64 预编译库。JadeMarkdown 使用根目录的 [MIT 许可](../LICENSE)，第三方许可和声明保持独立。
+本项目不发布 Linux C ABI SDK。Windows ARM64 使用原生托管构建机，其它 Windows SDK 也会编译并验证最小 C 调用示例。Apple 的构建结果不作为 VoiceOver 验证。JadeMarkdown 使用根目录的 [MIT 许可](../LICENSE)，第三方许可和声明保持独立。
 
 ## crates.io 发布（维护者）
 

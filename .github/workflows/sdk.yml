@@ -187,37 +187,15 @@ jobs:
           path: dist/JadeMarkdown-Apple-${{ needs.version.outputs.label }}.zip
           if-no-files-found: error
 
-  harmony:
-    needs: version
-    # The protected tag and runner group are maintained in the upstream repository.
-    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'JadeViewDocs/JadeMarkdown' && needs.version.outputs.tag != '' && vars.JADE_HARMONY_RELEASE_RUNNER == 'true'
-    runs-on: [self-hosted, Windows, X64, jade-harmony-sdk]
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          persist-credentials: false
-      - name: Build the HarmonyOS native SDK without the example HAP
-        env:
-          SDK_LABEL: ${{ needs.version.outputs.label }}
-        shell: pwsh
-        run: ./tools/release/harmony.ps1 -Label $env:SDK_LABEL
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: JadeMarkdown-HarmonyOS-${{ needs.version.outputs.label }}
-          path: dist/JadeMarkdown-HarmonyOS-${{ needs.version.outputs.label }}.zip
-          if-no-files-found: error
-
   release-draft:
     name: Stage GitHub Release
-    needs: [version, rust, windows, android, apple, harmony]
+    needs: [version, rust, windows, android, apple]
     if: >-
       ${{ !cancelled() && github.repository == 'JadeViewDocs/JadeMarkdown' &&
           github.event_name == 'push' && github.ref_type == 'tag' &&
           needs.version.result == 'success' && needs.rust.result == 'success' &&
           needs.windows.result == 'success' && needs.android.result == 'success' &&
-          needs.apple.result == 'success' &&
-          (needs.harmony.result == 'success' || needs.harmony.result == 'skipped') }}
+          needs.apple.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
       actions: read
@@ -243,8 +221,6 @@ jobs:
             name="JadeMarkdown-$sdk-$TAG"
             assets+=("$root/$name/$name.zip")
           done
-          name="JadeMarkdown-HarmonyOS-$TAG"
-          if [[ -f "$root/$name/$name.zip" ]]; then assets+=("$root/$name/$name.zip"); fi
           notes="$source/CHANGELOG.md"
           for file in "$notes" "${assets[@]}"; do test -s "$file"; done
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
