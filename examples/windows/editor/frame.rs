@@ -38,7 +38,9 @@ fn reveal_y(scroll: &mut f32, height: f32, y: f32) {
 impl App {
     fn prepare(&mut self, viewport: Viewport) {
         let revision = self.editor.revision();
-        if self
+        if !self.mode.has_rich() {
+            self.page = None;
+        } else if self
             .page
             .as_ref()
             .is_none_or(|p| p.projection.revision() != revision || p.width != viewport.area.width())
@@ -95,32 +97,38 @@ impl App {
         }
     }
 
-    pub(super) fn source_caret(page: &Page<SourceDocument>, at: usize) -> Option<[f32; 2]> {
+    pub(super) fn source_caret(page: &Page<SourceDocument>, at: usize) -> Option<Rect> {
         let p = page.projection.position_at(at)?;
         let layout = page.layout()?;
         if page.projection.line_range(p.block)?.is_empty() {
-            return Some([
-                page.theme.margin,
-                layout.block_top(p.block)? + page.theme.body.line - 4.,
-            ]);
+            let row = layout.block_bounds(p.block)?;
+            let x = page.theme.margin;
+            return Some(Rect::from_ltrb(
+                x,
+                row.start + 2.,
+                x,
+                (row.end - 2.).max(row.start + 3.),
+            ));
         }
-        layout.selection_caret(p.reader_position(0)?, false)
+        layout.selection_caret_line(p.reader_position(0)?, false)
     }
 
-    pub(super) fn rich_caret(&self, byte: usize) -> Option<[f32; 2]> {
+    pub(super) fn rich_caret(&self, byte: usize) -> Option<Rect> {
         let page = self.page.as_ref()?;
         page.projection
             .position_at(byte)
-            .and_then(|p| page.layout()?.selection_caret(p.reader_position(0)?, false))
+            .and_then(|p| {
+                page.layout()?
+                    .selection_caret_line(p.reader_position(0)?, false)
+            })
             .or_else(|| {
                 (page.projection.accepts_text(&self.editor)
                     && page.ready()
                     && byte == self.editor.source().len())
                 .then(|| {
-                    [
-                        16.,
-                        (page.layout().map_or(0., Layout::content_bottom) + 18.).max(28.),
-                    ]
+                    let bottom = (page.layout().map_or(0., Layout::content_bottom) + 18.)
+                        .max(page.theme.body.line + 4.);
+                    Rect::from_ltrb(16., bottom - page.theme.body.line, 16., bottom)
                 })
             })
     }
@@ -138,19 +146,15 @@ impl App {
         if let Some((area, page)) = v.source.zip(self.source_page.as_mut()) {
             advance(page, &self.renderer, area, &mut self.source_scroll, short);
         }
-        advance(
-            self.page.as_mut().unwrap(),
-            &self.renderer,
-            v.area,
-            &mut self.rich_scroll,
-            short,
-        );
+        if let Some(page) = self.page.as_mut() {
+            advance(page, &self.renderer, v.area, &mut self.rich_scroll, short);
+        }
         if let Some(at) = self.reveal {
             match self.active {
                 Target::Source => {
                     if let Some((area, p)) = v.source.zip(self.source_page.as_ref()) {
-                        if let Some([_, y]) = Self::source_caret(p, at) {
-                            reveal_y(&mut self.source_scroll, area.height(), y);
+                        if let Some(line) = Self::source_caret(p, at) {
+                            reveal_y(&mut self.source_scroll, area.height(), line.bottom);
                             self.reveal = None;
                         } else if p.ready() {
                             self.reveal = None;
@@ -159,7 +163,7 @@ impl App {
                 }
                 Target::Rich if self.mode == Mode::Visual => {
                     let page = self.page.as_ref().unwrap();
-                    let y = self.rich_caret(at).map(|p| p[1]).or_else(|| {
+                    let y = self.rich_caret(at).map(|p| p.bottom).or_else(|| {
                         let block = page.projection.block_at_source(at)?;
                         Some(page.layout()?.block_top(block)? + 14.)
                     });
@@ -174,14 +178,14 @@ impl App {
             }
         }
 
-        let page = self.page.as_ref().unwrap();
+        let page = self.page.as_ref();
         let source = self.source_page.as_ref();
         let selection = self.editor.selection();
-        let source_active = self.active == Target::Source;
-        let selected_rich = if self.mode == Mode::Split {
+        let source_active = self.editing_source();
+        let selected_rich = if self.mode.rich_read_only() {
             self.preview_selection
         } else {
-            positions(selection, |at| page.projection.position_at(at))
+            page.and_then(|p| positions(selection, |at| p.projection.position_at(at)))
         };
         let caret_rich = (self.mode == Mode::Visual && self.editable())
             .then(|| self.rich_caret(selection.focus))
@@ -191,11 +195,12 @@ impl App {
             .and_then(|p| Self::source_caret(p, selection.focus));
         // Inline composition is shaped by the same font fallback, never inserted until the IME commits.
         let marked = self.preedit.as_ref().and_then(|text| {
-            let (area, [x, _]) = if source_active {
+            let (area, line) = if source_active {
                 (v.source?, caret_source?)
             } else {
                 (v.area, caret_rich?)
             };
+            let x = line.left;
             let composition = SourceDocument::new(&Editor::new(text.clone()));
             let mut theme = view::source_theme();
             theme.margin = 0.;
@@ -211,75 +216,109 @@ impl App {
                 .iter()
                 .map(|r| r.right)
                 .fold(12_f32, f32::max);
-            Some((layout, width))
+            Some(([x, line.top], layout, width))
+        });
+        let hover_hint = self.toolbar_hover.map(|b| {
+            let shortcut = b.shortcut();
+            if shortcut.is_empty() {
+                b.label().to_owned()
+            } else {
+                format!("{}  ({shortcut})", b.label())
+            }
         });
         let status = if !self.notice.is_empty() {
             self.notice.as_str()
-        } else if self.mode == Mode::Split {
-            "F6: Visual   •   Ctrl+Tab: switch panes   •   Preview: read-only"
+        } else if let Some(hint) = &hover_hint {
+            hint.as_str()
         } else {
-            "F6: Split   •   Ctrl+B / Ctrl+I: Format   •   Ctrl+Z / Ctrl+Y: Undo / Redo"
+            match self.mode {
+                Mode::Source => "源码    Ctrl+Z / Ctrl+Y 撤销与重做",
+                Mode::ReadOnly => "只读    可选择和复制文本",
+                Mode::Split => "双栏    Ctrl+Tab 切换焦点，可拖动中间分隔线",
+                Mode::Visual => "可视化    Ctrl+B 加粗   Ctrl+I 斜体",
+            }
         };
-        let rich = Pane {
+        let rich = page.map(|page| Pane {
             area: v.area,
             layout: page.layout(),
             theme: &page.theme,
             scroll: self.rich_scroll,
             selection: selected_rich,
-            caret: caret_rich,
             preedit: (!source_active)
                 .then_some(marked.as_ref())
                 .flatten()
-                .map(|(l, width)| (l, *width)),
-        };
+                .map(|(at, l, width)| (*at, l, *width)),
+        });
         let source_view = v.source.zip(source).map(|(area, p)| Pane {
             area,
             layout: p.layout(),
             theme: &p.theme,
             scroll: self.source_scroll,
             selection: positions(selection, |at| p.projection.position_at(at)),
-            caret: caret_source,
             preedit: source_active
                 .then_some(marked.as_ref())
                 .flatten()
-                .map(|(l, width)| (l, *width)),
+                .map(|(at, l, width)| (*at, l, *width)),
         });
-        view::paint(
-            self.surface.as_mut().unwrap(),
-            size.width,
-            size.height,
-            PaintFrame {
-                viewport: v,
-                mode: self.mode,
-                rich,
-                source: source_view,
-                editing_source: source_active,
-                status,
-                blocked: self.blocked.is_some(),
-                font: &self.font,
-            },
-        )?;
+        let toolbar = self.toolbar_state();
+        let geometry = if source_active {
+            v.source.zip(caret_source).map(|(area, line)| {
+                (
+                    area,
+                    line.with_offset((area.left, area.top - self.source_scroll)),
+                )
+            })
+        } else {
+            caret_rich.map(|line| {
+                (
+                    v.area,
+                    line.with_offset((v.area.left, v.area.top - self.rich_scroll)),
+                )
+            })
+        };
+        let caret = self.native_caret.as_mut().unwrap();
+        let placement = geometry
+            .filter(|_| selection.range().is_empty())
+            .and_then(|(area, line)| caret.placement(line, area, v.scale));
+        let surface = self.surface.as_mut().unwrap();
+        caret.present(placement, || {
+            view::paint(
+                surface,
+                size.width,
+                size.height,
+                PaintFrame {
+                    viewport: v,
+                    mode: self.mode,
+                    rich,
+                    source: source_view,
+                    editing_source: source_active,
+                    status,
+                    toolbar,
+                    font: &self.font,
+                },
+            )
+        })?;
         self.displayed = Some(Presented {
             projection: v,
             revision: self.editor.revision(),
-            rich: (page.generation, self.rich_scroll),
+            rich: page.map(|p| (p.generation, self.rich_scroll)),
             source: source.map(|p| (p.generation, self.source_scroll)),
         });
         let w = self.window.as_ref().unwrap();
-        let geometry = if source_active {
-            v.source
-                .zip(caret_source)
-                .map(|(a, c)| (a, c, self.source_scroll))
-        } else {
-            caret_rich.map(|c| (v.area, c, self.rich_scroll))
-        };
-        if let Some((area, [x, y], offset)) = geometry {
-            w.set_ime_cursor_area(
-                LogicalPosition::new(area.left + x, area.top + y - offset - 16.),
-                LogicalSize::new(2., 19.),
-            );
+        if let Some((area, line)) = geometry {
+            // IME candidate positioning uses exactly the line geometry supplied to the native caret.
+            if line.left >= area.left
+                && line.left < area.right
+                && line.top >= area.top
+                && line.bottom <= area.bottom
+            {
+                w.set_ime_cursor_area(
+                    LogicalPosition::new(line.left, line.top),
+                    LogicalSize::new(2., line.height()),
+                );
+            }
         }
-        if !page.ready() || source.is_some_and(|p| !p.ready()) {
+        if page.is_some_and(|p| !p.ready()) || source.is_some_and(|p| !p.ready()) {
             w.request_redraw();
         }
         self.present_accessibility(v);

@@ -1,6 +1,10 @@
 //! Reuse the renderer's demand-driven Windows UIA projection for the focused pane.
-use super::{positions, App, Mode, Target, Viewport, Wake};
-use accesskit::{Action, ActionData, NodeId, Role, TreeId};
+use super::{
+    positions,
+    view::{self, Button, ToolbarState},
+    App, Target, Viewport, Wake,
+};
+use accesskit::{Action, ActionData, HasPopup, Node, NodeId, Rect, Role, TreeId, TreeUpdate};
 use jade_markdown::{
     accessibility::windows::{
         Effect, Mailbox, PresentedView, Projection, Provider, Request, State,
@@ -10,6 +14,56 @@ use jade_markdown::{
 };
 use std::{num::NonZeroIsize, sync::Arc};
 use winit::event_loop::EventLoopProxy;
+
+const COMMANDS: NodeId = NodeId(u64::MAX - 32);
+
+fn command_id(button: Button) -> NodeId {
+    NodeId(COMMANDS.0 + button as u64)
+}
+
+fn attach_commands(update: &mut TreeUpdate, toolbar: ToolbarState, scale: f32) {
+    let Some(root_id) = update.tree.as_ref().map(|tree| tree.root) else {
+        return;
+    };
+    let Some((_, root)) = update.nodes.iter_mut().find(|(id, _)| *id == root_id) else {
+        return;
+    };
+    let mut root_children = root.children().to_vec();
+    root_children.insert(0, COMMANDS);
+    root.set_children(root_children);
+    let mut bar = Node::new(Role::Toolbar);
+    bar.set_label("工具栏");
+    let mut children = Vec::new();
+    let px = |n: f32| f64::from(n * scale);
+    for (button, bounds) in view::buttons(toolbar.blocked) {
+        let id = command_id(button);
+        let mut node = Node::new(Role::Button);
+        if button == Button::View {
+            node.set_label(format!("视图，当前{}", toolbar.mode.label()));
+            node.set_has_popup(HasPopup::Menu);
+        } else {
+            node.set_label(button.label());
+        }
+        if toolbar.enabled(button) {
+            node.add_action(Action::Click);
+        } else {
+            node.set_disabled();
+        }
+        if !button.shortcut().is_empty() {
+            node.set_keyboard_shortcut(button.shortcut());
+        }
+        node.set_bounds(Rect::new(
+            px(bounds.left),
+            px(bounds.top),
+            px(bounds.right),
+            px(bounds.bottom),
+        ));
+        children.push(id);
+        update.nodes.push((id, node));
+    }
+    bar.set_children(children);
+    update.nodes.push((COMMANDS, bar));
+}
 
 pub(super) struct Bridge {
     provider: Provider,
@@ -49,6 +103,7 @@ impl Bridge {
         generation: u64,
         name: &str,
         editable_value: Option<&str>,
+        toolbar: ToolbarState,
     ) {
         if !self.state.needed() {
             return;
@@ -56,6 +111,7 @@ impl Bridge {
         self.generation = generation;
         self.state
             .bind_document_source(generation, document.clone(), view.theme);
+        let scale = view.projection.factor;
         if let Some(mut update) = self
             .state
             .present(view, generation, generation, name, selection)
@@ -74,6 +130,7 @@ impl Bridge {
                     node.add_action(Action::SetValue);
                 }
             }
+            attach_commands(&mut update, toolbar, scale);
             if self.state.send(update) {
                 if let Some(frame) = self.mailbox.take_frame() {
                     self.provider.submit_frame(frame);
@@ -85,10 +142,11 @@ impl Bridge {
 
 impl App {
     pub(super) fn present_accessibility(&mut self, viewport: Viewport) {
+        let raw = self.editing_source();
+        let toolbar = self.toolbar_state();
         let Some(bridge) = self.accessibility.as_mut().filter(|b| b.state.needed()) else {
             return;
         };
-        let raw = self.active == Target::Source;
         let relevant = if raw {
             self.source_page.as_ref().and_then(|p| {
                 Some((
@@ -110,7 +168,7 @@ impl App {
                     p.generation,
                     viewport.area,
                     self.rich_scroll,
-                    if self.mode == Mode::Split {
+                    if self.mode.rich_read_only() {
                         self.preview_selection
                     } else {
                         positions(self.editor.selection(), |at| p.projection.position_at(at))
@@ -136,11 +194,11 @@ impl App {
             },
         };
         let name = if raw {
-            "Markdown source"
-        } else if self.mode == Mode::Split {
-            "Read-only preview"
+            "Markdown 源码"
+        } else if self.mode.rich_read_only() {
+            "只读预览"
         } else {
-            "Visual document"
+            "可视化文档"
         };
         bridge.present(
             view,
@@ -149,16 +207,35 @@ impl App {
             generation,
             name,
             raw.then(|| &self.editor.source()[self.editor.editable_start()..]),
+            toolbar,
         );
     }
 
     pub(super) fn accessibility_event(&mut self, request: Request) {
+        let editing_source = self.editing_source();
+        if let Request::Action(action) = &request {
+            if action.target_tree == TreeId::ROOT
+                && action.action == Action::Click
+                && self
+                    .accessibility
+                    .as_ref()
+                    .is_some_and(|b| b.state.needed())
+            {
+                if let Some((button, _)) = view::buttons(self.blocked.is_some())
+                    .into_iter()
+                    .find(|(button, _)| action.target_node == command_id(*button))
+                {
+                    self.button(button);
+                    return;
+                }
+            }
+        }
         let Some(bridge) = self.accessibility.as_mut() else {
             return;
         };
         // UIA Value applies to the actual editable source and is a single undoable change.
         if let Request::Action(action) = &request {
-            if self.active == Target::Source
+            if editing_source
                 && self.preedit.is_none()
                 && self.source_page.as_ref().is_some_and(|p| {
                     p.generation == bridge.generation
@@ -248,7 +325,7 @@ impl App {
                         .accessibility_text_position(from.owner, from.utf16)
                         .zip(doc.accessibility_text_position(to.owner, to.utf16))
                     {
-                        if self.mode == Mode::Split {
+                        if self.mode.rich_read_only() {
                             self.preview_selection = Some((a, b));
                         } else if let Some((anchor, focus)) = self
                             .text_at(Target::Rich, a, false)

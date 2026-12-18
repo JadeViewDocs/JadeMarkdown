@@ -1,4 +1,4 @@
-//! Both modes share the same parsed document and the reader's layout and paint APIs.
+//! The editor uses the reader's layout and paint APIs in all four views.
 use super::Mode;
 use jade_markdown::{
     skia::{
@@ -41,7 +41,11 @@ impl Viewport {
             width,
             height,
             area,
-            source: (mode == Mode::Split).then(|| Rect::from_ltrb(0., top, left - 1., area.bottom)),
+            source: match mode {
+                Mode::Source => Some(area),
+                Mode::Split => Some(Rect::from_ltrb(0., top, left - 1., area.bottom)),
+                _ => None,
+            },
         }
     }
 
@@ -53,7 +57,7 @@ impl Viewport {
     }
 
     pub fn divider_hit(self, [x, y]: [f32; 2]) -> bool {
-        self.source.is_some()
+        self.source.is_some_and(|r| r.right < self.area.left)
             && y >= 46.
             && y < self.area.bottom
             && (x - self.area.left).abs() <= DIVIDER_HIT_SLOP
@@ -70,46 +74,85 @@ pub fn document_point(area: Rect, [x, y]: [f32; 2], scroll: f32) -> Option<[f32;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Button {
-    Split,
-    Visual,
-    Open,
-    Save,
-    SourceAt,
+    View = 1,
+    Open = 2,
+    Save = 3,
+    SourceAt = 4,
     #[cfg(feature = "editor-toolbar")]
-    Undo,
+    Undo = 5,
     #[cfg(feature = "editor-toolbar")]
-    Redo,
+    Redo = 6,
     #[cfg(feature = "editor-toolbar")]
-    Bold,
+    Bold = 7,
     #[cfg(feature = "editor-toolbar")]
-    Italic,
+    Italic = 8,
 }
 
-fn buttons(blocked: bool) -> Vec<(Button, Rect, &'static str)> {
-    let mut x = 14.;
-    let mut list = Vec::new();
-    let mut push = |button, text, width, gap| {
-        list.push((button, Rect::from_xywh(x, 10., width, 26.), text));
+impl Button {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::View => "视图",
+            Self::Open => "打开",
+            Self::Save => "保存",
+            Self::SourceAt => "编辑源码",
+            #[cfg(feature = "editor-toolbar")]
+            Self::Undo => "撤销",
+            #[cfg(feature = "editor-toolbar")]
+            Self::Redo => "重做",
+            #[cfg(feature = "editor-toolbar")]
+            Self::Bold => "加粗",
+            #[cfg(feature = "editor-toolbar")]
+            Self::Italic => "斜体",
+        }
+    }
+
+    pub fn shortcut(self) -> &'static str {
+        match self {
+            Self::View => "Alt+V",
+            Self::Open => "Ctrl+O",
+            Self::Save => "Ctrl+S",
+            Self::SourceAt => "",
+            #[cfg(feature = "editor-toolbar")]
+            Self::Undo => "Ctrl+Z",
+            #[cfg(feature = "editor-toolbar")]
+            Self::Redo => "Ctrl+Y",
+            #[cfg(feature = "editor-toolbar")]
+            Self::Bold => "Ctrl+B",
+            #[cfg(feature = "editor-toolbar")]
+            Self::Italic => "Ctrl+I",
+        }
+    }
+}
+
+pub fn view_menu_bounds() -> Rect {
+    Rect::from_xywh(14., 8., 126., 30.)
+}
+
+pub fn buttons(blocked: bool) -> Vec<(Button, Rect)> {
+    let first = view_menu_bounds();
+    let mut list = vec![(Button::View, first)];
+    let mut x = first.right + 16.;
+    let mut push = |button, width, gap| {
+        list.push((button, Rect::from_xywh(x, first.top, width, first.height())));
         x += width + gap;
     };
-    push(Button::Split, "Split", 70., 2.);
-    push(Button::Visual, "Visual", 70., 16.);
-    push(Button::Open, "Open", 58., 4.);
-    push(Button::Save, "Save", 56., 16.);
+    push(Button::Open, 60., 2.);
+    push(Button::Save, 59., 15.);
     #[cfg(feature = "editor-toolbar")]
     for command in jade_markdown::editor::toolbar::COMMANDS {
         use jade_markdown::editor::toolbar::Command;
         let (button, gap) = match command {
             Command::Undo => (Button::Undo, 2.),
-            Command::Redo => (Button::Redo, 8.),
+            Command::Redo => (Button::Redo, 14.),
             Command::Bold => (Button::Bold, 2.),
             Command::Italic => (Button::Italic, 12.),
         };
-        push(button, command.label(), 28., gap);
+        push(button, 31., gap);
     }
     if blocked {
-        push(Button::SourceAt, "Edit source", 80., 0.);
+        push(Button::SourceAt, 74., 0.);
     }
     list
 }
@@ -117,8 +160,38 @@ fn buttons(blocked: bool) -> Vec<(Button, Rect, &'static str)> {
 pub fn button_at(at: [f32; 2], blocked: bool) -> Option<Button> {
     buttons(blocked)
         .into_iter()
-        .find(|(_, r, _)| r.contains(Point::new(at[0], at[1])))
-        .map(|(b, _, _)| b)
+        .find(|(_, r)| r.contains(Point::new(at[0], at[1])))
+        .map(|(b, _)| b)
+}
+
+#[derive(Clone, Copy)]
+pub struct ToolbarState {
+    pub mode: Mode,
+    pub blocked: bool,
+    pub hovered: Option<Button>,
+    pub pressed: Option<Button>,
+    #[cfg(feature = "editor-toolbar")]
+    pub undo: bool,
+    #[cfg(feature = "editor-toolbar")]
+    pub redo: bool,
+    #[cfg(feature = "editor-toolbar")]
+    pub format: bool,
+}
+
+impl ToolbarState {
+    pub fn enabled(self, button: Button) -> bool {
+        match button {
+            Button::View | Button::Open => true,
+            Button::Save => self.mode != Mode::ReadOnly,
+            Button::SourceAt => self.blocked,
+            #[cfg(feature = "editor-toolbar")]
+            Button::Undo => self.undo,
+            #[cfg(feature = "editor-toolbar")]
+            Button::Redo => self.redo,
+            #[cfg(feature = "editor-toolbar")]
+            Button::Bold | Button::Italic => self.format,
+        }
+    }
 }
 
 pub struct Page<P> {
@@ -180,18 +253,17 @@ pub struct Pane<'a> {
     pub theme: &'a Theme,
     pub scroll: f32,
     pub selection: Option<(TextPosition, TextPosition)>,
-    pub caret: Option<[f32; 2]>,
-    pub preedit: Option<(&'a Layout, f32)>,
+    pub preedit: Option<([f32; 2], &'a Layout, f32)>,
 }
 
 pub struct PaintFrame<'a> {
     pub viewport: Viewport,
     pub mode: Mode,
-    pub rich: Pane<'a>,
+    pub rich: Option<Pane<'a>>,
     pub source: Option<Pane<'a>>,
     pub editing_source: bool,
     pub status: &'a str,
-    pub blocked: bool,
+    pub toolbar: ToolbarState,
     pub font: &'a Font,
 }
 
@@ -239,6 +311,10 @@ fn toolbar_icon(canvas: &Canvas, button: Button, x: f32, y: f32, color: Color) {
         }
     };
     match button {
+        Button::View => {
+            chain(&[(1., 2.5), (14., 2.5), (14., 12.5), (1., 12.5), (1., 2.5)]);
+            line((5.5, 2.5), (5.5, 12.5));
+        }
         Button::Open => {
             chain(&[
                 (1., 4.),
@@ -315,69 +391,88 @@ fn toolbar_icon(canvas: &Canvas, button: Button, x: f32, y: f32, color: Color) {
 }
 
 fn paint_toolbar(canvas: &Canvas, frame: &PaintFrame<'_>) {
-    let buttons = buttons(frame.blocked);
-    let dark = Color::from_rgb(34, 43, 54);
-    let soft = Color::from_rgb(79, 91, 106);
-    let accent = Color::from_rgb(25, 75, 151);
-    let split = buttons[0].1;
-    let visual = buttons[1].1;
-    let tray = Rect::from_ltrb(
-        split.left - 2.,
-        split.top - 2.,
-        visual.right + 2.,
-        visual.bottom + 2.,
-    );
-    canvas.draw_round_rect(tray, 8., 8., &solid(Color::from_rgb(231, 235, 242)));
-
-    for (button, rect, title) in buttons {
+    let toolbar = frame.toolbar;
+    let ink = Color::from_rgb(43, 51, 62);
+    let muted = Color::from_rgb(94, 107, 125);
+    let disabled = Color::from_rgb(154, 163, 176);
+    let line = solid(Color::from_rgb(224, 229, 236));
+    for (button, rect) in buttons(toolbar.blocked) {
+        let enabled = toolbar.enabled(button);
+        let color = if enabled { ink } else { disabled };
+        let hover = enabled && toolbar.hovered == Some(button);
+        let pressed = enabled && toolbar.pressed == Some(button);
+        if button == Button::View {
+            canvas.draw_round_rect(rect, 6., 6., &line);
+            let inner = rect.with_inset((1., 1.));
+            let fill = if pressed {
+                Color::from_rgb(230, 236, 244)
+            } else if hover {
+                Color::from_rgb(241, 245, 250)
+            } else {
+                Color::WHITE
+            };
+            canvas.draw_round_rect(inner, 5., 5., &solid(fill));
+            toolbar_icon(canvas, button, rect.left + 11., rect.top + 7.5, ink);
+            label(
+                canvas,
+                frame.font,
+                "视图",
+                (rect.left + 34., rect.top + 19.5),
+                ink,
+            );
+            label(
+                canvas,
+                frame.font,
+                frame.mode.label(),
+                (rect.left + 66., rect.top + 19.5),
+                muted,
+            );
+            let pen = solid(muted);
+            let (x, y) = (rect.right - 12., rect.center_y());
+            canvas.draw_line((x - 3., y - 1.), (x, y + 2.), &pen);
+            canvas.draw_line((x, y + 2.), (x + 3., y - 1.), &pen);
+            continue;
+        }
+        let group_gap = match button {
+            Button::Open => Some(8.),
+            #[cfg(feature = "editor-toolbar")]
+            Button::Undo | Button::Bold => Some(7.),
+            _ => None,
+        };
+        if let Some(gap) = group_gap {
+            canvas.draw_rect(Rect::from_xywh(rect.left - gap, 14., 1., 18.), &line);
+        }
+        if hover || pressed {
+            let fill = if pressed {
+                Color::from_rgb(230, 236, 244)
+            } else {
+                Color::from_rgb(238, 242, 247)
+            };
+            canvas.draw_round_rect(rect, 5., 5., &solid(fill));
+        }
         match button {
-            Button::Split | Button::Visual => {
-                let active = matches!(
-                    (frame.mode, button),
-                    (Mode::Split, Button::Split) | (Mode::Visual, Button::Visual)
-                );
-                if active {
-                    canvas.draw_round_rect(rect, 6., 6., &solid(Color::WHITE));
-                }
-                center_label(
-                    canvas,
-                    frame.font,
-                    title,
-                    rect,
-                    if active { accent } else { soft },
-                );
-            }
             Button::Open | Button::Save => {
-                if button == Button::Open {
-                    canvas.draw_rect(
-                        Rect::from_xywh(rect.left - 8., 15., 1., 16.),
-                        &solid(Color::from_rgb(216, 223, 233)),
-                    );
-                }
-                toolbar_icon(canvas, button, rect.left + 5., rect.top + 6., soft);
+                toolbar_icon(canvas, button, rect.left + 8., rect.top + 8., color);
                 label(
                     canvas,
                     frame.font,
-                    title,
-                    (rect.left + 23., rect.top + 17.),
-                    dark,
+                    button.label(),
+                    (rect.left + 27., rect.top + 20.),
+                    color,
                 );
             }
+            Button::SourceAt => center_label(
+                canvas,
+                frame.font,
+                button.label(),
+                rect,
+                Color::from_rgb(34, 94, 157),
+            ),
             #[cfg(feature = "editor-toolbar")]
             Button::Undo | Button::Redo | Button::Bold | Button::Italic => {
-                if button == Button::Undo || button == Button::Bold {
-                    let gap = if button == Button::Undo { 8. } else { 4. };
-                    canvas.draw_rect(
-                        Rect::from_xywh(rect.left - gap, 15., 1., 16.),
-                        &solid(Color::from_rgb(216, 223, 233)),
-                    );
-                }
-                toolbar_icon(canvas, button, rect.left + 7., rect.top + 5.5, dark);
+                toolbar_icon(canvas, button, rect.center_x() - 7., rect.top + 8., color);
             }
-            Button::SourceAt => {
-                canvas.draw_round_rect(rect, 5., 5., &solid(Color::from_rgb(233, 240, 251)));
-                center_label(canvas, frame.font, title, rect, accent);
-            }
+            Button::View => unreachable!(),
         }
     }
 }
@@ -410,7 +505,7 @@ pub fn paint(
         c.scale((v.scale, v.scale));
         c.draw_rect(
             Rect::from_wh(v.width, 46.),
-            &solid(Color::from_rgb(244, 247, 251)),
+            &solid(Color::from_rgb(247, 249, 252)),
         );
         c.draw_rect(Rect::from_xywh(0., 45., v.width, 1.), &line);
         paint_toolbar(c, &frame);
@@ -426,14 +521,14 @@ pub fn paint(
             label(
                 c,
                 frame.font,
-                "Markdown source",
+                "Markdown 源码",
                 (12., 64.),
                 if frame.editing_source { blue } else { hint },
             );
             label(
                 c,
                 frame.font,
-                "Read-only preview",
+                "只读预览",
                 (v.area.left + 12., 64.),
                 if frame.editing_source { hint } else { blue },
             );
@@ -441,7 +536,9 @@ pub fn paint(
         if let Some(source) = &frame.source {
             paint_pane(c, source, blue);
         }
-        paint_pane(c, &frame.rich, blue);
+        if let Some(rich) = &frame.rich {
+            paint_pane(c, rich, blue);
+        }
         c.draw_rect(
             Rect::from_xywh(0., v.height - 27., v.width, 27.),
             &solid(Color::from_rgb(244, 247, 251)),
@@ -464,24 +561,21 @@ fn paint_pane(c: &Canvas, pane: &Pane<'_>, blue: Color) {
             layout.paint_selection(c, a, b, visible, pane.theme.selection);
         }
     }
-    if let Some([x, y]) = pane.caret {
-        c.draw_rect(Rect::from_xywh(x, y - 17., 1.4, 19.), &solid(blue));
-        if let Some((preedit, width)) = pane.preedit {
-            let height = preedit.content_bottom().max(19.);
-            c.draw_rect(
-                Rect::from_xywh(x + 2., y - 18., width + 6., height + 2.),
-                &solid(Color::from_rgb(231, 241, 253)),
-            );
-            c.save();
-            c.translate((x + 5., y - 18.));
-            preedit.paint_overlays(c, 0. ..height, pane.theme, &[]);
-            c.restore();
-            c.draw_line(
-                (x + 3., y - 17. + height),
-                (x + width + 6., y - 17. + height),
-                &solid(blue),
-            );
-        }
+    if let Some(([x, top], preedit, width)) = pane.preedit {
+        let height = preedit.content_bottom().max(19.);
+        c.draw_rect(
+            Rect::from_xywh(x + 2., top, width + 6., height + 2.),
+            &solid(Color::from_rgb(231, 241, 253)),
+        );
+        c.save();
+        c.translate((x + 5., top));
+        preedit.paint_overlays(c, 0. ..height, pane.theme, &[]);
+        c.restore();
+        c.draw_line(
+            (x + 3., top + height + 1.),
+            (x + width + 6., top + height + 1.),
+            &solid(blue),
+        );
     }
     c.restore();
 }
@@ -517,11 +611,11 @@ mod toolbar_tests {
     #[test]
     fn toolbar_fits_minimum_width_and_uses_painted_hit_regions() {
         let items = buttons(true);
-        assert_eq!(items[0].0, Button::Split);
-        assert_eq!(items[1].0, Button::Visual);
+        assert_eq!(items[0].0, Button::View);
+        assert_eq!(items[1].0, Button::Open);
         assert_eq!(items.last().unwrap().0, Button::SourceAt);
         assert!(items.last().unwrap().1.right <= 530. - 8.);
-        for &(button, bounds, _) in &items {
+        for &(button, bounds) in &items {
             assert_eq!(
                 button_at([bounds.center_x(), bounds.center_y()], true),
                 Some(button)

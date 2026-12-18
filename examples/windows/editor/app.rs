@@ -29,14 +29,45 @@ mod accessibility;
 mod frame;
 #[path = "input.rs"]
 mod input;
+#[path = "native_caret.rs"]
+mod native_caret;
+#[path = "view_menu.rs"]
+mod view_menu;
 use frame::positions;
 
 const SAMPLE: &str = include_str!("sample.md");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
+    Source,
+    ReadOnly,
     Split,
     Visual,
+}
+
+impl Mode {
+    pub const CHOICES: [Self; 4] = [Self::Source, Self::ReadOnly, Self::Split, Self::Visual];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Source => "仅源码",
+            Self::ReadOnly => "只读",
+            Self::Split => "双栏",
+            Self::Visual => "可视化",
+        }
+    }
+
+    pub fn has_source(self) -> bool {
+        matches!(self, Self::Source | Self::Split)
+    }
+
+    pub fn has_rich(self) -> bool {
+        self != Self::Source
+    }
+
+    pub fn rich_read_only(self) -> bool {
+        matches!(self, Self::ReadOnly | Self::Split)
+    }
 }
 
 pub enum Wake {
@@ -58,13 +89,14 @@ enum Drag {
 struct Presented {
     projection: Viewport,
     revision: u64,
-    rich: (u64, f32),
+    rich: Option<(u64, f32)>,
     source: Option<(u64, f32)>,
 }
 
 struct App {
     // Drop the UIA subclass and window resources before destroying the HWND.
     accessibility: Option<accessibility::Bridge>,
+    native_caret: Option<native_caret::NativeCaret>,
     surface: Option<Surface>,
     window: Option<Arc<Window>>,
     proxy: EventLoopProxy<Wake>,
@@ -86,6 +118,8 @@ struct App {
     pointer: [f32; 2],
     mods: ModifiersState,
     drag: Option<Drag>,
+    pressed_button: Option<view::Button>,
+    toolbar_hover: Option<view::Button>,
     drag_after_scroll: bool,
     split_ratio: f32,
     divider_drag: Option<f32>,
@@ -141,6 +175,7 @@ impl App {
     fn new(editor: Editor, file: Option<PathBuf>, proxy: EventLoopProxy<Wake>) -> Self {
         Self {
             accessibility: None,
+            native_caret: None,
             surface: None,
             window: None,
             proxy,
@@ -161,6 +196,8 @@ impl App {
             pointer: [0., 0.],
             mods: ModifiersState::empty(),
             drag: None,
+            pressed_button: None,
+            toolbar_hover: None,
             drag_after_scroll: false,
             split_ratio: 0.49,
             divider_drag: None,
@@ -187,6 +224,7 @@ impl App {
             return Err("A Win32 window is required".into());
         };
         self.hwnd = handle.hwnd.get();
+        self.native_caret = Some(native_caret::NativeCaret::new(self.hwnd as _));
         self.accessibility = Some(accessibility::Bridge::new(handle.hwnd, self.proxy.clone()));
         self.surface = Some(Surface::new(window.clone(), self.hwnd)?);
         self.window = Some(window.clone());
@@ -220,12 +258,10 @@ impl App {
                 .and_then(|n| n.to_str())
                 .unwrap_or("Untitled");
             let mark = if self.editor.is_dirty() { " *" } else { "" };
-            let mode = if self.mode == Mode::Split {
-                "Source / Preview"
-            } else {
-                "Visual"
-            };
-            window.set_title(&format!("JadeMarkdown Editor | {name}{mark} | {mode}"));
+            window.set_title(&format!(
+                "JadeMarkdown Editor | {name}{mark} | {}",
+                self.mode.label()
+            ));
         }
     }
 
@@ -238,17 +274,25 @@ impl App {
     fn set_active(&mut self, target: Target) {
         if self.active != target {
             self.active = target;
+            self.clear_caret();
             if let Some(w) = &self.window {
                 w.set_ime_allowed(self.editable());
             }
         }
     }
 
-    fn editable(&self) -> bool {
-        match self.mode {
-            Mode::Split => self.active == Target::Source,
-            Mode::Visual => self.blocked.is_none(),
+    fn clear_caret(&mut self) {
+        if let Some(caret) = &mut self.native_caret {
+            caret.clear();
         }
+    }
+
+    fn editing_source(&self) -> bool {
+        self.mode.has_source() && self.active == Target::Source
+    }
+
+    fn editable(&self) -> bool {
+        self.editing_source() || (self.mode == Mode::Visual && self.blocked.is_none())
     }
 
     fn changed(&mut self) {
@@ -263,20 +307,18 @@ impl App {
 
     fn switch(&mut self, mode: Mode) {
         if mode == self.mode {
-            if mode == Mode::Split && self.preedit.is_none() {
-                self.set_active(Target::Source);
-                self.redraw();
-            }
             return;
         }
         if self.preedit.is_some() {
-            self.notice = "Finish the active input method composition first.".into();
+            self.notice = "请先完成输入法选词。".into();
             self.redraw();
             return;
         }
+        self.clear_caret();
+        let previous = self.mode;
         let jump = self.blocked.take();
         self.mode = mode;
-        if mode == Mode::Split {
+        if mode.has_source() {
             let anchor = self.mode_anchor.take();
             if let Some(at) = jump {
                 let _ = self.editor.set_selection(Selection::caret(at));
@@ -286,7 +328,7 @@ impl App {
                 }
             }
             self.set_active(Target::Source);
-        } else {
+        } else if mode == Mode::Visual {
             let original = self.editor.selection();
             let fresh;
             let projection = if let Some(page) = self
@@ -318,12 +360,16 @@ impl App {
                 self.mode_anchor = Some((self.editor.revision(), original, mapped));
             }
             self.set_active(Target::Rich);
+        } else {
+            self.set_active(Target::Rich);
         }
         if let Some(w) = &self.window {
-            w.set_ime_allowed(true);
+            w.set_ime_allowed(self.editable());
         }
-        self.reveal = Some(self.editor.selection().focus);
-        self.preview_selection = None;
+        self.reveal = self.editable().then_some(self.editor.selection().focus);
+        if !(previous.rich_read_only() && mode.rich_read_only()) {
+            self.preview_selection = None;
+        }
         self.displayed = None;
         self.drag = None;
         self.drag_after_scroll = false;
@@ -379,7 +425,7 @@ impl App {
     }
 
     fn save(&mut self, choose: bool) {
-        if self.preedit.is_some() {
+        if self.mode == Mode::ReadOnly || self.preedit.is_some() {
             return;
         }
         let selected = if choose || self.file.is_none() {
@@ -440,9 +486,12 @@ impl ApplicationHandler<Wake> for App {
                     self.update_drag();
                 }
             }
-            WindowEvent::Focused(false) => {
-                self.end_drag();
-                self.preedit = None;
+            WindowEvent::Focused(focused) => {
+                if !focused {
+                    self.clear_caret();
+                    self.end_drag();
+                    self.preedit = None;
+                }
                 self.redraw();
             }
             WindowEvent::CursorMoved { position, .. } => self.moving([position.x, position.y]),
@@ -455,7 +504,7 @@ impl ApplicationHandler<Wake> for App {
                 button: MouseButton::Left,
                 state: ElementState::Released,
                 ..
-            } => self.end_drag(),
+            } => self.release(),
             WindowEvent::MouseWheel { delta, .. } => {
                 if let Some(v) = self.viewport() {
                     let target = self.area_at(v).unwrap_or(self.active);

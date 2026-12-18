@@ -360,6 +360,23 @@ impl Layout {
     /// direction of the entire paragraph.
     #[doc(hidden)]
     pub fn selection_caret(&self, at: TextPosition, end: bool) -> Option<[f32; 2]> {
+        let [x, _, bottom] = self.caret_edges(at, end, skia_safe::textlayout::RectHeightStyle::Tight)?;
+        Some([x, bottom])
+    }
+
+    /// Full shaped line height at an insertion edge; width is assigned by the host's text system.
+    #[cfg(feature = "editor")]
+    pub fn selection_caret_line(&self, at: TextPosition, end: bool) -> Option<Rect> {
+        let [x, top, bottom] = self.caret_edges(at, end, skia_safe::textlayout::RectHeightStyle::Max)?;
+        Some(Rect::from_ltrb(x, top, x, bottom))
+    }
+
+    fn caret_edges(
+        &self,
+        at: TextPosition,
+        end: bool,
+        height: skia_safe::textlayout::RectHeightStyle,
+    ) -> Option<[f32; 3]> {
         if !self.selectable {
             return None;
         }
@@ -371,6 +388,7 @@ impl Layout {
                 } else {
                     rect.right
                 },
+                rect.top,
                 rect.bottom,
             ]);
         }
@@ -393,7 +411,7 @@ impl Layout {
                     let end = region.content.layout_offset(range.end, false).max(start);
                     let boxes = text.get_rects_for_range(
                         start..end,
-                        skia_safe::textlayout::RectHeightStyle::Tight,
+                        height,
                         skia_safe::textlayout::RectWidthStyle::Tight,
                     );
                     let glyph = if trailing {
@@ -411,7 +429,11 @@ impl Layout {
             let r = box_.rect;
             let rtl = box_.direct == skia_safe::textlayout::TextDirection::RTL;
             let x = if trailing != rtl { r.right } else { r.left };
-            Some([region.rect.left + x, region.rect.top + r.bottom])
+            Some([
+                region.rect.left + x,
+                region.rect.top + r.top,
+                region.rect.top + r.bottom,
+            ])
         })
     }
 

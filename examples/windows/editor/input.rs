@@ -1,6 +1,6 @@
 use super::{
     positions,
-    view::{self, Button, Viewport},
+    view::{self, Button, ToolbarState, Viewport},
     App, Drag, Mode, Target,
 };
 use jade_markdown::{
@@ -43,10 +43,11 @@ impl App {
             }
             Target::Rich => {
                 let page = self.page.as_ref()?;
-                if shown.rich.0 != page.generation {
+                let (generation, offset) = shown.rich?;
+                if generation != page.generation {
                     return None;
                 }
-                (shown.projection.area, shown.rich.1, page.layout()?)
+                (shown.projection.area, offset, page.layout()?)
             }
         };
         let point = view::document_point(area, self.pointer, offset)?;
@@ -98,6 +99,11 @@ impl App {
             return;
         };
         self.pointer = [x as f32 / view.scale, y as f32 / view.scale];
+        let hovered = view::button_at(self.pointer, self.blocked.is_some());
+        if self.toolbar_hover != hovered {
+            self.toolbar_hover = hovered;
+            self.redraw();
+        }
         if let Some(grab) = self.divider_drag {
             let next = view.divider_ratio(self.pointer[0] - grab);
             if self.split_ratio != next {
@@ -130,7 +136,21 @@ impl App {
         self.drag = None;
         self.drag_after_scroll = false;
         self.divider_drag = None;
+        self.pressed_button = None;
         self.update_cursor();
+    }
+
+    pub(super) fn release(&mut self) {
+        let pressed = self.pressed_button.take();
+        self.end_drag();
+        if pressed.is_some() {
+            self.redraw();
+        }
+        if let Some(button) = pressed {
+            if view::button_at(self.pointer, self.blocked.is_some()) == Some(button) {
+                self.button(button);
+            }
+        }
     }
 
     pub(super) fn click(&mut self) {
@@ -138,7 +158,10 @@ impl App {
             return;
         }
         if let Some(button) = view::button_at(self.pointer, self.blocked.is_some()) {
-            self.button(button);
+            if self.toolbar_state().enabled(button) {
+                self.pressed_button = Some(button);
+                self.redraw();
+            }
             return;
         }
         let Some(v) = self.viewport() else {
@@ -156,7 +179,7 @@ impl App {
         self.set_active(target);
         self.reveal = None;
         if let Some(hit) = self.hit(target) {
-            if self.mode == Mode::Split && target == Target::Rich {
+            if self.mode.rich_read_only() && target == Target::Rich {
                 self.preview_selection = Some((hit, hit));
                 self.drag = Some(Drag::Preview(hit));
             } else if let Some(source) = self.text_at(target, hit, false) {
@@ -167,7 +190,7 @@ impl App {
                     .as_ref()
                     .and_then(|p| p.projection.source_range(hit.block()))
                     .map(|r| r.start);
-                self.notice = "This block is read-only here. Choose Edit source.".into();
+                self.notice = "此内容暂不支持直接编辑，可切换到源码。".into();
             }
         } else if self.mode == Mode::Visual
             && self
@@ -203,10 +226,30 @@ impl App {
         self.notice.clear();
     }
 
+    pub(super) fn toolbar_state(&self) -> ToolbarState {
+        ToolbarState {
+            mode: self.mode,
+            blocked: self.blocked.is_some(),
+            hovered: self.toolbar_hover,
+            pressed: self.pressed_button,
+            #[cfg(feature = "editor-toolbar")]
+            undo: self.mode != Mode::ReadOnly && self.editor.can_undo(),
+            #[cfg(feature = "editor-toolbar")]
+            redo: self.mode != Mode::ReadOnly && self.editor.can_redo(),
+            #[cfg(feature = "editor-toolbar")]
+            format: self.mode == Mode::Visual
+                && self.editable()
+                && !self.editor.selection().range().is_empty(),
+        }
+    }
+
     pub(super) fn button(&mut self, button: Button) {
+        if !self.toolbar_state().enabled(button) {
+            return;
+        }
         match button {
-            Button::Split | Button::SourceAt => self.switch(Mode::Split),
-            Button::Visual => self.switch(Mode::Visual),
+            Button::View => self.show_view_menu(),
+            Button::SourceAt => self.switch(Mode::Source),
             Button::Open => self.open(),
             Button::Save => self.save(false),
             #[cfg(feature = "editor-toolbar")]
@@ -221,7 +264,7 @@ impl App {
     }
 
     pub(super) fn history(&mut self, redo: bool) {
-        if self.preedit.is_some() {
+        if self.mode == Mode::ReadOnly || self.preedit.is_some() {
             return;
         }
         let changed = if redo {
@@ -277,7 +320,7 @@ impl App {
         if !self.editable() {
             return;
         }
-        if self.mode == Mode::Split {
+        if self.editing_source() {
             let result = self.editor.insert_source(text);
             self.result(result);
         } else {
@@ -289,7 +332,7 @@ impl App {
         if !self.editable() {
             return;
         }
-        if self.mode == Mode::Split {
+        if self.editing_source() {
             let result = self.editor.delete_source(forward);
             self.result(result);
         } else {
@@ -305,14 +348,14 @@ impl App {
 
     pub(super) fn copy_value(&self) -> Option<String> {
         let s = self.editor.selection();
-        if self.mode == Mode::Split && self.active == Target::Source {
+        if self.editing_source() {
             return (!s.range().is_empty()).then(|| self.editor.source()[s.range()].to_owned());
         }
         let page = self
             .page
             .as_ref()
             .filter(|p| p.projection.revision() == self.editor.revision())?;
-        let pair = if self.mode == Mode::Split {
+        let pair = if self.mode.rich_read_only() {
             self.preview_selection
         } else {
             positions(s, |at| page.projection.position_at(at))
@@ -339,16 +382,13 @@ impl App {
     }
 
     pub(super) fn select_everything(&mut self) {
-        if self.mode != Mode::Split {
-            return;
-        }
-        if self.active == Target::Source {
+        if self.editing_source() {
             let s = Selection {
                 anchor: self.editor.editable_start(),
                 focus: self.editor.source().len(),
             };
             let _ = self.editor.set_selection(s);
-        } else {
+        } else if self.mode.rich_read_only() {
             self.preview_selection = self
                 .page
                 .as_ref()
@@ -414,7 +454,7 @@ impl App {
         let range = s.range();
         let next = if !extend && !range.is_empty() {
             Some(if forward { range.end } else { range.start })
-        } else if self.mode == Mode::Split {
+        } else if self.editing_source() {
             let start = self.editor.editable_start();
             let text = &self.editor.source()[start..];
             let at = s.focus - start;
@@ -452,13 +492,13 @@ impl App {
                 ))
             }),
         };
-        if let Some(([x, y], layout, line)) = geometry {
+        if let Some((caret, layout, line)) = geometry {
             let dy = if amount.abs() == 1. {
                 amount * line
             } else {
                 amount
             };
-            let hit = layout.hit([x, (y - line * 0.45 + dy).max(0.)]);
+            let hit = layout.hit([caret.left, (caret.center_y() + dy).max(0.)]);
             if let Some(at) = hit.and_then(|p| self.text_at(target, p, false)) {
                 self.set_caret(at, extend);
             }
@@ -466,7 +506,7 @@ impl App {
     }
 
     fn line_edge(&mut self, end: bool, whole: bool, extend: bool) {
-        if self.mode != Mode::Split {
+        if !self.editing_source() {
             return;
         }
         let next = if whole {
@@ -509,12 +549,12 @@ impl App {
         if key.state != ElementState::Pressed {
             return;
         }
-        if key.logical_key == Key::Named(NamedKey::F6) {
-            self.switch(if self.mode == Mode::Split {
-                Mode::Visual
-            } else {
-                Mode::Split
-            });
+        if key.logical_key == Key::Named(NamedKey::F6)
+            || (self.mods.alt_key()
+                && !self.mods.control_key()
+                && matches!(&key.logical_key, Key::Character(ch) if ch.eq_ignore_ascii_case("v")))
+        {
+            self.show_view_menu();
             return;
         }
         if self.preedit.is_some() {
@@ -525,6 +565,10 @@ impl App {
         if ctrl {
             if let Key::Character(ch) = &key.logical_key {
                 match ch.to_ascii_lowercase().as_str() {
+                    "1" => self.switch(Mode::Source),
+                    "2" => self.switch(Mode::ReadOnly),
+                    "3" => self.switch(Mode::Split),
+                    "4" => self.switch(Mode::Visual),
                     "s" => self.save(shift),
                     "o" => self.open(),
                     "z" => self.history(shift),
@@ -533,7 +577,7 @@ impl App {
                         self.copy();
                     }
                     "x" if self.editable() && !self.editor.selection().range().is_empty() => {
-                        let valid = self.mode == Mode::Split
+                        let valid = self.editing_source()
                             || self
                                 .page
                                 .as_ref()
@@ -576,11 +620,11 @@ impl App {
         match key.logical_key {
             Key::Named(NamedKey::Backspace) if !ctrl => self.delete(false),
             Key::Named(NamedKey::Delete) if !ctrl => self.delete(true),
-            Key::Named(NamedKey::Backspace | NamedKey::Delete) if self.mode == Mode::Split => {
+            Key::Named(NamedKey::Backspace | NamedKey::Delete) if self.editing_source() => {
                 self.delete_source_word(key.logical_key == Key::Named(NamedKey::Delete))
             }
             Key::Named(NamedKey::Enter) if !ctrl => self.insert("\n"),
-            Key::Named(NamedKey::Tab) if self.mode == Mode::Split && !ctrl => self.insert("\t"),
+            Key::Named(NamedKey::Tab) if self.editing_source() && !ctrl => self.insert("\t"),
             Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight) => self.horizontal(
                 key.logical_key == Key::Named(NamedKey::ArrowRight),
                 ctrl,

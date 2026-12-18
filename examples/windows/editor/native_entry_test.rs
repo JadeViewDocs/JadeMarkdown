@@ -124,6 +124,33 @@ impl ApplicationHandler<Wake> for Test {
         let root = &mut self.app;
         root.initialize(el, false).unwrap();
         root.draw().unwrap();
+
+        let mut native = root.native_caret.take().unwrap();
+        native.test_win32_caret(|| root.surface.as_mut().unwrap().present());
+        root.native_caret = Some(native);
+
+        // A known blank source line has insertion geometry but no baked-in caret
+        // pixels: all its pixels come from Skia, not the separate HWND caret.
+        let source = root.source_page.as_ref().unwrap();
+        let blank = source.projection.line_range(1).unwrap().start;
+        let line = App::source_caret(source, blank).unwrap();
+        let selection = root.editor.selection();
+        root.editor.set_selection(Selection::caret(blank)).unwrap();
+        root.draw().unwrap();
+        let v = root.viewport().unwrap();
+        let pane = v.source.unwrap();
+        let top = ((pane.top + line.top) * v.scale).ceil() as usize;
+        let bottom = ((pane.top + line.bottom) * v.scale).floor() as usize;
+        let left = ((pane.left + line.left) * v.scale).round() as usize;
+        let width = root.window.as_ref().unwrap().inner_size().width as usize;
+        let pixels = root.surface.as_mut().unwrap().pixels_mut().unwrap();
+        assert!(bottom > top);
+        for y in top..bottom {
+            let p = (y * width + left) * 4;
+            assert_eq!(&pixels[p..p + 3], &[255, 255, 255]);
+        }
+        root.editor.set_selection(selection).unwrap();
+        root.draw().unwrap();
         assert_eq!(root.mode, Mode::Split);
         assert_eq!(root.active, Target::Source);
         let cls: Vec<u16> = "RICHEDIT50W".encode_utf16().chain(Some(0)).collect();
@@ -278,7 +305,14 @@ impl ApplicationHandler<Wake> for Test {
         assert_eq!(root.blocked, Some(table));
         root.button(Button::SourceAt);
         root.draw().unwrap();
-        assert_eq!(root.mode, Mode::Split);
+        assert_eq!(root.mode, Mode::Source);
+        assert!(root.page.is_none());
+        assert_eq!(
+            root.viewport().unwrap().source.unwrap().width(),
+            root.viewport().unwrap().width
+        );
+        let source_color = glyph(root, Target::Source, span.clone());
+        assert!(colors(root, source_color) > 5);
         assert_eq!(root.editor.selection(), Selection::caret(table));
 
         let dir = std::env::current_dir()
@@ -319,8 +353,24 @@ impl ApplicationHandler<Wake> for Test {
         assert_eq!(root.editor.source(), "\u{feff}无障碍😀\n");
         root.history(false);
         assert_eq!(root.editor.source(), saved);
-        root.set_active(Target::Rich);
+        root.switch(Mode::ReadOnly);
         root.draw().unwrap();
+        assert!(root.source_page.is_none());
+        assert!(root.page.is_some());
+        assert!(!root.editable());
+        assert!(!root.toolbar_state().enabled(Button::Save));
+        root.insert("不能在只读编辑");
+        root.delete(true);
+        root.history(false);
+        root.history(true);
+        event(
+            root,
+            el,
+            WindowEvent::Ime(Ime::Commit("也不能用输入法写入".into())),
+        );
+        root.select_everything();
+        assert!(root.copy_value().unwrap().contains("本机验证"));
+        assert_eq!(root.editor.source(), saved);
         assert!(root
             .accessibility
             .as_ref()
@@ -328,6 +378,10 @@ impl ApplicationHandler<Wake> for Test {
             .source_input_id()
             .is_none());
         root.accessibility_event(replace());
+        assert_eq!(root.editor.source(), saved);
+        root.switch(Mode::Split);
+        root.draw().unwrap();
+        assert!(root.page.is_some() && root.source_page.is_some());
         assert_eq!(root.editor.source(), saved);
         self.finished = true;
         el.exit();

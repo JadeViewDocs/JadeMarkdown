@@ -66,7 +66,7 @@ windows = { version = "0.101.0", default-features = false, optional = true, feat
 # 仅示例阅读器使用；库的使用者不会拉取窗口与对话框依赖。
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 rfd = { version = "0.16", default-features = false }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security_Cryptography", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security_Cryptography", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 accesskit = { version = "=0.25.2", optional = true }
