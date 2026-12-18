@@ -1,0 +1,82 @@
+name: PR test summary
+on:
+  workflow_run:
+    workflows: [Rust crates]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Completed Rust pull request run ID
+        type: number
+        required: true
+
+permissions:
+  actions: read
+  pull-requests: write
+
+jobs:
+  comment:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      # Do not check out PR code or download its artifacts in this privileged workflow.
+      - uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        env:
+          CI_RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const repository = { owner, repo };
+            const run_id = Number(process.env.CI_RUN_ID);
+            if (!Number.isSafeInteger(run_id) || run_id < 1) throw new Error('Invalid run ID');
+
+            const { data: run } = await github.rest.actions.getWorkflowRun({ ...repository, run_id });
+            const { data: workflow } = await github.rest.actions.getWorkflow({
+              ...repository, workflow_id: 'crates-io.yml',
+            });
+            if (run.workflow_id !== workflow.id || run.event !== 'pull_request' ||
+                run.status !== 'completed' || !run.head_repository || !run.head_branch) return;
+
+            const candidates = await github.paginate(github.rest.pulls.list, {
+              ...repository, state: 'open', base: 'main',
+              head: run.head_repository.owner.login + ':' + run.head_branch, per_page: 100,
+            });
+            const prs = candidates.filter(pr =>
+              pr.head.sha === run.head_sha && pr.head.repo?.id === run.head_repository.id &&
+              pr.base.repo.id === context.payload.repository.id
+            );
+            if (prs.length !== 1) return;
+
+            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRunAttempt, {
+              ...repository, run_id, attempt_number: run.run_attempt, per_page: 100,
+            });
+            const names = [['Windows', 'verify (windows-2022,'], ['Ubuntu', 'verify (ubuntu-24.04,']];
+            const labels = {
+              success: '✅ Passed / 通过', failure: '❌ Failed / 失败',
+              cancelled: '⚪ Cancelled / 已取消', skipped: '⚪ Skipped / 跳过',
+              timed_out: '❌ Timed out / 超时', action_required: '⚠️ Action required / 需要操作',
+            };
+            const marker = '<!-- jademarkdown-rust-pr-checks -->';
+            const issue_number = prs[0].number;
+            const runLink = 'https://github.com/' + owner + '/' + repo + '/actions/runs/' + run_id;
+            const rows = names.map(([platform, prefix]) => {
+              const job = jobs.find(job => job.name.startsWith(prefix));
+              return '| ' + platform + ' | ' + (labels[job?.conclusion] || '⚪ No result / 无结果') + ' |';
+            });
+            const body = [
+              marker, '### Rust CI / Rust 测试结果', '', '| Platform / 平台 | Result / 结果 |',
+              '| --- | --- |', ...rows, '', '[GitHub Actions logs / 构建日志](' + runLink + ')',
+              '', 'Cargo packaging and Rust tests only; not native SDK or device verification. / 仅验证 Cargo 打包与 Rust 测试，不代表原生 SDK 或真机验证。',
+            ].join('\n');
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              ...repository, issue_number, per_page: 100,
+            });
+            const previous = comments.find(comment =>
+              comment.user?.login === 'github-actions[bot]' && comment.body?.startsWith(marker)
+            );
+            if (previous?.body === body) return;
+            if (previous) {
+              await github.rest.issues.updateComment({ ...repository, comment_id: previous.id, body });
+            } else {
+              await github.rest.issues.createComment({ ...repository, issue_number, body });
+            }
